@@ -17,7 +17,7 @@ use super::ordering::{Elimination, Step};
 use super::standard::{StandardForm, StdCol, StdRow};
 use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
-use crate::vector::{Dense, Table};
+use crate::vector::Table;
 
 /// Relative residual at which refinement stops.
 const REFINE_TARGET: f64 = 1e-13;
@@ -100,10 +100,10 @@ impl NormalFactor {
             order,
             parents,
             lower,
-            pivot_inv: Dense::constant(dim, 0.0),
-            shifts: Dense::constant(dim, 0.0),
+            pivot_inv: IndexVec::constant(dim, 0.0),
+            shifts: IndexVec::constant(dim, 0.0),
             fill,
-            work: Dense::constant(dim, 0.0),
+            work: IndexVec::constant(dim, 0.0),
             visited,
             pattern: Vec::new(),
         }))
@@ -187,7 +187,7 @@ impl NormalFactor {
         }
         // In exact arithmetic no pivot is smaller than its shift. The maximum would hide a
         // `NaN` pivot, so that is checked separately.
-        let denom = pivot.max(shift);
+        let denom = milp_core::util::f64_max(pivot, shift);
         let inverse = 1.0 / denom;
         if !pivot.is_finite()
             || !denom.is_finite()
@@ -269,7 +269,7 @@ impl NormalFactor {
             }
             *work.at_mut(step)? = value;
         }
-        let mut out: IndexVec<StdRow, f64> = Dense::constant(rhs.len(), 0.0);
+        let mut out: IndexVec<StdRow, f64> = IndexVec::constant(rhs.len(), 0.0);
         for (row, slot) in out.iter_mut() {
             *slot = work.at(self.order.ranks().at(row)?)?;
         }
@@ -294,7 +294,9 @@ impl NormalFactor {
             *slot *= weights.at(col)?;
         }
         let mut out = rhs.clone();
-        out.axpy(-1.0, &form.mul(&image)?)?;
+        if !out.axpy(-1.0, &form.mul(&image)?) {
+            return Err(Error::DimensionMismatch);
+        }
         for (row, slot) in out.iter_mut() {
             *slot -= self.shifts.at(row)? * x.at(row)?;
         }
@@ -337,7 +339,9 @@ impl NormalFactor {
                 break;
             }
             let mut trial = self.solve_once(&residual)?;
-            trial.axpy(1.0, &best)?;
+            if !trial.axpy(1.0, &best) {
+                return Err(Error::DimensionMismatch);
+            }
             let next = self.residual(form, weights, rhs, &trial)?;
             let _ = control.record(CounterFamily::Factorisation, self.solve_ops());
             let _ = control.record(CounterFamily::Scan, scan);

@@ -179,7 +179,7 @@ fn check_bound(name: &str, value: i64) -> Result<(), Error> {
 
 /// Checks that the next slot of a table of `len` entries has a `u32` index.
 fn check_slot(len: usize) -> Result<(), Error> {
-    u32::try_from(len)
+    crate::util::checked_u32(len)
         .map(|_| ())
-        .map_err(|_| Error::CapacityExceeded)
+        .ok_or(Error::CapacityExceeded)
 }

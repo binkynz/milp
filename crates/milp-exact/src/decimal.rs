@@ -88,6 +88,42 @@ impl Decimal {
         self.mantissa < BigInt::ZERO
     }
 
+    /// Converts a [`Rational`] to a terminating [`Decimal`], which exists iff the reduced
+    /// denominator factors as `2^a * 5^b` within [`Decimal::MAX_SCALE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidLiteral`] when the denominator has a prime factor other than
+    /// `2` or `5`, or [`Error::ScaleOutOfRange`] when the resulting scale exceeds
+    /// [`Decimal::MAX_SCALE`].
+    pub fn try_from_rational(value: &Rational) -> Result<Self, Error> {
+        let denominator = value.denominator();
+        let twos = denominator.trailing_zeros().ok_or(Error::InvalidLiteral)?;
+        let twos = i32::try_from(twos).map_err(|_| Error::ScaleOutOfRange)?;
+        if twos > Self::MAX_SCALE {
+            return Err(Error::ScaleOutOfRange);
+        }
+        let mut rest = denominator.as_ref() >> twos;
+        let five = BigInt::from(5_u32);
+        let one = BigInt::from(1_u32);
+        let zero = BigInt::ZERO;
+        let mut fives = 0_i32;
+        while &rest % &five == zero {
+            if fives == Self::MAX_SCALE {
+                return Err(Error::ScaleOutOfRange);
+            }
+            rest /= &five;
+            fives += 1;
+        }
+        if rest != one {
+            return Err(Error::InvalidLiteral);
+        }
+        let scale = twos.max(fives);
+        let power = Self::new(one, -scale)?;
+        let mantissa = value * &power.to_rational();
+        Self::new(mantissa.numerator().into_owned(), scale)
+    }
+
     /// Returns `|self|`.
     #[must_use]
     pub fn abs(&self) -> Self {

@@ -28,7 +28,7 @@ pub(super) struct Breakpoint {
     /// Magnitude of the pivot element.
     rate: f64,
     /// The column already lies past this bound, within tolerance.
-    past: bool,
+    is_past: bool,
 }
 
 /// Basic column leaving the basis and the step taking it there.
@@ -39,7 +39,7 @@ pub(super) struct Blocking {
     pub(super) side: BoundSide,
     pub(super) step: f64,
     /// The column leaves from slightly past its bound, which must move to meet it.
-    pub(super) past: bool,
+    pub(super) is_past: bool,
 }
 
 /// Move selected for an entering column.
@@ -63,7 +63,7 @@ impl PrimalEngine<'_, '_> {
     pub(super) fn ratio_test(&mut self, entering: EnteringCol) -> Result<StepChoice, Error> {
         let travel = self.travel(entering)?;
         self.collect_breakpoints(entering.sign)?;
-        let choice = if self.loop_state.bland {
+        let choice = if self.loop_state.is_bland {
             self.bland_breakpoint()
         } else {
             self.harris_breakpoint(entering.rc.abs())
@@ -83,7 +83,7 @@ impl PrimalEngine<'_, '_> {
             col: chosen.col,
             side: chosen.side,
             step: chosen.exact,
-            past: chosen.past,
+            is_past: chosen.is_past,
         }))
     }
 
@@ -102,7 +102,7 @@ impl PrimalEngine<'_, '_> {
                 stage: "primal_travel",
             });
         }
-        Ok(gap.max(0.0))
+        Ok(milp_core::util::f64_max(gap, 0.0))
     }
 
     /// Lists every bound a basic column meets while the entering column moves by `sign`.
@@ -153,10 +153,10 @@ impl PrimalEngine<'_, '_> {
                     pos,
                     col,
                     side,
-                    exact: (gap / rate).max(0.0),
-                    relaxed: ((gap + slack) / rate).max(0.0),
+                    exact: milp_core::util::f64_max(gap / rate, 0.0),
+                    relaxed: milp_core::util::f64_max((gap + slack) / rate, 0.0),
                     rate,
-                    past: gap.total_cmp(&-0.0).is_lt(),
+                    is_past: gap.total_cmp(&-0.0).is_lt(),
                 });
             }
         }
@@ -225,7 +225,7 @@ impl PrimalEngine<'_, '_> {
             .iter()
             .map(|point| point.exact)
             .min_by(f64::total_cmp)?;
-        let limit = first + TIE_TOL * first.max(1.0);
+        let limit = first + TIE_TOL * milp_core::util::f64_max(first, 1.0);
         self.breakpoints
             .iter()
             .filter(|point| point.exact.total_cmp(&limit).is_le())

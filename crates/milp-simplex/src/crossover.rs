@@ -33,7 +33,7 @@ use crate::model::Model;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{self, Col, Position, Row, Var};
 use crate::state::{self, Status};
-use crate::vector::{Dense, Table};
+use crate::vector::Table;
 
 /// Relative distance from a bound within which a variable always snaps to it.
 const SNAP_TOL: f64 = 1e-7;
@@ -100,10 +100,10 @@ impl<'a> CrossoverEngine<'a> {
         Ok(CrossoverEngine {
             model,
             core,
-            reduced: Dense::constant(col_count, 0.0),
+            reduced: IndexVec::constant(col_count, 0.0),
             column: Scattered::new(rows),
             image: Scattered::new(rows),
-            work: Dense::constant(model.row_count(), 0.0),
+            work: IndexVec::constant(model.row_count(), 0.0),
             unit: Scattered::new(rows),
             multipliers: Scattered::new(rows),
             row_values: Scattered::new(cols),
@@ -357,7 +357,7 @@ impl<'a> CrossoverEngine<'a> {
     /// Unscales a structural direction stored as `(column, scaled value)` pairs.
     fn unscaled_ray(&self, entries: &[(Col, f64)]) -> Result<IndexVec<Var, f64>, Error> {
         let var_count = self.model.var_count();
-        let mut ray: IndexVec<Var, f64> = Dense::constant(var_count, 0.0);
+        let mut ray: IndexVec<Var, f64> = IndexVec::constant(var_count, 0.0);
         for &(col, value) in entries {
             if let state::ColumnKind::Structural(var) =
                 state::classify_col(var_count, self.model.row_count(), col)?

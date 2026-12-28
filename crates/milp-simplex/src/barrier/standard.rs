@@ -15,7 +15,9 @@
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::{IndexVec, define_index_id};
 use milp_core::sparse::{Lines, Matrix};
-use milp_core::util::{i64_to_f64, u64_to_f64};
+use milp_core::units::Peak;
+use milp_core::util::{f64_max, f64_min, i64_to_f64, u64_to_f64};
+use milp_exact::Dyadic;
 use milp_exact::dyadic::mul_pow2;
 
 use super::BarrierPoint;
@@ -24,7 +26,7 @@ use crate::model::Model;
 use crate::policy::SimplexPolicy;
 use crate::scale::Scaling;
 use crate::slot::{self, Row, Var};
-use crate::vector::{Dense, Table};
+use crate::vector::Table;
 
 /// Largest exponent magnitude used to normalize `b` and `c`.
 const MAX_NORM_EXP: i32 = 200;
@@ -261,11 +263,11 @@ impl StandardForm {
         let magnitude = if rhs_norm.total_cmp(&0.0).is_gt() {
             rhs_norm
         } else {
-            upper
-                .as_slice()
-                .iter()
-                .flatten()
-                .fold(0.0_f64, |acc, &bound| acc.max(bound.abs()))
+            let mut peak = Peak::ZERO;
+            for &bound in upper.as_slice().iter().flatten() {
+                peak.raise_abs(bound);
+            }
+            peak.get()
         };
         self.primal_exp = Self::norm_exponent(magnitude);
         self.cost_exp = Self::norm_exponent(self.costs.norm_inf());
@@ -284,22 +286,23 @@ impl StandardForm {
         Ok(self)
     }
 
-    /// Returns `e` with `value * 2^-e` in `[1, 2)`, or `0` for zero and non-finite input.
+    /// Returns `e` with `value * 2^-e` in `[1, 2)`, clamped to `[-MAX_NORM_EXP, MAX_NORM_EXP]`,
+    /// or `0` for zero and non-finite input.
     fn norm_exponent(value: f64) -> i32 {
         if !value.is_finite() || value.total_cmp(&0.0).is_le() {
             return 0;
         }
-        let mut exp = 0_i32;
-        let mut rest = value;
-        while rest.total_cmp(&2.0).is_ge() && exp < MAX_NORM_EXP {
-            rest *= 0.5;
-            exp += 1;
-        }
-        while rest.total_cmp(&1.0).is_lt() && exp > -MAX_NORM_EXP {
-            rest *= 2.0;
-            exp -= 1;
-        }
-        exp
+        let Some(dyadic) = Dyadic::from_f64(value) else {
+            return 0;
+        };
+        let mantissa = dyadic.mantissa().unsigned_abs();
+        let Some(bit_pos) = mantissa.checked_ilog2().and_then(|b| i32::try_from(b).ok()) else {
+            return 0;
+        };
+        dyadic
+            .exponent()
+            .saturating_add(bit_pos)
+            .clamp(-MAX_NORM_EXP, MAX_NORM_EXP)
     }
 
     /// Returns the scaled constraint matrix.
@@ -341,7 +344,7 @@ impl StandardForm {
         if x.len() != self.col_count() {
             return Err(Error::DimensionMismatch);
         }
-        let mut out: IndexVec<StdRow, f64> = Dense::constant(self.row_count(), 0.0);
+        let mut out: IndexVec<StdRow, f64> = IndexVec::constant(self.row_count(), 0.0);
         for (row, slot) in out.iter_mut() {
             let (cols, coeffs) = self.matrix.row(row).ok_or(Error::DimensionMismatch)?;
             let mut sum = 0.0;
@@ -365,7 +368,7 @@ impl StandardForm {
         if y.len() != self.row_count() {
             return Err(Error::DimensionMismatch);
         }
-        let mut out: IndexVec<StdCol, f64> = Dense::constant(self.col_count(), 0.0);
+        let mut out: IndexVec<StdCol, f64> = IndexVec::constant(self.col_count(), 0.0);
         for (col, slot) in out.iter_mut() {
             let (rows, coeffs) = self.matrix.col(col).ok_or(Error::DimensionMismatch)?;
             let mut sum = 0.0;
@@ -425,14 +428,14 @@ impl StandardForm {
                 });
             }
             if let &Endpoint::Finite(lo) = interval.lower() {
-                value = value.max(i64_to_f64(lo));
+                value = f64_max(value, i64_to_f64(lo));
             }
             if let &Endpoint::Finite(hi) = interval.upper() {
-                value = value.min(i64_to_f64(hi));
+                value = f64_min(value, i64_to_f64(hi));
             }
             *slot = value;
         }
-        let mut dual: IndexVec<Row, f64> = Dense::constant(model.row_count(), 0.0);
+        let mut dual: IndexVec<Row, f64> = IndexVec::constant(model.row_count(), 0.0);
         for (slot, &row) in self.rows.iter() {
             let scaled = mul_pow2(y.at(slot)?, self.cost_exp);
             *dual.at_mut(row)? = self.scaling.unscale_dual(row, scaled);
@@ -479,7 +482,7 @@ impl AnchoredRow {
         for (&var, &coeff) in vars.iter().zip(coeffs) {
             let term = scaling.scale_coeff(row, var, i64_to_f64(coeff)) * anchors.at(var)?;
             out.activity += term;
-            out.magnitude = out.magnitude.max(term.abs());
+            out.magnitude = f64_max(out.magnitude, term.abs());
             let interval = model.var_bounds(var).ok_or(Error::DimensionMismatch)?;
             out.is_constant &= interval.is_fixed();
         }
@@ -489,7 +492,7 @@ impl AnchoredRow {
     fn violates(&self, interval: &Interval<i64>, scaling: &Scaling, row: Row, tol: f64) -> bool {
         let excess = |bound: i64, sign: f64| {
             let side = scaling.scale_row_value(row, i64_to_f64(bound));
-            let scale = side.abs().max(self.magnitude);
+            let scale = f64_max(side.abs(), self.magnitude);
             (sign * (side - self.activity))
                 .total_cmp(&(tol * scale))
                 .is_gt()

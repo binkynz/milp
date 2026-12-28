@@ -23,6 +23,7 @@ use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{IndexVec, Key};
+use milp_core::units::Peak;
 use milp_core::util::{u64_to_f64, usize_to_u64};
 
 use super::cholesky::NormalFactor;
@@ -33,7 +34,7 @@ use crate::counter::{RunControl, StopKind};
 use crate::error::Error;
 use crate::model::Model;
 use crate::policy::SimplexPolicy;
-use crate::vector::{Dense, Peak, Table};
+use crate::vector::Table;
 
 /// Iterations after which the solve reports a numerical limit.
 const MAX_ITERATIONS: u32 = 200;
@@ -132,7 +133,7 @@ impl Iterate {
             });
         }
         Ok(if dir.total_cmp(&0.0).is_lt() {
-            step.min(value / -dir)
+            milp_core::util::f64_min(step, value / -dir)
         } else {
             step
         })
@@ -150,18 +151,26 @@ impl Iterate {
     }
 
     fn advance(&mut self, step: f64, dir: &Iterate) -> Result<(), Error> {
-        self.x.axpy(step, &dir.x)?;
-        self.z.axpy(step, &dir.z)?;
-        self.cap_slack.axpy(step, &dir.cap_slack)?;
-        self.cap_dual.axpy(step, &dir.cap_dual)?;
-        self.y.axpy(step, &dir.y)?;
+        if !self.x.axpy(step, &dir.x)
+            || !self.z.axpy(step, &dir.z)
+            || !self.cap_slack.axpy(step, &dir.cap_slack)
+            || !self.cap_dual.axpy(step, &dir.cap_dual)
+            || !self.y.axpy(step, &dir.y)
+        {
+            return Err(Error::DimensionMismatch);
+        }
         self.tau += step * dir.tau;
         self.kappa += step * dir.kappa;
         Ok(())
     }
 
     fn complementarity(&self) -> Result<f64, Error> {
-        Ok(self.x.dot(&self.z)? + self.cap_slack.dot(&self.cap_dual)? + self.tau * self.kappa)
+        Ok(self.x.dot(&self.z).ok_or(Error::DimensionMismatch)?
+            + self
+                .cap_slack
+                .dot(&self.cap_dual)
+                .ok_or(Error::DimensionMismatch)?
+            + self.tau * self.kappa)
     }
 }
 
@@ -285,15 +294,15 @@ impl<'a> Engine<'a> {
             form,
             factor,
             point: Iterate {
-                x: Dense::constant(cols, 1.0),
-                z: Dense::constant(cols, 1.0),
-                cap_slack: Dense::constant(caps, 1.0),
-                cap_dual: Dense::constant(caps, 1.0),
-                y: Dense::constant(form.row_count(), 0.0),
+                x: IndexVec::constant(cols, 1.0),
+                z: IndexVec::constant(cols, 1.0),
+                cap_slack: IndexVec::constant(caps, 1.0),
+                cap_dual: IndexVec::constant(caps, 1.0),
+                y: IndexVec::constant(form.row_count(), 0.0),
                 tau: 1.0,
                 kappa: 1.0,
             },
-            weights: Dense::constant(cols, 1.0),
+            weights: IndexVec::constant(cols, 1.0),
             regularization: MIN_REGULARIZATION,
             rhs_scale: 1.0 + form.rhs().norm_inf(),
             cost_scale: 1.0 + form.costs().norm_inf(),
@@ -392,7 +401,7 @@ impl<'a> Engine<'a> {
         if !step.is_finite() || !error.is_finite() || !dir.is_finite() {
             return Ok(Progress::Breakdown);
         }
-        let limit = HARM_FACTOR * residuals.norm().max(HARMLESS_ERROR);
+        let limit = HARM_FACTOR * milp_core::util::f64_max(residuals.norm(), HARMLESS_ERROR);
         if is_strongest || error.total_cmp(&limit).is_le() {
             Ok(Progress::Step(Box::new(dir), step))
         } else {
@@ -464,8 +473,16 @@ impl<'a> Engine<'a> {
             *slot = self.form.costs().at(col)? * point.tau - *slot - point.z.at(col)?;
         }
         let mut cap = IndexVec::with_capacity(self.form.caps().len());
-        let primal_obj = self.form.costs().dot(&point.x)?;
-        let mut dual_obj = self.form.rhs().dot(&point.y)?;
+        let primal_obj = self
+            .form
+            .costs()
+            .dot(&point.x)
+            .ok_or(Error::DimensionMismatch)?;
+        let mut dual_obj = self
+            .form
+            .rhs()
+            .dot(&point.y)
+            .ok_or(Error::DimensionMismatch)?;
         for (slot, entry) in self.form.caps().iter() {
             let multiplier = point.cap_dual.at(slot)?;
             *dual.at_mut(entry.col)? += multiplier;
@@ -562,8 +579,11 @@ impl<'a> Engine<'a> {
         // Both objectives share the offset, so the gap is taken before adding it.
         let gap = (primal_obj - dual_obj).abs();
         // The offset may cancel the objective, so it takes part in the scale.
-        let scale = 1.0 + total.abs().max(self.form.offset().abs());
-        if gap.total_cmp(&(primal_tol.min(dual_tol) * scale)).is_gt() {
+        let scale = 1.0 + milp_core::util::f64_max(total.abs(), self.form.offset().abs());
+        if gap
+            .total_cmp(&(milp_core::util::f64_min(primal_tol, dual_tol) * scale))
+            .is_gt()
+        {
             return Ok(None);
         }
         let mut x = self.point.x.clone();
@@ -677,7 +697,9 @@ impl<'a> Engine<'a> {
             *slot *= self.weights.at(col)?;
         }
         let mut rhs = self.form.mul(&weighted)?;
-        rhs.axpy(1.0, primal)?;
+        if !rhs.axpy(1.0, primal) {
+            return Err(Error::DimensionMismatch);
+        }
         let y = self.factor.solve(self.form, &self.weights, &rhs, control)?;
         let mut x = self.form.mul_transpose(&y)?;
         for (col, slot) in x.iter_mut() {
@@ -710,8 +732,8 @@ impl<'a> Engine<'a> {
         let mut error = self.newton_error(residuals, &dir, eta)?;
         let mut norm = error.norm();
         let settled = Targets {
-            xz: Dense::constant(self.point.x.len(), 0.0),
-            cap: Dense::constant(self.point.cap_slack.len(), 0.0),
+            xz: IndexVec::constant(self.point.x.len(), 0.0),
+            cap: IndexVec::constant(self.point.cap_slack.len(), 0.0),
             tau_kappa: 0.0,
         };
         for _ in 0..MAX_REFINEMENTS {
@@ -746,9 +768,12 @@ impl<'a> Engine<'a> {
         eta: f64,
     ) -> Result<Residuals, Error> {
         let mut error = self.residuals(dir)?;
-        error.primal.axpy(eta, &residuals.primal)?;
-        error.cap.axpy(eta, &residuals.cap)?;
-        error.dual.axpy(eta, &residuals.dual)?;
+        if !error.primal.axpy(eta, &residuals.primal)
+            || !error.cap.axpy(eta, &residuals.cap)
+            || !error.dual.axpy(eta, &residuals.dual)
+        {
+            return Err(Error::DimensionMismatch);
+        }
         error.gap += eta * residuals.gap;
         Ok(error)
     }
@@ -791,14 +816,16 @@ impl<'a> Engine<'a> {
             y: mut dy,
             x: mut dx,
         } = self.condensed_solve(&primal, &dual, control)?;
-        gap += self.form.costs().dot(&dx)? - self.form.rhs().dot(&dy)?;
+        gap += self.form.costs().dot(&dx).ok_or(Error::DimensionMismatch)?
+            - self.form.rhs().dot(&dy).ok_or(Error::DimensionMismatch)?;
         for (slot, entry) in self.form.caps().iter() {
             let ratio = self.cap_ratio(slot)?;
             gap += entry.bound * ratio * dx.at(entry.col)?;
         }
         let dtau = gap / Self::divisor(column.pivot)?;
-        dy.axpy(dtau, &column.y)?;
-        dx.axpy(dtau, &column.x)?;
+        if !dy.axpy(dtau, &column.y) || !dx.axpy(dtau, &column.x) {
+            return Err(Error::DimensionMismatch);
+        }
 
         let mut dz: IndexVec<StdCol, f64> = IndexVec::with_capacity(dx.len());
         for (col, &delta) in dx.iter() {

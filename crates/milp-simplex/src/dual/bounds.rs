@@ -12,7 +12,7 @@ use crate::state::Status;
 pub(super) struct ColumnRange {
     pub(super) lower: Option<f64>,
     pub(super) upper: Option<f64>,
-    pub(super) fixed: bool,
+    pub(super) is_fixed: bool,
 }
 
 impl ColumnRange {
@@ -22,7 +22,7 @@ impl ColumnRange {
         Ok(ColumnRange {
             lower,
             upper,
-            fixed: core.state().col_bounds(col)?.is_fixed(),
+            is_fixed: core.state().col_bounds(col)?.is_fixed(),
         })
     }
 
@@ -51,7 +51,7 @@ impl ColumnRange {
     /// Chooses the nonbasic status that fits `rc`, keeping `current` when it already does.
     pub(super) fn place(&self, current: Status, rc: f64, tol: f64) -> Status {
         match (self.lower, self.upper) {
-            _ if self.fixed => Status::Fixed,
+            _ if self.is_fixed => Status::Fixed,
             (Some(_), Some(_)) => {
                 let keep = matches!(current, Status::AtLower | Status::AtUpper);
                 if keep && rc.abs() <= tol {
@@ -100,7 +100,7 @@ impl BoxBounds {
         ColumnRange {
             lower: Some(lower),
             upper: Some(upper),
-            fixed: interval.is_bounded(),
+            is_fixed: interval.is_bounded(),
         }
     }
 }

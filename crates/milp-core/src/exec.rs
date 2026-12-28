@@ -86,7 +86,7 @@ impl WorkerCount {
     /// Returns the worker count as `usize`.
     #[must_use]
     pub const fn as_usize(self) -> usize {
-        self.0.get() as usize
+        crate::util::u16_to_usize(self.0.get())
     }
 }
 

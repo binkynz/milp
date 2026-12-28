@@ -175,3 +175,86 @@ pub fn sort_by_score_desc<T, K: Ord>(
 pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// Widens `u16` to `usize` losslessly in `const` contexts.
+#[inline]
+#[must_use]
+pub const fn u16_to_usize(value: u16) -> usize {
+    value as usize
+}
+
+/// Widens `u32` to `u64` losslessly in `const` contexts.
+#[inline]
+#[must_use]
+pub const fn u32_to_u64(value: u32) -> u64 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+/// Returns the larger of `a` and `b` under [`f64::total_cmp`], propagating `NaN` if either input is `NaN`.
+#[inline]
+#[must_use]
+pub fn f64_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a.total_cmp(&b).is_ge() {
+        a
+    } else {
+        b
+    }
+}
+
+/// Returns the smaller of `a` and `b` under [`f64::total_cmp`], propagating `NaN` if either input is `NaN`.
+#[inline]
+#[must_use]
+pub fn f64_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a.total_cmp(&b).is_le() {
+        a
+    } else {
+        b
+    }
+}
+
+/// Clamps `value` to `[lo, hi]` using [`f64_max`] and [`f64_min`], propagating `NaN`.
+#[inline]
+#[must_use]
+pub fn f64_clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    f64_min(f64_max(value, lo), hi)
+}
+
+/// Validates that `count` fits in `u32`, returning `None` on overflow.
+#[inline]
+#[must_use]
+pub fn checked_u32(count: usize) -> Option<u32> {
+    u32::try_from(count).ok()
+}
+
+/// Narrows an exact `i128` model coefficient or bound to `i64`, rejecting `i64::MIN`
+/// so exact negation and magnitude extraction never overflow.
+#[inline]
+#[must_use]
+pub fn narrow_model_i64(value: i128) -> Option<i64> {
+    match i64::try_from(value) {
+        Ok(narrowed) if narrowed != i64::MIN => Some(narrowed),
+        _ => None,
+    }
+}
+
+/// Shifts a finite `i64` endpoint by `delta` in `i128` and narrows back via
+/// [`narrow_model_i64`], leaving [`crate::domain::Endpoint::Unbounded`] unchanged.
+#[inline]
+#[must_use]
+pub fn shift_endpoint_i128(
+    endpoint: crate::domain::Endpoint<i64>,
+    delta: i128,
+) -> Option<crate::domain::Endpoint<i64>> {
+    match endpoint {
+        crate::domain::Endpoint::Unbounded => Some(crate::domain::Endpoint::Unbounded),
+        crate::domain::Endpoint::Finite(bound) => i128::from(bound)
+            .checked_add(delta)
+            .and_then(narrow_model_i64)
+            .map(crate::domain::Endpoint::Finite),
+    }
+}

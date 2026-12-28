@@ -6,7 +6,6 @@ use milp_core::rng::DeterministicRng;
 use milp_core::units::FiniteF64;
 use milp_core::util::{f64_to_u64_saturating, i64_to_f64, u64_to_f64};
 use milp_exact::value::Value;
-use milp_exact::wide::Wide;
 use proptest::prelude::*;
 
 use super::iterate::Iteration;
@@ -66,22 +65,7 @@ fn clock() -> DetClock {
 
 /// Recovers the nearby small-denominator rational of a basic solution coordinate.
 fn rational(value: f64) -> Value {
-    let mut numer = (1_i64, 0_i64);
-    let mut denom = (0_i64, 1_i64);
-    let mut rest = value;
-    for _ in 0..24 {
-        let whole = rest.floor();
-        #[expect(clippy::cast_possible_truncation, reason = "small test coordinates")]
-        let digit = whole as i64;
-        numer = (digit * numer.0 + numer.1, numer.0);
-        denom = (digit * denom.0 + denom.1, denom.0);
-        let approx = i64_to_f64(numer.0) / i64_to_f64(denom.0);
-        if (approx - value).abs() <= 1e-12 * (1.0 + value.abs()) {
-            break;
-        }
-        rest = 1.0 / (rest - whole);
-    }
-    Value::new(Wide::from_i64(numer.0), Wide::from_i64(denom.0)).expect("rational")
+    Value::reconstruct_f64(value, 1_000_000_000, 1e-12).expect("rational")
 }
 
 fn exact_primal(model: &Model, core: &SimplexCore) -> IndexVec<Var, Value> {
@@ -122,7 +106,7 @@ fn certify_optimal(model: &Model, core: &SimplexCore) -> Value {
 
 /// Normalizes a ray by its largest entry so its coordinates become small rationals.
 fn exact_ray<K: milp_core::index::Key>(ray: &IndexVec<K, f64>) -> Vec<(K, Value)> {
-    let largest = ray.iter().fold(0.0_f64, |acc, (_, v)| acc.max(v.abs()));
+    let largest = ray.norm_inf();
     assert!(largest > 0.0, "ray must be nonzero");
     ray.iter()
         .map(|(key, &v)| (key, rational(v / largest)))
@@ -955,7 +939,7 @@ proptest! {
         let _ = engine.start().expect("start");
         for _ in 0..12 {
             // Shifted costs differ from what a plain recompute sees.
-            if !matches!(engine.iterate(), Ok(Iteration::Pivoted)) || engine.progress.shifted {
+            if !matches!(engine.iterate(), Ok(Iteration::Pivoted)) || engine.progress.is_shifted {
                 break;
             }
             let mut fresh = engine.core.clone();

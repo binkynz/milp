@@ -233,9 +233,11 @@ impl CrossoverEngine<'_> {
         sign: f64,
     ) -> Result<Option<DualBlocker>, Error> {
         let tol = self.core.policy().dual_tol().get();
-        let largest = row
-            .iter()
-            .fold(0.0_f64, |acc, &(_, value)| acc.max(value.abs()));
+        let mut peak = milp_core::units::Peak::ZERO;
+        for &(_, value) in row {
+            peak.raise_abs(value);
+        }
+        let largest = peak.get();
         let pivot_tol = self.pivot_floor(largest);
         let mut candidates: Vec<DualBlocker> = Vec::new();
         let mut reach = f64::INFINITY;
@@ -262,8 +264,11 @@ impl CrossoverEngine<'_> {
                     stage: "crossover_dual_ratio",
                 });
             }
-            let ratio = signed.max(0.0);
-            reach = reach.min((signed + tol / speed).max(0.0));
+            let ratio = milp_core::util::f64_max(signed, 0.0);
+            reach = milp_core::util::f64_min(
+                reach,
+                milp_core::util::f64_max(signed + tol / speed, 0.0),
+            );
             candidates.push(DualBlocker { col, ratio, speed });
         }
         Ok(candidates

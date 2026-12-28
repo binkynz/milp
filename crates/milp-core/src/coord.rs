@@ -141,7 +141,7 @@ impl WorkerId {
     /// Returns the worker index as `usize`.
     #[must_use]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        crate::util::u16_to_usize(self.0)
     }
 }
 

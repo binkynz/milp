@@ -9,6 +9,7 @@ use crate::counter::StopKind;
 use crate::error::Error;
 use crate::slot::{Col, Row, Var};
 use crate::state;
+use crate::vector::Table;
 
 /// Row multipliers priced and the cost each column starts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +46,7 @@ impl SiftingEngine<'_, '_> {
     /// Loads the optimal duals of the restricted model.
     pub(super) fn load_duals(&mut self, sub_core: &SimplexCore) -> Result<(), Error> {
         for (row, slot) in self.multipliers.iter_mut() {
-            let scaled = Self::entry(sub_core.state().dual(), row)?;
+            let scaled = sub_core.state().dual().at(row)?;
             let unscaled = sub_core.scaling().unscale_dual(row, scaled);
             *slot = self.core.scaling().scale_dual(row, unscaled);
             if !slot.is_finite() {
@@ -61,16 +62,13 @@ impl SiftingEngine<'_, '_> {
     pub(super) fn load_farkas(&mut self, farkas: &IndexVec<Row, f64>) -> Result<(), Error> {
         let mut largest = 0.0_f64;
         for (row, slot) in self.multipliers.iter_mut() {
-            let scaled = self
-                .core
-                .scaling()
-                .scale_dual(row, Self::entry(farkas, row)?);
+            let scaled = self.core.scaling().scale_dual(row, farkas.at(row)?);
             if !scaled.is_finite() {
                 return Err(Error::NumericalFailure {
                     stage: "sifting_farkas",
                 });
             }
-            largest = largest.max(scaled.abs());
+            largest = milp_core::util::f64_max(largest, scaled.abs());
             *slot = scaled;
         }
         if largest <= 0.0 {
@@ -93,7 +91,7 @@ impl SiftingEngine<'_, '_> {
                 continue;
             }
             let (rc, tol) = self.reduced_cost(var, objective)?;
-            let status = Self::entry(&self.resting, var)?;
+            let status = self.resting.at(var)?;
             let score = status.dual_violation(rc, tol);
             if score > 0.0 {
                 self.priced.push(Candidate { var, score });
@@ -113,7 +111,7 @@ impl SiftingEngine<'_, '_> {
     /// summed would hide a genuine violation behind large terms that cancel.
     pub(super) fn reduced_cost(&self, var: Var, objective: Objective) -> Result<(f64, f64), Error> {
         let init = match objective {
-            Objective::Cost => Self::entry(self.core.state().costs(), var)?,
+            Objective::Cost => self.core.state().costs().at(var)?,
             Objective::Farkas => 0.0,
         };
         let (rc, _) = self.summed_cost(var, init)?;
@@ -128,7 +126,7 @@ impl SiftingEngine<'_, '_> {
         let mut magnitude = init.abs();
         for (&row, &coeff) in rows.iter().zip(coeffs) {
             let entry = self.core.scaling().scale_coeff(row, var, i64_to_f64(coeff));
-            let term = entry * Self::entry(&self.multipliers, row)?;
+            let term = entry * self.multipliers.at(row)?;
             rc -= term;
             magnitude += term.abs();
         }
@@ -200,10 +198,11 @@ impl SiftingEngine<'_, '_> {
             None if rc.abs() <= self.core.policy().zero_tol().get() => 0.0,
             None => return Ok(None),
         };
-        let widest = lower
-            .into_iter()
-            .chain(upper)
-            .fold(0.0_f64, |acc, bound| acc.max(bound.abs()));
+        let mut peak = milp_core::units::Peak::ZERO;
+        for bound in lower.into_iter().chain(upper) {
+            peak.raise_abs(bound);
+        }
+        let widest = peak.get();
         Ok(Some(Term {
             value,
             magnitude: value.abs() + rc_magnitude * widest,

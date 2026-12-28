@@ -10,6 +10,7 @@ use crate::error::Error;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{self, Col};
 use crate::state::Status;
+use crate::vector::Table;
 
 /// Smallest cost perturbation, as a multiple of the local dual tolerance.
 const PERTURB_FACTOR: f64 = 50.0;
@@ -166,22 +167,22 @@ impl DualEngine<'_, '_> {
             return self.core.sync_nonbasic_primal(col);
         }
         let value = self.range(col)?.resting(status)?;
-        *Self::entry_mut(self.core.state_mut().primal_mut(), col)? = value;
+        *self.core.state_mut().primal_mut().at_mut(col)? = value;
         Ok(())
     }
 
     fn clear_shifts(&mut self) {
-        if self.progress.shifted {
+        if self.progress.is_shifted {
             self.shifts.as_mut_slice().fill(0.0);
-            self.progress.shifted = false;
+            self.progress.is_shifted = false;
         }
     }
 
     /// Adds `delta` to the working cost of nonbasic `col`.
     fn shift_nonbasic(&mut self, col: Col, delta: f64) -> Result<(), Error> {
-        *Self::entry_mut(&mut self.shifts, col)? += delta;
-        *Self::entry_mut(self.core.state_mut().reduced_costs_mut(), col)? += delta;
-        self.progress.shifted = true;
+        *self.shifts.at_mut(col)? += delta;
+        *self.core.state_mut().reduced_costs_mut().at_mut(col)? += delta;
+        self.progress.is_shifted = true;
         Ok(())
     }
 
@@ -220,12 +221,12 @@ impl DualEngine<'_, '_> {
     /// Adds the effect of cost shifts to duals just recomputed from original costs:
     /// `dy = B^-T p_B`, `y += dy`, and `rc_N += p_N - N^T dy`.
     fn apply_shifts(&mut self) -> Result<(), Error> {
-        if !self.progress.shifted {
+        if !self.progress.is_shifted {
             return Ok(());
         }
         self.unit.clear();
         for (position, &col) in self.core.state().partition().basic_cols().iter() {
-            let shift = Self::entry(&self.shifts, col)?;
+            let shift = self.shifts.at(col)?;
             if shift != 0.0 {
                 self.unit.set(position, shift)?;
             }
@@ -235,15 +236,15 @@ impl DualEngine<'_, '_> {
         self.price_row()?;
         for &row in self.rho.touched() {
             let delta = self.rho.get(row).ok_or(Error::DimensionMismatch)?;
-            *Self::entry_mut(self.core.state_mut().dual_mut(), row)? += delta;
+            *self.core.state_mut().dual_mut().at_mut(row)? += delta;
         }
         for idx in 0..self.core.state().col_count() {
             let Some((col, _)) = self.nonbasic(idx)? else {
                 continue;
             };
             let priced = self.row_vals.get(col).ok_or(Error::DimensionMismatch)?;
-            let delta = Self::entry(&self.shifts, col)? - priced;
-            *Self::entry_mut(self.core.state_mut().reduced_costs_mut(), col)? += delta;
+            let delta = self.shifts.at(col)? - priced;
+            *self.core.state_mut().reduced_costs_mut().at_mut(col)? += delta;
         }
         Ok(())
     }

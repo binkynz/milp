@@ -21,7 +21,7 @@ mod progress;
 mod ratio;
 mod restore;
 
-use milp_core::index::{BitSet, IndexVec, Key};
+use milp_core::index::{BitSet, IndexVec};
 use milp_core::sparse::Scattered;
 
 use self::bounds::{BoxBounds, ColumnRange};
@@ -35,6 +35,7 @@ use crate::model::Model;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{self, Col, Position, Row, Var};
 use crate::state;
+use crate::vector::Table;
 
 /// Roundoff allowance on primal feasibility relative to the magnitude of a bound.
 const BOUND_ROUNDOFF: f64 = 1e-13;
@@ -184,7 +185,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
     /// Returns `true` when the state is not a direct solve of a fresh factorization
     /// under the original costs.
     fn is_dirty(&self) -> bool {
-        self.progress.shifted
+        self.progress.is_shifted
             || self.progress.pivots_since_recompute > 0
             || self
                 .core
@@ -265,7 +266,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
         let mut rate = 0.0;
         for (var, &cost) in state.costs().iter() {
             let col = state::structural_col(var);
-            let raw = Self::entry(state.primal(), col)?;
+            let raw = state.primal().at(col)?;
             let scaled = if raw.abs() <= snap { 0.0 } else { raw };
             rate += cost * scaled;
             let value = self.core.scaling().unscale_primal(var, scaled);
@@ -279,8 +280,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
 
     /// Checks `A x = s` up to the drift limit and the roundoff of the largest value.
     fn is_primal_consistent(&self) -> bool {
-        let primal = self.core.state().primal().as_slice();
-        let largest = primal.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
+        let largest = self.core.state().primal().norm_inf();
         let limit = self.core.trigger().drift_limit().get() + ACTIVITY_ROUNDOFF * largest;
         let residual = self.core.max_primal_residual(self.model);
         residual.is_finite() && residual <= limit
@@ -355,7 +355,7 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
     }
 
     fn reduced_cost(&self, col: Col) -> Result<f64, Error> {
-        let rc = Self::entry(self.core.state().reduced_costs(), col)?;
+        let rc = self.core.state().reduced_costs().at(col)?;
         if rc.is_finite() {
             Ok(rc)
         } else {
@@ -363,14 +363,6 @@ impl<'a, 'clock> DualEngine<'a, 'clock> {
                 stage: "dual_reduced_cost",
             })
         }
-    }
-
-    fn entry<K: Key>(table: &IndexVec<K, f64>, key: K) -> Result<f64, Error> {
-        table.get(key).copied().ok_or(Error::DimensionMismatch)
-    }
-
-    fn entry_mut<K: Key>(table: &mut IndexVec<K, f64>, key: K) -> Result<&mut f64, Error> {
-        table.get_mut(key).ok_or(Error::DimensionMismatch)
     }
 }
 

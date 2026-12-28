@@ -208,7 +208,7 @@ impl PricingWeights {
             if pivot_row_norm_sq.is_finite() && pivot_row_norm_sq.total_cmp(&floor).is_gt() {
                 pivot_row_norm_sq
             } else {
-                weights.get(leaving).copied().unwrap_or(1.0).max(floor)
+                milp_core::util::f64_max(weights.get(leaving).copied().unwrap_or(1.0), floor)
             };
         let inv_alpha_p = 1.0 / alpha_p;
 
@@ -270,7 +270,7 @@ impl PricingWeights {
         let ref_sq = if ref_norm_sq.is_finite() && ref_norm_sq.total_cmp(&floor).is_gt() {
             ref_norm_sq
         } else {
-            weights.get(leaving).copied().unwrap_or(1.0).max(floor)
+            milp_core::util::f64_max(weights.get(leaving).copied().unwrap_or(1.0), floor)
         };
         let inv_alpha_p = 1.0 / alpha_p;
 

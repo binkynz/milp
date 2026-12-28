@@ -261,31 +261,15 @@ fn check_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Error> {
 
 /// Converts to a terminating decimal, which exists when the denominator is `2^a * 5^b`.
 fn decimal(value: &Rational) -> Result<Decimal, Error> {
-    let endless = || unsupported("number without a finite decimal form");
-    let out_of_range = || unsupported("number with a decimal exponent out of range");
-    let denominator = value.denominator();
-    let twos = denominator.trailing_zeros().ok_or_else(endless)?;
-    // Both exponents are bounded before the work that grows with them.
-    let twos = i32::try_from(twos).map_err(|_| out_of_range())?;
-    if twos > Decimal::MAX_SCALE {
-        return Err(out_of_range());
-    }
-    let mut rest = denominator.as_ref() >> twos;
-    let mut fives = 0;
-    while &rest % 5_u32 == 0.into() {
-        if fives == Decimal::MAX_SCALE {
-            return Err(out_of_range());
+    Decimal::try_from_rational(value).map_err(|err| match err {
+        milp_exact::decimal::Error::InvalidLiteral => {
+            unsupported("number without a finite decimal form")
         }
-        rest /= 5_u32;
-        fives += 1;
-    }
-    if rest != 1.into() {
-        return Err(endless());
-    }
-    let scale = twos.max(fives);
-    let power = Decimal::new(1.into(), -scale).map_err(|_| out_of_range())?;
-    let mantissa = value * &power.to_rational();
-    Decimal::new(mantissa.numerator().into_owned(), scale).map_err(|_| out_of_range())
+        milp_exact::decimal::Error::ScaleOutOfRange => {
+            unsupported("number with a decimal exponent out of range")
+        }
+        _ => unsupported("decimal conversion failed"),
+    })
 }
 
 const fn unsupported(feature: &'static str) -> Error {

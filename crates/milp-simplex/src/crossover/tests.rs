@@ -19,7 +19,7 @@ use crate::outcome::PhaseOutcome;
 use crate::policy::{ScalingMode, SimplexPolicy};
 use crate::slot::{Row, Var};
 use crate::state::{Status, logical_col, structural_col};
-use crate::vector::{Dense, Table};
+use crate::vector::Table;
 
 const TOL: f64 = 1e-6;
 
@@ -41,8 +41,8 @@ fn flat_point(model: &Model, value: f64) -> BarrierPoint {
         .map(|var| i64_to_f64(model.min_obj_coeff(var).expect("cost")))
         .collect();
     BarrierPoint {
-        primal: Dense::constant(model.var_count(), value),
-        dual: Dense::constant(model.row_count(), 0.0),
+        primal: IndexVec::constant(model.var_count(), value),
+        dual: IndexVec::constant(model.row_count(), 0.0),
         reduced_costs,
     }
 }
@@ -399,7 +399,7 @@ fn malformed_points_are_rejected() {
     let mut clock = unlimited_clock();
     let mut control = RunControl::new(&mut clock);
     let mut point = flat_point(&lp, 0.0);
-    point.primal = Dense::constant(lp.var_count() + 1, 0.0);
+    point.primal = IndexVec::constant(lp.var_count() + 1, 0.0);
     assert_eq!(
         crossover(&lp, &point, &mut core, &mut control).err(),
         Some(Error::DimensionMismatch)

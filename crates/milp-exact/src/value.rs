@@ -72,6 +72,92 @@ impl Value {
         Dyadic::from_f64(value).and_then(Self::from_dyadic)
     }
 
+    /// Reconstructs a small-denominator [`Value`] approximating finite `value` via bounded
+    /// continued fractions within relative tolerance `tol * (1 + |value|)`.
+    ///
+    /// Snaps magnitudes `<= 1e-13` to [`Value::ZERO`] and returns `None` for non-finite
+    /// inputs, non-positive `max_denom`, invalid `tol`, or magnitudes above `1e18`.
+    #[must_use]
+    pub fn reconstruct_f64(value: f64, max_denom: i64, tol: f64) -> Option<Self> {
+        const MAX_CF_STEPS: usize = 64;
+        const ZERO_SNAP_TOL: f64 = 1e-13;
+        const MAX_CF_MAG: f64 = 1e18;
+
+        if !value.is_finite() || max_denom <= 0 || !tol.is_finite() || tol < 0.0 {
+            return None;
+        }
+        let abs_val = value.abs();
+        if abs_val <= ZERO_SNAP_TOL {
+            return Some(Self::ZERO);
+        }
+        if abs_val > MAX_CF_MAG {
+            return None;
+        }
+        let negative = value.is_sign_negative();
+        let scale = 1.0 + abs_val;
+        let max_d = i128::from(max_denom);
+
+        let mut x = abs_val;
+        let mut p_prev = 0_i128;
+        let mut p_curr = 1_i128;
+        let mut q_prev = 1_i128;
+        let mut q_curr = 0_i128;
+
+        for _ in 0..MAX_CF_STEPS {
+            let floor_val = x.floor();
+            if !(0.0..=MAX_CF_MAG).contains(&floor_val) {
+                break;
+            }
+            let Some(a) = Dyadic::from_f64(floor_val).and_then(|d| d.scaled_i128(0)) else {
+                break;
+            };
+            let Some(p_next) = a.checked_mul(p_curr).and_then(|t| t.checked_add(p_prev)) else {
+                break;
+            };
+            let Some(q_next) = a.checked_mul(q_curr).and_then(|t| t.checked_add(q_prev)) else {
+                break;
+            };
+            if q_next > max_d {
+                break;
+            }
+            p_prev = p_curr;
+            p_curr = p_next;
+            q_prev = q_curr;
+            q_curr = q_next;
+
+            let approx = Wide::from_i128(p_curr).to_f64() / Wide::from_i128(q_curr).to_f64();
+            if approx.is_finite() && (approx - abs_val).abs() <= tol * scale {
+                let signed_p = if negative {
+                    p_curr.checked_neg()?
+                } else {
+                    p_curr
+                };
+                return Self::new(Wide::from_i128(signed_p), Wide::from_i128(q_curr));
+            }
+            let frac = x - floor_val;
+            if frac <= ZERO_SNAP_TOL {
+                break;
+            }
+            x = 1.0 / frac;
+            if !x.is_finite() || x > MAX_CF_MAG {
+                break;
+            }
+        }
+
+        if q_curr > 0 {
+            let approx = Wide::from_i128(p_curr).to_f64() / Wide::from_i128(q_curr).to_f64();
+            if approx.is_finite() && (approx - abs_val).abs() <= tol * scale {
+                let signed_p = if negative {
+                    p_curr.checked_neg()?
+                } else {
+                    p_curr
+                };
+                return Self::new(Wide::from_i128(signed_p), Wide::from_i128(q_curr));
+            }
+        }
+        None
+    }
+
     /// The reduced numerator, which carries the sign.
     #[must_use]
     pub const fn numerator(&self) -> Wide {

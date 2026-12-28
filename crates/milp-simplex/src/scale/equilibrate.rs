@@ -45,11 +45,11 @@ fn log2_spread(model: &Model, row_exp: &IndexVec<Row, i32>, col_exp: &IndexVec<V
             continue;
         };
         for (&var, &coeff) in vars.iter().zip(coeffs) {
-            if let Some(mag) = coeff.unsigned_abs().checked_ilog2() {
+            if let Some(mag) = coeff.unsigned_abs().checked_ilog2()
+                && let Ok(mag) = i32::try_from(mag)
+            {
                 let c_exp = col_exp.get(var).copied().unwrap_or(0);
-                let scaled_mag = i32::from_le_bytes(mag.to_le_bytes())
-                    .saturating_add(r_exp)
-                    .saturating_add(c_exp);
+                let scaled_mag = mag.saturating_add(r_exp).saturating_add(c_exp);
                 ExpRange::widen(&mut global, scaled_mag);
             }
         }
@@ -94,12 +94,11 @@ impl Scaling {
                 };
                 let mut range: Option<ExpRange> = None;
                 for (&var, &coeff) in vars.iter().zip(coeffs) {
-                    if let Some(mag) = coeff.unsigned_abs().checked_ilog2() {
+                    if let Some(mag) = coeff.unsigned_abs().checked_ilog2()
+                        && let Ok(mag) = i32::try_from(mag)
+                    {
                         let c_exp = col_exps.get(var).copied().unwrap_or(0);
-                        ExpRange::widen(
-                            &mut range,
-                            i32::from_le_bytes(mag.to_le_bytes()).saturating_add(c_exp),
-                        );
+                        ExpRange::widen(&mut range, mag.saturating_add(c_exp));
                     }
                 }
                 if let Some(bounds) = range {
@@ -118,12 +117,10 @@ impl Scaling {
                 };
                 for (&var, &coeff) in vars.iter().zip(coeffs) {
                     if let Some(mag) = coeff.unsigned_abs().checked_ilog2()
+                        && let Ok(mag) = i32::try_from(mag)
                         && let Some(slot) = col_ranges.get_mut(var)
                     {
-                        ExpRange::widen(
-                            slot,
-                            i32::from_le_bytes(mag.to_le_bytes()).saturating_add(r_exp),
-                        );
+                        ExpRange::widen(slot, mag.saturating_add(r_exp));
                     }
                 }
             }

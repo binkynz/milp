@@ -108,7 +108,7 @@ impl Active {
             }
             let c_len = entries.len();
             let c_max = self.col_max.get(col).copied().unwrap_or(0.0);
-            let threshold = (markowitz_tol * c_max).max(pivot_tol);
+            let threshold = milp_core::util::f64_max(markowitz_tol * c_max, pivot_tol);
 
             for (&row, &val) in entries {
                 if self.row_done.get(row).copied().unwrap_or(true) {

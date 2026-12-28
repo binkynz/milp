@@ -6,9 +6,8 @@
 
 use milp_core::domain::Endpoint;
 use milp_core::index::IndexVec;
-use milp_exact::dyadic::Dyadic;
+use milp_core::units::Peak;
 use milp_exact::value::Value;
-use milp_exact::wide::Wide;
 
 use crate::basis::SimplexCore;
 use crate::cert::{
@@ -20,18 +19,14 @@ use crate::model::Model;
 use crate::slot::{Row, Var};
 use crate::solve::exact_lu::{ExactBasis, FactorOutcome};
 use crate::state::{self, Status};
-use crate::vector::{Peak, Table};
+use crate::vector::Table;
 
-/// Maximum continued-fraction iterations before abandoning reconstruction.
-const MAX_CF_STEPS: usize = 64;
 /// Default denominator cap for fast continued-fraction reconstruction.
 const DEFAULT_MAX_DENOM: i64 = 1_000_000;
 /// Default relative tolerance for continued-fraction reconstruction.
 const DEFAULT_CF_TOL: f64 = 1e-9;
 /// Magnitude below which floating-point values snap directly to exact zero.
 const ZERO_SNAP_TOL: f64 = 1e-13;
-/// Upper bound on values accepted for continued-fraction integer parts (`< 2^60`).
-const MAX_CF_MAG: f64 = 1e18;
 
 /// Verified unbounded ray paired with its exact primal-feasible base point.
 pub(super) struct UnboundedProof {
@@ -48,105 +43,6 @@ pub(super) enum CertifyResult<T> {
     Failed,
     /// Cooperative stop condition fired during exact basis factorization.
     Stopped(StopKind),
-}
-
-/// Bounded continued-fraction rational approximator over 384-bit [`Value`].
-pub(super) struct RationalApprox;
-
-impl RationalApprox {
-    /// Approximates finite `value` by a small-denominator [`Value`] within `tol`.
-    pub(super) fn reconstruct(value: f64, max_denom: i64, tol: f64) -> Option<Value> {
-        if !value.is_finite() || max_denom <= 0 || !tol.is_finite() || tol < 0.0 {
-            return None;
-        }
-        let abs_val = value.abs();
-        if abs_val <= ZERO_SNAP_TOL {
-            return Some(Value::ZERO);
-        }
-        if abs_val > MAX_CF_MAG {
-            return None;
-        }
-        let negative = value.is_sign_negative();
-        let scale = 1.0 + abs_val;
-        let max_d = i128::from(max_denom);
-
-        let mut x = abs_val;
-        let mut p_prev = 0_i128;
-        let mut p_curr = 1_i128;
-        let mut q_prev = 1_i128;
-        let mut q_curr = 0_i128;
-
-        for _ in 0..MAX_CF_STEPS {
-            let floor_val = x.floor();
-            let Some(a) = Self::floor_to_i128(floor_val) else {
-                break;
-            };
-            let Some(p_next) = a.checked_mul(p_curr).and_then(|t| t.checked_add(p_prev)) else {
-                break;
-            };
-            let Some(q_next) = a.checked_mul(q_curr).and_then(|t| t.checked_add(q_prev)) else {
-                break;
-            };
-            if q_next > max_d {
-                break;
-            }
-            p_prev = p_curr;
-            p_curr = p_next;
-            q_prev = q_curr;
-            q_curr = q_next;
-
-            if let Some(approx) = Self::ratio_to_f64(p_curr, q_curr)
-                && (approx - abs_val).abs() <= tol * scale
-            {
-                let signed_p = if negative {
-                    p_curr.checked_neg()?
-                } else {
-                    p_curr
-                };
-                return Value::new(Wide::from_i128(signed_p), Wide::from_i128(q_curr));
-            }
-            let frac = x - floor_val;
-            if frac <= ZERO_SNAP_TOL {
-                break;
-            }
-            x = 1.0 / frac;
-            if !x.is_finite() || x > MAX_CF_MAG {
-                break;
-            }
-        }
-
-        if q_curr > 0
-            && let Some(approx) = Self::ratio_to_f64(p_curr, q_curr)
-            && (approx - abs_val).abs() <= tol * scale
-        {
-            let signed_p = if negative {
-                p_curr.checked_neg()?
-            } else {
-                p_curr
-            };
-            return Value::new(Wide::from_i128(signed_p), Wide::from_i128(q_curr));
-        }
-        None
-    }
-
-    fn floor_to_i128(value: f64) -> Option<i128> {
-        if !(0.0..=MAX_CF_MAG).contains(&value) {
-            return None;
-        }
-        Dyadic::from_f64(value)?.scaled_i128(0)
-    }
-
-    fn ratio_to_f64(num: i128, den: i128) -> Option<f64> {
-        if den <= 0 {
-            return None;
-        }
-        let n = Wide::from_i128(num).to_f64();
-        let d = Wide::from_i128(den).to_f64();
-        if !n.is_finite() || !d.is_finite() || d <= 0.0 {
-            return None;
-        }
-        Some(n / d)
-    }
 }
 
 /// Exact certificate builder backed by fast reconstruction and sparse exact LU fallback.
@@ -517,9 +413,7 @@ enum ReconMode {
 impl ReconMode {
     fn convert(self, value: f64) -> Option<Value> {
         match self {
-            ReconMode::Rational => {
-                RationalApprox::reconstruct(value, DEFAULT_MAX_DENOM, DEFAULT_CF_TOL)
-            }
+            ReconMode::Rational => Value::reconstruct_f64(value, DEFAULT_MAX_DENOM, DEFAULT_CF_TOL),
             ReconMode::Dyadic => {
                 if !value.is_finite() {
                     return None;
@@ -539,43 +433,32 @@ mod tests {
     use milp_exact::value::Value;
     use milp_exact::wide::Wide;
 
-    use super::RationalApprox;
-
     #[test]
     fn reconstructs_common_rationals_and_rejects_non_finite() {
-        let third = RationalApprox::reconstruct(1.0 / 3.0, 1_000, 1e-9);
+        let third = Value::reconstruct_f64(1.0 / 3.0, 1_000, 1e-9);
         assert_eq!(third, Value::new(Wide::from_i64(1), Wide::from_i64(3)));
 
-        let neg_seventh = RationalApprox::reconstruct(-2.0 / 7.0, 1_000, 1e-9);
+        let neg_seventh = Value::reconstruct_f64(-2.0 / 7.0, 1_000, 1e-9);
         assert_eq!(
             neg_seventh,
             Value::new(Wide::from_i64(-2), Wide::from_i64(7))
         );
 
+        assert_eq!(Value::reconstruct_f64(-0.0, 1_000, 1e-9), Some(Value::ZERO));
         assert_eq!(
-            RationalApprox::reconstruct(-0.0, 1_000, 1e-9),
+            Value::reconstruct_f64(1e-15, 1_000, 1e-9),
             Some(Value::ZERO)
         );
-        assert_eq!(
-            RationalApprox::reconstruct(1e-15, 1_000, 1e-9),
-            Some(Value::ZERO)
-        );
-        assert_eq!(RationalApprox::reconstruct(f64::NAN, 1_000, 1e-9), None);
-        assert_eq!(
-            RationalApprox::reconstruct(f64::INFINITY, 1_000, 1e-9),
-            None
-        );
-        assert_eq!(
-            RationalApprox::reconstruct(f64::NEG_INFINITY, 1_000, 1e-9),
-            None
-        );
-        assert_eq!(RationalApprox::reconstruct(1e154, 1_000, 1e-9), None);
+        assert_eq!(Value::reconstruct_f64(f64::NAN, 1_000, 1e-9), None);
+        assert_eq!(Value::reconstruct_f64(f64::INFINITY, 1_000, 1e-9), None);
+        assert_eq!(Value::reconstruct_f64(f64::NEG_INFINITY, 1_000, 1e-9), None);
+        assert_eq!(Value::reconstruct_f64(1e154, 1_000, 1e-9), None);
     }
 
     #[test]
     fn reconstruct_handles_full_ieee_edge_alphabet_without_panic() {
         for &value in milp_testkit::numeric::IEEE_EDGE_F64 {
-            let result = RationalApprox::reconstruct(value, 1_000_000, 1e-9);
+            let result = Value::reconstruct_f64(value, 1_000_000, 1e-9);
             if !value.is_finite() || value.abs() > 1e18 {
                 assert_eq!(result, None, "value={value:?}");
             } else if value.abs() <= 1e-13 {

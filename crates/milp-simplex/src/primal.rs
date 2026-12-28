@@ -104,7 +104,7 @@ struct LoopState {
     /// Consecutive steps without objective progress.
     stall_count: u32,
     /// Bland's rule is active until the next improving step.
-    bland: bool,
+    is_bland: bool,
     /// Perturbations applied since the last start.
     perturb_rounds: u32,
     /// Pivots and bound flips applied since primals and duals were recomputed.
@@ -265,7 +265,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
             StepChoice::Unbounded => self.settle()?,
         }
         if self.loop_state.stall_count >= STALL_BLAND {
-            self.loop_state.bland = true;
+            self.loop_state.is_bland = true;
         } else if self.loop_state.stall_count >= STALL_PERTURB
             && !self.bounds.is_perturbed()
             && self.loop_state.perturb_rounds < MAX_PERTURB_ROUNDS
@@ -305,7 +305,7 @@ impl<'a, 'c> PrimalEngine<'a, 'c> {
                 continue;
             }
             let candidate = EnteringCol { col, sign, rc };
-            if self.loop_state.bland {
+            if self.loop_state.is_bland {
                 return Ok(Some(candidate));
             }
             let score = rc * rc / self.col_weights.weight(col)?;

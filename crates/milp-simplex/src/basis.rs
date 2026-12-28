@@ -20,6 +20,7 @@ use crate::policy::SimplexPolicy;
 use crate::scale::Scaling;
 use crate::slot::{self, Col, Position, Row};
 use crate::state::{self, ColumnKind, Partition, State, Status};
+use crate::vector::Table;
 
 /// Default residual drift multiplier above `primal_tol` / `dual_tol` triggering refactorization.
 const DRIFT_FACTOR: f64 = 100.0;
@@ -52,7 +53,9 @@ impl SimplexCore {
         let row_count_u32 = slot::checked_len("basis.rows", model.row_count())?;
         let weights =
             PricingWeights::new(policy.pricing(), row_count_u32, policy.min_edge_weight());
-        let drift_raw = policy.primal_tol().get().max(policy.dual_tol().get()) * DRIFT_FACTOR;
+        let drift_raw =
+            milp_core::util::f64_max(policy.primal_tol().get(), policy.dual_tol().get())
+                * DRIFT_FACTOR;
         let drift_limit = FiniteF64::new(drift_raw).unwrap_or(FiniteF64::ONE);
         let trigger = RefactorTrigger::new(policy.refactor(), drift_limit);
         Ok(SimplexCore {
@@ -376,26 +379,22 @@ impl SimplexCore {
         }
         for var_idx in 0..model.var_count() {
             let var = slot::key_from_usize::<slot::Var>("basis.vars", var_idx)?;
-            let mut rc = self.state.costs().get(var).copied().unwrap_or(0.0);
+            let mut rc = self.state.costs().at(var)?;
             if let Some((rows, coeffs)) = model.col(var) {
                 for (&row, &coeff) in rows.iter().zip(coeffs) {
-                    let y = self.state.dual().get(row).copied().unwrap_or(0.0);
+                    let y = self.state.dual().at(row)?;
                     let a = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
                     rc -= a * y;
                 }
             }
             let col = state::structural_col(var);
-            if let Some(rc_slot) = self.state.reduced_costs_mut().get_mut(col) {
-                *rc_slot = rc;
-            }
+            *self.state.reduced_costs_mut().at_mut(col)? = rc;
         }
         for row_idx in 0..dim {
             let row = slot::key_from_usize::<Row>("basis.rows", row_idx)?;
             let col = state::logical_col(model.var_count(), row)?;
-            let y = self.state.dual().get(row).copied().unwrap_or(0.0);
-            if let Some(rc_slot) = self.state.reduced_costs_mut().get_mut(col) {
-                *rc_slot = y;
-            }
+            let y = self.state.dual().at(row)?;
+            *self.state.reduced_costs_mut().at_mut(col)? = y;
         }
         Ok(())
     }
@@ -426,15 +425,13 @@ impl SimplexCore {
             if self.state.partition().is_basic(col) {
                 continue;
             }
-            let x = self.state.primal().get(col).copied().unwrap_or(0.0);
+            let x = self.state.primal().at(col)?;
             if x == 0.0 {
                 continue;
             }
             for (&row, &coeff) in rows.iter().zip(coeffs) {
                 let a = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
-                if let Some(rhs_slot) = rhs.get_mut(row) {
-                    *rhs_slot -= a * x;
-                }
+                *rhs.at_mut(row)? -= a * x;
             }
         }
         for row_idx in 0..dim {
@@ -443,11 +440,9 @@ impl SimplexCore {
             if self.state.partition().is_basic(col) {
                 continue;
             }
-            let s = self.state.primal().get(col).copied().unwrap_or(0.0);
-            if s != 0.0
-                && let Some(rhs_slot) = rhs.get_mut(row)
-            {
-                *rhs_slot += s;
+            let s = self.state.primal().at(col)?;
+            if s != 0.0 {
+                *rhs.at_mut(row)? += s;
             }
         }
 
@@ -520,50 +515,52 @@ impl SimplexCore {
     /// Computes the maximum scaled primal equality residual `max_i |A_i x - s_i|`.
     #[must_use]
     pub fn max_primal_residual(&self, model: &Model) -> f64 {
-        let mut max_res = 0.0_f64;
+        let mut peak = milp_core::units::Peak::ZERO;
         for row_idx in 0..model.row_count() {
-            let Ok(row) = slot::key_from_usize::<Row>("basis.rows", row_idx) else {
+            let (Ok(row), Ok(log_col)) = (
+                slot::key_from_usize::<Row>("basis.rows", row_idx),
+                slot::key_from_usize::<Row>("basis.rows", row_idx)
+                    .and_then(|r| state::logical_col(model.var_count(), r)),
+            ) else {
+                peak.raise(f64::NAN);
                 break;
             };
-            let Ok(log_col) = state::logical_col(model.var_count(), row) else {
+            let Some(&logical_val) = self.state.primal().get(log_col) else {
+                peak.raise(f64::NAN);
                 break;
             };
-            let mut sum = -self.state.primal().get(log_col).copied().unwrap_or(0.0);
+            let mut sum = -logical_val;
             if let Some((vars, coeffs)) = model.row(row) {
                 for (&var, &coeff) in vars.iter().zip(coeffs) {
-                    let x = self
-                        .state
-                        .primal()
-                        .get(state::structural_col(var))
-                        .copied()
-                        .unwrap_or(0.0);
+                    let Some(&x) = self.state.primal().get(state::structural_col(var)) else {
+                        peak.raise(f64::NAN);
+                        return peak.get();
+                    };
                     let a = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
                     sum += a * x;
                 }
             }
-            let mag = sum.abs();
-            if mag.total_cmp(&max_res).is_gt() {
-                max_res = mag;
-            }
+            peak.raise_abs(sum);
         }
-        max_res
+        peak.get()
     }
 
     /// Computes the maximum scaled basic dual residual `max_p |c_B[p] - B_p^T y|`.
     #[must_use]
     pub fn max_dual_residual(&self, model: &Model) -> f64 {
-        let mut max_res = 0.0_f64;
+        let mut peak = milp_core::units::Peak::ZERO;
         for (_, &col) in self.state.partition().basic_cols().iter() {
-            let rc = self.state.reduced_costs().get(col).copied().unwrap_or(0.0);
+            let Some(&rc) = self.state.reduced_costs().get(col) else {
+                peak.raise(f64::NAN);
+                break;
+            };
             let mag = match state::classify_col(model.var_count(), model.row_count(), col) {
                 Ok(ColumnKind::Structural(_) | ColumnKind::Logical(_)) => rc.abs(),
                 Err(_) => f64::INFINITY,
             };
-            if mag.total_cmp(&max_res).is_gt() {
-                max_res = mag;
-            }
+            peak.raise(mag);
         }
-        max_res
+        peak.get()
     }
 }
 

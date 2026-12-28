@@ -1,7 +1,7 @@
 use milp_core::clock::{StopCap, Work};
 use milp_core::domain::ObjSense;
 use milp_core::index::IndexVec;
-use milp_core::units::FiniteF64;
+use milp_core::units::{FiniteF64, Peak};
 use proptest::prelude::*;
 
 use super::cholesky::NormalFactor;
@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::model::Model;
 use crate::policy::{ScalingMode, SimplexPolicy};
 use crate::slot::{Row, Var};
-use crate::vector::{Dense, Peak, Table};
+use crate::vector::Table;
 
 fn solve(model: &Model) -> BarrierOutcome {
     let mut clock = unlimited_clock();
@@ -368,7 +368,7 @@ fn factor_residual(
         *slot *= weights.at(col).expect("weight");
     }
     let mut rest = form.mul(&image).expect("mul");
-    rest.axpy(-1.0, form.rhs()).expect("axpy");
+    assert!(rest.axpy(-1.0, form.rhs()));
     rest.norm_inf() / (1.0 + form.rhs().norm_inf())
 }
 
@@ -423,7 +423,7 @@ fn factorization_handles_long_elimination_chains() {
         .add_col_with_entries(span(NONNEG), 1, &[(first, 1)])
         .expect("anchor");
     let form = standard_form(&builder.build().expect("model"));
-    let weights = Dense::constant(form.col_count(), 1.0);
+    let weights = IndexVec::constant(form.col_count(), 1.0);
     let natural = Elimination::natural(size).expect("natural");
     // The elimination tree is a path of depth `size`; a recursive walk would overflow.
     assert!(factor_residual(&form, natural, &weights) < 1e-6);
@@ -432,18 +432,15 @@ fn factorization_handles_long_elimination_chains() {
 #[test]
 fn mismatched_lengths_are_reported() {
     let form = standard_form(&arrow(5));
-    let short: IndexVec<StdCol, f64> = Dense::constant(form.col_count() - 1, 1.0);
-    let long: IndexVec<StdRow, f64> = Dense::constant(form.row_count() + 1, 1.0);
+    let short: IndexVec<StdCol, f64> = IndexVec::constant(form.col_count() - 1, 1.0);
+    let long: IndexVec<StdRow, f64> = IndexVec::constant(form.row_count() + 1, 1.0);
     assert_eq!(form.mul(&short).err(), Some(Error::DimensionMismatch));
     assert_eq!(
         form.mul_transpose(&long).err(),
         Some(Error::DimensionMismatch)
     );
-    assert_eq!(long.dot(form.rhs()).err(), Some(Error::DimensionMismatch));
-    assert_eq!(
-        long.clone().axpy(1.0, form.rhs()).err(),
-        Some(Error::DimensionMismatch)
-    );
+    assert!(long.dot(form.rhs()).is_none());
+    assert!(!long.clone().axpy(1.0, form.rhs()));
     assert_eq!(
         long.at(StdRow::new(99)).err(),
         Some(Error::DimensionMismatch)
@@ -520,7 +517,7 @@ fn factorization_rejects_unusable_pivots() {
         let mut factor = analyzed(&form, min_degree(&form));
         let mut clock = unlimited_clock();
         let mut control = RunControl::new(&mut clock);
-        let weights = Dense::constant(form.col_count(), weight);
+        let weights = IndexVec::constant(form.col_count(), weight);
         let result = factor.factorize(&form, &weights, 1e-15, &mut control);
         assert!(
             matches!(result, Err(Error::NumericalFailure { .. })),

@@ -19,7 +19,7 @@ pub(crate) enum SolveContext {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Attempt {
     pub(super) method: Method,
-    pub(super) tighten_tols: bool,
+    pub(super) should_tighten_tols: bool,
 }
 
 /// Tightened tolerance target used on the final dual simplex retry.
@@ -56,26 +56,26 @@ impl Dispatcher {
             Method::Barrier | Method::Sifting | Method::Auto => &[
                 Attempt {
                     method: Method::Dual,
-                    tighten_tols: false,
+                    should_tighten_tols: false,
                 },
                 Attempt {
                     method: Method::Primal,
-                    tighten_tols: false,
+                    should_tighten_tols: false,
                 },
             ],
             Method::Dual => &[
                 Attempt {
                     method: Method::Primal,
-                    tighten_tols: false,
+                    should_tighten_tols: false,
                 },
                 Attempt {
                     method: Method::Dual,
-                    tighten_tols: true,
+                    should_tighten_tols: true,
                 },
             ],
             Method::Primal => &[Attempt {
                 method: Method::Dual,
-                tighten_tols: false,
+                should_tighten_tols: false,
             }],
         }
     }
@@ -90,7 +90,7 @@ impl Dispatcher {
         attempt: Attempt,
     ) -> Result<Option<SimplexPolicy>, crate::error::Error> {
         let mut next = base.with_method(attempt.method);
-        if attempt.tighten_tols {
+        if attempt.should_tighten_tols {
             if base.zero_tol() >= TIGHT_TOL {
                 return Ok(None);
             }

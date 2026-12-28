@@ -21,7 +21,8 @@ use std::ops::ControlFlow;
 
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::IndexVec;
-use milp_core::util::i64_to_f64;
+use milp_core::units::Peak;
+use milp_core::util::{f64_max, i64_to_f64};
 
 use self::homogeneous::Engine;
 use self::standard::{Conversion, StandardForm};
@@ -30,7 +31,7 @@ use crate::error::Error;
 use crate::model::Model;
 use crate::policy::SimplexPolicy;
 use crate::slot::{Row, Var};
-use crate::vector::{Peak, Table};
+use crate::vector::Table;
 
 /// Unscaled primal-dual iterate produced by an interior-point barrier solve.
 ///
@@ -106,11 +107,11 @@ impl BarrierPoint {
         let mut worst = Peak::ZERO;
         if let &Endpoint::Finite(lo) = interval.lower() {
             let bound = i64_to_f64(lo);
-            worst.raise((bound - value) / (1.0 + bound.abs()).max(magnitude));
+            worst.raise((bound - value) / f64_max(1.0 + bound.abs(), magnitude));
         }
         if let &Endpoint::Finite(hi) = interval.upper() {
             let bound = i64_to_f64(hi);
-            worst.raise((value - bound) / (1.0 + bound.abs()).max(magnitude));
+            worst.raise((value - bound) / f64_max(1.0 + bound.abs(), magnitude));
         }
         worst.get()
     }

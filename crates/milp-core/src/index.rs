@@ -243,6 +243,17 @@ impl<K: Key, V> IndexVec<K, V> {
         self.values.resize(count, value);
     }
 
+    /// Constructs a table holding `count` clones of `value`.
+    #[must_use]
+    pub fn constant(count: usize, value: V) -> IndexVec<K, V>
+    where
+        V: Clone,
+    {
+        let mut out = IndexVec::with_capacity(count);
+        out.fill(count, value);
+        out
+    }
+
     /// Swaps the entries stored at `a` and `b`.
     ///
     /// # Errors
@@ -291,6 +302,45 @@ impl<K: Key, V> IndexVec<K, V> {
         (0_u32..)
             .zip(self.values.iter_mut())
             .map(|(slot, value)| (K::from_index(slot), value))
+    }
+}
+
+impl<K: Key> IndexVec<K, f64> {
+    /// Returns the inner product with `other`, or `None` if lengths disagree.
+    #[must_use]
+    pub fn dot(&self, other: &IndexVec<K, f64>) -> Option<f64> {
+        if self.values.len() != other.values.len() {
+            return None;
+        }
+        Some(
+            self.values
+                .iter()
+                .zip(&other.values)
+                .map(|(a, b)| a * b)
+                .sum(),
+        )
+    }
+
+    /// Adds `alpha * other` to `self`, returning `false` if lengths disagree.
+    #[must_use]
+    pub fn axpy(&mut self, alpha: f64, other: &IndexVec<K, f64>) -> bool {
+        if self.values.len() != other.values.len() {
+            return false;
+        }
+        for (slot, delta) in self.values.iter_mut().zip(&other.values) {
+            *slot += alpha * delta;
+        }
+        true
+    }
+
+    /// Returns the largest absolute entry (`0.0` when empty, `NaN` if any entry is `NaN`).
+    #[must_use]
+    pub fn norm_inf(&self) -> f64 {
+        let mut peak = crate::units::Peak::ZERO;
+        for &value in &self.values {
+            peak.raise_abs(value);
+        }
+        peak.get()
     }
 }
 

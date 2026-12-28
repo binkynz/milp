@@ -56,7 +56,7 @@ impl Integer for Vast {
 
     fn low_u64(&self) -> u64 {
         let low = self.magnitude.lowest();
-        if self.negative {
+        if self.is_negative {
             low.wrapping_neg()
         } else {
             low
@@ -67,7 +67,7 @@ impl Integer for Vast {
         if bits >= Self::BITS {
             return None;
         }
-        let negate = self.negative != other.negative;
+        let negate = self.is_negative != other.is_negative;
         let residue = self.magnitude.mul_low(&other.magnitude, bits, negate)?;
         Some(Self::in_range(residue, false))
     }
@@ -91,6 +91,6 @@ impl Integer for Vast {
 
     fn mersenne61(&self) -> Mersenne61 {
         let residue = Mersenne61::from_limbs(self.magnitude.active());
-        if self.negative { -residue } else { residue }
+        if self.is_negative { -residue } else { residue }
     }
 }

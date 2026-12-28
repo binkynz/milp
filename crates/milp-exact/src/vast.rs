@@ -18,7 +18,7 @@ use crate::wide::{self, Wide};
 /// A signed 3,584-bit integer.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Vast {
-    negative: bool,
+    is_negative: bool,
     magnitude: Magnitude,
 }
 
@@ -27,12 +27,12 @@ impl Vast {
     pub const BITS: u32 = limb::BITS;
     /// Additive identity.
     pub const ZERO: Self = Self {
-        negative: false,
+        is_negative: false,
         magnitude: Magnitude::ZERO,
     };
     /// Multiplicative identity.
     pub const ONE: Self = Self {
-        negative: false,
+        is_negative: false,
         magnitude: Magnitude::ONE,
     };
 
@@ -64,7 +64,7 @@ impl Vast {
         if active.len() > wide::LIMBS {
             return None;
         }
-        Wide::from_magnitude(wide::limb::resize(active), self.negative)
+        Wide::from_magnitude(wide::limb::resize(active), self.is_negative)
     }
 
     /// Narrows to `i128`, or returns `None` when out of range.
@@ -82,25 +82,25 @@ impl Vast {
     /// Whether the value is below zero.
     #[must_use]
     pub const fn is_negative(&self) -> bool {
-        self.negative
+        self.is_negative
     }
 
     /// Returns `self + other`, or `None` when out of range.
     #[must_use]
     pub fn checked_add(&self, other: &Self) -> Option<Self> {
-        self.add_signed(other, other.negative)
+        self.add_signed(other, other.is_negative)
     }
 
     /// Returns `self - other`, or `None` when out of range.
     #[must_use]
     pub fn checked_sub(&self, other: &Self) -> Option<Self> {
-        self.add_signed(other, !other.negative)
+        self.add_signed(other, !other.is_negative)
     }
 
     /// Returns `-self`, or `None` for the most negative value.
     #[must_use]
     pub fn checked_neg(&self) -> Option<Self> {
-        Self::from_magnitude(self.magnitude.clone(), !self.negative)
+        Self::from_magnitude(self.magnitude.clone(), !self.is_negative)
     }
 
     /// Returns `|self|`, or `None` for the most negative value.
@@ -113,7 +113,7 @@ impl Vast {
     #[must_use]
     pub fn checked_mul(&self, other: &Self) -> Option<Self> {
         let product = self.magnitude.mul(&other.magnitude)?;
-        Self::from_magnitude(product, self.negative != other.negative)
+        Self::from_magnitude(product, self.is_negative != other.is_negative)
     }
 
     /// Returns the quotient truncated towards zero and the remainder, which takes the sign of
@@ -122,8 +122,8 @@ impl Vast {
     pub fn div_rem(&self, divisor: &Self) -> Option<(Self, Self)> {
         let (quotient, remainder) = self.magnitude.div_rem(&divisor.magnitude)?;
         Some((
-            Self::from_magnitude(quotient, self.negative != divisor.negative)?,
-            Self::from_magnitude(remainder, self.negative)?,
+            Self::from_magnitude(quotient, self.is_negative != divisor.is_negative)?,
+            Self::from_magnitude(remainder, self.is_negative)?,
         ))
     }
 
@@ -137,23 +137,23 @@ impl Vast {
     /// Returns `self * 2^bits`, or `None` when out of range.
     #[must_use]
     pub fn shl(&self, bits: u32) -> Option<Self> {
-        Self::from_magnitude(self.magnitude.shl(bits)?, self.negative)
+        Self::from_magnitude(self.magnitude.shl(bits)?, self.is_negative)
     }
 
     /// Returns `floor(self / 2^bits)`.
     #[must_use]
     pub fn shr(&self, bits: u32) -> Self {
-        Self::in_range(self.magnitude.shr(bits, self.negative), self.negative)
+        Self::in_range(self.magnitude.shr(bits, self.is_negative), self.is_negative)
     }
 
     /// Adds `other` with its sign replaced by `other_negative`.
     fn add_signed(&self, other: &Self, other_negative: bool) -> Option<Self> {
         let (first, second) = (&self.magnitude, &other.magnitude);
-        if self.negative == other_negative {
-            return Self::from_magnitude(first.add(second)?, self.negative);
+        if self.is_negative == other_negative {
+            return Self::from_magnitude(first.add(second)?, self.is_negative);
         }
         if first >= second {
-            Self::from_magnitude(first.sub(second)?, self.negative)
+            Self::from_magnitude(first.sub(second)?, self.is_negative)
         } else {
             Self::from_magnitude(second.sub(first)?, other_negative)
         }
@@ -169,7 +169,7 @@ impl Vast {
     /// Applies a sign to a magnitude known to be in range, keeping zero non-negative.
     fn in_range(magnitude: Magnitude, negative: bool) -> Self {
         Self {
-            negative: negative && !magnitude.is_zero(),
+            is_negative: negative && !magnitude.is_zero(),
             magnitude,
         }
     }
@@ -177,7 +177,7 @@ impl Vast {
 
 impl Ord for Vast {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (self.negative, other.negative) {
+        match (self.is_negative, other.is_negative) {
             (true, false) => Ordering::Less,
             (false, true) => Ordering::Greater,
             (false, false) => self.magnitude.cmp(&other.magnitude),
@@ -195,7 +195,7 @@ impl PartialOrd for Vast {
 impl fmt::Display for Vast {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut limbs = self.magnitude.active().to_vec();
-        formatter.pad_integral(!self.negative, "", &wide::limb::decimal(&mut limbs))
+        formatter.pad_integral(!self.is_negative, "", &wide::limb::decimal(&mut limbs))
     }
 }
 

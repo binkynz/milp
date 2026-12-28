@@ -243,6 +243,44 @@ impl fmt::Display for FiniteF64 {
     }
 }
 
+/// Running maximum of nonnegative magnitudes that retains `NaN` once observed.
+///
+/// Unlike [`f64::max`] (which discards `NaN`) or [`f64::total_cmp`] alone (which orders
+/// negative `NaN` below finite numbers), [`Peak`] guarantees `NaN` propagates reliably.
+#[derive(Clone, Copy, Debug)]
+pub struct Peak(f64);
+
+impl Peak {
+    /// Initial peak before any positive value is seen.
+    pub const ZERO: Peak = Peak(0.0);
+
+    /// Raises the peak to `value` when larger, or poisons to positive `NaN` when `value` is `NaN`.
+    pub fn raise(&mut self, value: f64) {
+        if value.is_nan() {
+            self.0 = f64::NAN;
+        } else if value.total_cmp(&self.0).is_gt() {
+            self.0 = value;
+        }
+    }
+
+    /// Raises the peak to `value.abs()`, preserving `NaN`.
+    pub fn raise_abs(&mut self, value: f64) {
+        self.raise(value.abs());
+    }
+
+    /// Returns the largest value observed, `0.0` if none was positive, or `NaN`.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl Default for Peak {
+    fn default() -> Peak {
+        Peak::ZERO
+    }
+}
+
 /// Constructs a compile-time-checked [`FiniteF64`] constant, failing compilation on `NaN` or
 /// infinity rather than falling back silently.
 #[macro_export]

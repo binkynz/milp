@@ -2,6 +2,7 @@
 
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::IndexVec;
+use milp_core::util::{narrow_model_i64, shift_endpoint_i128};
 
 use super::SiftingEngine;
 use super::pricing::{Candidate, Objective};
@@ -10,6 +11,7 @@ use crate::error::Error;
 use crate::model::Model;
 use crate::slot::{Row, Var};
 use crate::state::Status;
+use crate::vector::Table;
 
 /// Smallest seed and pricing batch.
 const MIN_BATCH: usize = 8;
@@ -60,7 +62,7 @@ impl SiftingEngine<'_, '_> {
     pub(super) fn seed(&mut self) -> Result<(), Error> {
         let mut ranked = Vec::with_capacity(self.model.var_count());
         for (var, &status) in self.resting.iter() {
-            let cost = Self::entry(self.core.state().costs(), var)?;
+            let cost = self.core.state().costs().at(var)?;
             let basic = self.warm.as_ref().is_some_and(|warm| warm.is_basic(var));
             let score = match status {
                 _ if basic => f64::INFINITY,
@@ -109,7 +111,7 @@ impl SiftingEngine<'_, '_> {
                 continue;
             }
             let (rc, _) = self.reduced_cost(var, Objective::Cost)?;
-            let cost = Self::entry(self.core.state().costs(), var)?;
+            let cost = self.core.state().costs().at(var)?;
             let score = rc.abs();
             if score > KEEP_REDUCED_COST * (1.0 + cost.abs()) {
                 idle.push(Candidate { var, score });
@@ -161,12 +163,12 @@ impl SiftingEngine<'_, '_> {
         }
 
         let mut builder = Model::builder().with_sense(self.model.sense());
-        let Some(offset) = Self::model_range(offset) else {
+        let Some(offset) = narrow_model_i64(offset) else {
             return Ok(Restriction::Overflow);
         };
         builder.set_obj_offset(offset)?;
         for (row, interval) in self.core.state().row_bounds().iter() {
-            let shift = Self::entry(&shifts, row)?;
+            let shift = shifts.at(row)?;
             let Some(interval) = Self::shifted(interval, shift) else {
                 return Ok(Restriction::Overflow);
             };
@@ -176,7 +178,7 @@ impl SiftingEngine<'_, '_> {
         // A copy, since polling for a stop borrows the engine.
         let columns = self.columns.clone();
         for &var in columns.as_slice() {
-            let bounds = Self::entry(self.core.state().bounds(), var)?;
+            let bounds = self.core.state().bounds().at(var)?;
             let cost = self.model.obj_coeff(var).ok_or(Error::DimensionMismatch)?;
             let (rows, coeffs) = self.model.col(var).ok_or(Error::DimensionMismatch)?;
             entries.clear();
@@ -194,8 +196,8 @@ impl SiftingEngine<'_, '_> {
 
     /// Returns the exact value a pinned column rests at.
     fn pinned_value(&self, var: Var) -> Result<i64, Error> {
-        let interval = Self::entry(self.core.state().bounds(), var)?;
-        let endpoint = match Self::entry(&self.resting, var)? {
+        let interval = self.core.state().bounds().at(var)?;
+        let endpoint = match self.resting.at(var)? {
             Status::AtLower | Status::Fixed => *interval.lower(),
             Status::AtUpper => *interval.upper(),
             Status::SuperBasic => Endpoint::Finite(0),
@@ -206,18 +208,9 @@ impl SiftingEngine<'_, '_> {
 
     /// Returns `interval - shift`, or `None` when a finite endpoint leaves the model range.
     fn shifted(interval: &Interval<i64>, shift: i128) -> Option<Interval<i64>> {
-        let translate = |endpoint: &Endpoint<i64>| match endpoint {
-            Endpoint::Unbounded => Some(Endpoint::Unbounded),
-            Endpoint::Finite(value) => i128::from(*value)
-                .checked_sub(shift)
-                .and_then(Self::model_range)
-                .map(Endpoint::Finite),
-        };
-        Interval::new(translate(interval.lower())?, translate(interval.upper())?).ok()
-    }
-
-    /// Narrows `value` to the range a model accepts, which excludes `i64::MIN`.
-    fn model_range(value: i128) -> Option<i64> {
-        i64::try_from(value).ok().filter(|&v| v != i64::MIN)
+        let delta = shift.checked_neg()?;
+        let lo = shift_endpoint_i128(*interval.lower(), delta)?;
+        let hi = shift_endpoint_i128(*interval.upper(), delta)?;
+        Interval::new(lo, hi).ok()
     }
 }

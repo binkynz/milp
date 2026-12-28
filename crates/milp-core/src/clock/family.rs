@@ -219,7 +219,10 @@ impl FamilyWeights {
     /// Prices `ops` operations in `family` into saturating [`Work`].
     #[must_use]
     pub const fn price(self, family: CounterFamily, ops: Ops) -> Work {
-        Work::new(ops.get().saturating_mul(self.rate(family) as u64))
+        Work::new(
+            ops.get()
+                .saturating_mul(crate::util::u32_to_u64(self.rate(family))),
+        )
     }
 
     /// Prices a full [`UnweightedStats`] snapshot into saturating [`Work`].

@@ -12,6 +12,7 @@ use crate::basis::{DEFAULT_DEVEX_RESET_PERIOD, PricingWeights, RefactorReason};
 use crate::error::Error;
 use crate::slot::{self, Col, Position};
 use crate::state::{self, Status};
+use crate::vector::Table;
 
 /// Result of one attempted iteration.
 pub(super) enum Iteration {
@@ -88,7 +89,7 @@ impl DualEngine<'_, '_> {
         let primal_tol = self.core.policy().primal_tol().get();
         let mut best: Option<(LeavingRow, f64)> = None;
         for (position, &col) in state.partition().basic_cols().iter() {
-            let x = Self::entry(state.primal(), col)?;
+            let x = state.primal().at(col)?;
             if !x.is_finite() {
                 return Err(Error::NumericalFailure {
                     stage: "dual_primal_value",
@@ -202,7 +203,7 @@ impl DualEngine<'_, '_> {
                 continue;
             }
             // A reduced cost already past zero within tolerance blocks immediately.
-            let rc_mag = (self.reduced_cost(col)? * oriented.signum()).max(0.0);
+            let rc_mag = milp_core::util::f64_max(self.reduced_cost(col)? * oriented.signum(), 0.0);
             let dual_tol = self.dual_tol(col)?;
             self.ratio
                 .push(Candidate::new(col, rc_mag, oriented, dual_tol, width));
@@ -232,7 +233,7 @@ impl DualEngine<'_, '_> {
         if !pivot.is_finite() || !expected.is_finite() {
             return Ok(false);
         }
-        let largest = pivot.abs().max(expected.abs());
+        let largest = milp_core::util::f64_max(pivot.abs(), expected.abs());
         let agrees =
             pivot * expected > 0.0 && (pivot - expected).abs() <= PIVOT_AGREEMENT * largest;
         Ok(agrees && pivot.abs() > self.core.policy().pivot_tol().get())
@@ -267,11 +268,11 @@ impl DualEngine<'_, '_> {
         let pivot = self.alpha.get(p).ok_or(Error::DimensionMismatch)?;
         let flipped = self.flip_sol.get(p).ok_or(Error::DimensionMismatch)?;
         let primal_step = (leaving.excess - flipped) / pivot;
-        let entering_x = Self::entry(self.core.state().primal(), entering.col)? + primal_step;
+        let entering_x = self.core.state().primal().at(entering.col)? + primal_step;
         if !primal_step.is_finite() || !entering_x.is_finite() {
             return Ok(Iteration::Breakdown);
         }
-        let leaving_status = if self.range(leaving.col)?.fixed {
+        let leaving_status = if self.range(leaving.col)?.is_fixed {
             Status::Fixed
         } else if leaving.excess > 0.0 {
             Status::AtUpper
@@ -300,8 +301,8 @@ impl DualEngine<'_, '_> {
             self.rest_at(flip.col, next)?;
         }
         self.update_primals(leaving, primal_step)?;
-        *Self::entry_mut(self.core.state_mut().primal_mut(), entering.col)? = entering_x;
-        *Self::entry_mut(self.core.state_mut().primal_mut(), leaving.col)? = leaving.bound;
+        *self.core.state_mut().primal_mut().at_mut(entering.col)? = entering_x;
+        *self.core.state_mut().primal_mut().at_mut(leaving.col)? = leaving.bound;
 
         let dual_step = self.update_duals(leaving, entering)?;
         self.update_weights(p, leaving.col)?;
@@ -330,7 +331,7 @@ impl DualEngine<'_, '_> {
                     .partition()
                     .basic_col(position)
                     .ok_or(Error::DimensionMismatch)?;
-                *Self::entry_mut(state.primal_mut(), col)? -= factor * delta;
+                *state.primal_mut().at_mut(col)? -= factor * delta;
             }
         }
         Ok(())
@@ -343,8 +344,8 @@ impl DualEngine<'_, '_> {
         if entering.rc_mag == 0.0 {
             let rc = self.reduced_cost(entering.col)?;
             if rc != 0.0 {
-                *Self::entry_mut(&mut self.shifts, entering.col)? -= rc;
-                self.progress.shifted = true;
+                *self.shifts.at_mut(entering.col)? -= rc;
+                self.progress.is_shifted = true;
             }
         }
         let step = leaving.direction() * entering.rc_mag / entering.oriented.abs();
@@ -352,15 +353,15 @@ impl DualEngine<'_, '_> {
         if step != 0.0 {
             for &row in self.rho.touched() {
                 let delta = self.rho.get(row).ok_or(Error::DimensionMismatch)?;
-                *Self::entry_mut(state.dual_mut(), row)? += step * delta;
+                *state.dual_mut().at_mut(row)? += step * delta;
             }
             for &col in self.row_vals.touched() {
                 let delta = self.row_vals.get(col).ok_or(Error::DimensionMismatch)?;
-                *Self::entry_mut(state.reduced_costs_mut(), col)? -= step * delta;
+                *state.reduced_costs_mut().at_mut(col)? -= step * delta;
             }
         }
-        *Self::entry_mut(state.reduced_costs_mut(), entering.col)? = 0.0;
-        *Self::entry_mut(state.reduced_costs_mut(), leaving.col)? = -step;
+        *state.reduced_costs_mut().at_mut(entering.col)? = 0.0;
+        *state.reduced_costs_mut().at_mut(leaving.col)? = -step;
         Ok(step)
     }
 
@@ -375,7 +376,7 @@ impl DualEngine<'_, '_> {
                     norm_sq += entry * entry;
                 }
                 for &position in self.tau.touched() {
-                    *Self::entry_mut(&mut self.tau_dense, position)? =
+                    *self.tau_dense.at_mut(position)? =
                         self.tau.get(position).ok_or(Error::DimensionMismatch)?;
                 }
                 self.scatter_alpha()?;
@@ -396,10 +397,10 @@ impl DualEngine<'_, '_> {
             }
         };
         for &position in self.alpha.touched() {
-            *Self::entry_mut(&mut self.alpha_dense, position)? = 0.0;
+            *self.alpha_dense.at_mut(position)? = 0.0;
         }
         for &position in self.tau.touched() {
-            *Self::entry_mut(&mut self.tau_dense, position)? = 0.0;
+            *self.tau_dense.at_mut(position)? = 0.0;
         }
         let restart = match result {
             Ok(due) => due,
@@ -442,7 +443,7 @@ impl DualEngine<'_, '_> {
 
     fn scatter_alpha(&mut self) -> Result<(), Error> {
         for &position in self.alpha.touched() {
-            *Self::entry_mut(&mut self.alpha_dense, position)? =
+            *self.alpha_dense.at_mut(position)? =
                 self.alpha.get(position).ok_or(Error::DimensionMismatch)?;
         }
         Ok(())

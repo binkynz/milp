@@ -5,10 +5,10 @@
 //! [`Error::Invariant`] is reserved strictly for impossible internal bugs and
 //! never used for capacity limits, invalid inputs, or singular bases.
 
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 /// Errors produced by `milp-simplex` model construction, policy validation,
 /// basis operations, and exact certification.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum Error {
     /// Model contains no decision variables or no problem content.
     #[error("linear program model is empty")]

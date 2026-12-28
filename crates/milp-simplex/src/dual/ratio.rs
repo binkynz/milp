@@ -138,13 +138,13 @@ impl RatioTest {
     /// candidate and how many candidates precede its group.
     fn select_long_step(&mut self, excess: f64, primal_tol: f64) -> Option<(usize, Candidate)> {
         let mut floor = f64::INFINITY;
-        let mut largest = 0.0_f64;
+        let mut largest = milp_core::units::Peak::ZERO;
         for cand in self.candidates.iter_mut().rev() {
-            floor = floor.min(cand.relaxed_floor);
+            floor = milp_core::util::f64_min(floor, cand.relaxed_floor);
             cand.relaxed_floor = floor;
-            largest = largest.max(cand.oriented.abs());
+            largest.raise_abs(cand.oriented);
         }
-        let stable = largest * STABLE_PIVOT_FRACTION;
+        let stable = largest.get() * STABLE_PIVOT_FRACTION;
 
         let mut slope = excess;
         let mut passed = 0;

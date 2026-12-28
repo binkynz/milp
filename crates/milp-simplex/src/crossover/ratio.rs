@@ -50,7 +50,10 @@ impl CrossoverEngine<'_> {
     /// Returns the magnitude below which an entry of a vector with largest entry `largest`
     /// is treated as roundoff rather than as a pivot.
     pub(super) fn pivot_floor(&self, largest: f64) -> f64 {
-        (RELATIVE_PIVOT_TOL * largest).max(self.core.policy().pivot_tol().get())
+        milp_core::util::f64_max(
+            RELATIVE_PIVOT_TOL * largest,
+            self.core.policy().pivot_tol().get(),
+        )
     }
 
     /// Returns the bound at which the reduced cost of `col` holds it, if it is close to one.
@@ -86,12 +89,13 @@ impl CrossoverEngine<'_> {
     /// Returns [`Error::NumericalFailure`] when a ratio is not finite.
     pub(super) fn find_blocker(&self, sign: f64, rule: Rule) -> Result<Option<Blocker>, Error> {
         let tol = self.core.policy().primal_tol().get();
-        let largest = self
-            .image
-            .touched()
-            .iter()
-            .filter_map(|&position| self.image.get(position))
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+        let mut peak = milp_core::units::Peak::ZERO;
+        for &position in self.image.touched() {
+            if let Some(value) = self.image.get(position) {
+                peak.raise_abs(value);
+            }
+        }
+        let largest = peak.get();
         let pivot_tol = self.pivot_floor(largest);
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut reach = f64::INFINITY;
@@ -134,12 +138,12 @@ impl CrossoverEngine<'_> {
                     stage: "crossover_ratio",
                 });
             }
-            let ratio = signed.max(0.0);
+            let ratio = milp_core::util::f64_max(signed, 0.0);
             let relaxed = match rule {
-                Rule::Face | Rule::Stable => (signed + tol / speed).max(0.0),
+                Rule::Face | Rule::Stable => milp_core::util::f64_max(signed + tol / speed, 0.0),
                 Rule::LowestIndex => ratio,
             };
-            reach = reach.min(relaxed);
+            reach = milp_core::util::f64_min(reach, relaxed);
             candidates.push(Candidate {
                 position,
                 col,

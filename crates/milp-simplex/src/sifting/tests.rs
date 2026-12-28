@@ -5,7 +5,6 @@ use milp_core::index::{IndexVec, Key};
 use milp_core::rng::DeterministicRng;
 use milp_core::util::i64_to_f64;
 use milp_exact::value::Value;
-use milp_exact::wide::Wide;
 use proptest::prelude::*;
 
 use super::pricing::{Candidate, Objective};
@@ -69,22 +68,7 @@ fn var(idx: usize) -> Var {
 
 /// Recovers the nearby small-denominator rational of a basic solution coordinate.
 fn rational(value: f64) -> Value {
-    let mut numer = (1_i64, 0_i64);
-    let mut denom = (0_i64, 1_i64);
-    let mut rest = value;
-    for _ in 0..24 {
-        let whole = rest.floor();
-        #[expect(clippy::cast_possible_truncation, reason = "small test coordinates")]
-        let digit = whole as i64;
-        numer = (digit * numer.0 + numer.1, numer.0);
-        denom = (digit * denom.0 + denom.1, denom.0);
-        let approx = i64_to_f64(numer.0) / i64_to_f64(denom.0);
-        if (approx - value).abs() <= 1e-12 * (1.0 + value.abs()) {
-            break;
-        }
-        rest = 1.0 / (rest - whole);
-    }
-    Value::new(Wide::from_i64(numer.0), Wide::from_i64(denom.0)).expect("rational")
+    Value::reconstruct_f64(value, 1_000_000_000, 1e-12).expect("rational")
 }
 
 /// Recovers a ray entry by entry. Its raw entries are ratios of small determinants, which

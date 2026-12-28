@@ -17,7 +17,7 @@ use crate::error::Error;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{Col, Position, Row, Var};
 use crate::state::{self, Status};
-use crate::vector::{Dense, Table};
+use crate::vector::Table;
 
 /// Moves shorter than this count as degenerate.
 const DEGENERATE_STEP: f64 = 1e-11;
@@ -161,7 +161,7 @@ impl CrossoverEngine<'_> {
     /// Returns the phase-one costs of basic variables, or `None` when all are feasible.
     fn violation_costs(&self) -> Result<Option<IndexVec<Position, f64>>, Error> {
         let tol = self.core.policy().primal_tol().get();
-        let mut costs: IndexVec<Position, f64> = Dense::constant(self.model.row_count(), 0.0);
+        let mut costs: IndexVec<Position, f64> = IndexVec::constant(self.model.row_count(), 0.0);
         let mut is_violated = false;
         for (position, &col) in self.core.state().partition().basic_cols().iter() {
             let value = self.value(col)?;
@@ -229,7 +229,7 @@ impl CrossoverEngine<'_> {
         };
         if let Some((bound, side)) = own {
             let gap = sign * (bound - value);
-            let span = gap.max(0.0);
+            let span = milp_core::util::f64_max(gap, 0.0);
             if blocker.is_none_or(|blocker| span.total_cmp(&blocker.step).is_le()) {
                 self.advance(entering, sign * span)?;
                 self.set_value(entering, bound)?;

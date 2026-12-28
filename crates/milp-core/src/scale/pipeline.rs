@@ -4,7 +4,7 @@ use milp_exact::{PositiveRational, Rational};
 
 use super::divisor::{GridLimit, Magnitude};
 use super::line::{Entry, Line, Owner};
-use super::shifts::System;
+use super::shifts::{Node, System};
 use super::{BOUND_LIMIT, COEFFICIENT_LIMIT, Error, ScaleFactors, ScaledProblem};
 use crate::coord::OrigCol;
 use crate::domain::{Endpoint, Interval};
@@ -96,7 +96,28 @@ fn equilibrate(
     lines: &[Line<'_>],
     col_scales: &mut Scales,
 ) -> Result<(), Error> {
+    let (mut system, nodes) = build_shift_system(raw, domains, lines, col_scales)?;
+    if system.is_satisfied() {
+        return Ok(());
+    }
+
+    for line in lines {
+        line.refute_integral_part(raw)?;
+    }
+    if let Some(entry) = system.solve()? {
+        return Err(entry.unrepresentable(raw));
+    }
+    apply_shifts(&system, &nodes, col_scales)
+}
+
+fn build_shift_system(
+    raw: &RawProblem,
+    domains: &Domains,
+    lines: &[Line<'_>],
+    col_scales: &Scales,
+) -> Result<(System, IndexVec<OrigCol, Node>), Error> {
     let bound_bits = BOUND_LIMIT.ilog2();
+    let coeff_bits = COEFFICIENT_LIMIT.ilog2();
     let mut system = System::new();
     let mut nodes = IndexVec::<OrigCol, _>::with_capacity(raw.cols.len());
     for (col, column) in raw.cols.iter() {
@@ -108,7 +129,6 @@ fn equilibrate(
         nodes.push(node)?;
         let scale = col_scales.get_checked(col)?;
         for bound in ScaleFactors::finite_bounds(domains.get_checked(col)?) {
-            // A larger column scale makes the scaled bound smaller, so the column is the unit.
             if let Some(size) = Magnitude::of(&(bound / scale)) {
                 system.constrain(System::ORIGIN, node, size, bound_bits, Entry::Bound(col));
             }
@@ -120,8 +140,7 @@ fn equilibrate(
         for (col, value) in &primitive.terms {
             if let Some(size) = Magnitude::of(value) {
                 let entry = Entry::Coefficient(line.owner, *col);
-                let bits = COEFFICIENT_LIMIT.ilog2();
-                system.constrain(*nodes.get_checked(*col)?, unit, size, bits, entry);
+                system.constrain(*nodes.get_checked(*col)?, unit, size, coeff_bits, entry);
             }
         }
         if let Owner::Row(row) = line.owner {
@@ -130,16 +149,14 @@ fn equilibrate(
             }
         }
     }
-    if system.is_satisfied() {
-        return Ok(());
-    }
+    Ok((system, nodes))
+}
 
-    for line in lines {
-        line.refute_integral_part(raw)?;
-    }
-    if let Some(entry) = system.solve()? {
-        return Err(entry.unrepresentable(raw));
-    }
+fn apply_shifts(
+    system: &System,
+    nodes: &IndexVec<OrigCol, Node>,
+    col_scales: &mut Scales,
+) -> Result<(), Error> {
     for (col, scale) in col_scales.iter_mut() {
         let exponent = system.exponent(*nodes.get_checked(col)?)?;
         let exponent = i32::try_from(exponent).map_err(|_| Error::CapacityExceeded)?;

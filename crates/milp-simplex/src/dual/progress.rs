@@ -25,7 +25,7 @@ const STALL_GAIN: f64 = 1e-12;
 pub(super) struct LoopState {
     pub(super) rule: RatioRule,
     /// Set while any working cost differs from the original.
-    pub(super) shifted: bool,
+    pub(super) is_shifted: bool,
     pub(super) pivots_since_recompute: u64,
     pub(super) stall_count: u64,
     pub(super) perturbations: u32,
@@ -39,7 +39,7 @@ impl LoopState {
     pub(super) const fn new() -> LoopState {
         LoopState {
             rule: RatioRule::HarrisFlip,
-            shifted: false,
+            is_shifted: false,
             pivots_since_recompute: 0,
             stall_count: 0,
             perturbations: 0,

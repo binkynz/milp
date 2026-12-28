@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::index::{BitSet, IndexVec, Key};
-use milp_core::util::{u32_to_usize, usize_to_u64};
+use milp_core::util::{narrow_model_i64, shift_endpoint_i128, u32_to_usize, usize_to_u64};
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 
@@ -616,7 +616,7 @@ impl Shifted {
     ) -> Result<bool, Error> {
         let obj = model.obj_coeff(var).ok_or(Error::DimensionMismatch)?;
         let Some(obj_offset) =
-            Shifted::narrow(i128::from(self.obj_offset) + i128::from(obj) * i128::from(value))
+            narrow_model_i64(i128::from(self.obj_offset) + i128::from(obj) * i128::from(value))
         else {
             return Ok(false);
         };
@@ -648,16 +648,6 @@ impl Shifted {
     }
 
     fn shift(endpoint: Endpoint<i64>, delta: i128) -> Option<Endpoint<i64>> {
-        match endpoint {
-            Endpoint::Unbounded => Some(Endpoint::Unbounded),
-            Endpoint::Finite(value) => {
-                Shifted::narrow(i128::from(value) - delta).map(Endpoint::Finite)
-            }
-        }
-    }
-
-    /// Narrows to `i64`, rejecting `i64::MIN` as [`Model`] does.
-    fn narrow(value: i128) -> Option<i64> {
-        i64::try_from(value).ok().filter(|&v| v != i64::MIN)
+        shift_endpoint_i128(endpoint, delta.checked_neg()?)
     }
 }

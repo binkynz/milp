@@ -599,7 +599,7 @@ impl ExactBasis {
             if !sum.is_finite() {
                 return Ok(None);
             }
-            max_abs = max_abs.max(sum.abs());
+            max_abs = milp_core::util::f64_max(max_abs, sum.abs());
             g_basic_vars.push(sum);
         }
 
@@ -610,7 +610,7 @@ impl ExactBasis {
                 if !g_val.is_finite() {
                     return Ok(None);
                 }
-                max_abs = max_abs.max(g_val.abs());
+                max_abs = milp_core::util::f64_max(max_abs, g_val.abs());
                 basic_logicals.push((row, g_val));
             }
         }
@@ -695,7 +695,7 @@ impl ExactBasis {
             if !val.is_finite() {
                 return Ok(None);
             }
-            max_nb = max_nb.max(val.abs());
+            max_nb = milp_core::util::f64_max(max_nb, val.abs());
         }
         let mut nb_logical_raw: Vec<f64> = Vec::with_capacity(self.dim);
         for &row in &self.nb_rows {
@@ -708,7 +708,7 @@ impl ExactBasis {
             if !sum.is_finite() {
                 return Ok(None);
             }
-            max_nb = max_nb.max(sum.abs());
+            max_nb = milp_core::util::f64_max(max_nb, sum.abs());
             nb_logical_raw.push(sum);
         }
         if !max_nb.is_finite() || max_nb <= 0.0 {

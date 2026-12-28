@@ -22,7 +22,7 @@ mod warm;
 mod working;
 
 use milp_core::clock::{CounterFamily, Ops};
-use milp_core::index::{BitSet, IndexVec, Key};
+use milp_core::index::{BitSet, IndexVec};
 use milp_core::util::usize_to_u64;
 
 use self::pricing::{Candidate, Objective};
@@ -36,6 +36,7 @@ use crate::model::Model;
 use crate::outcome::PhaseOutcome;
 use crate::slot::{self, Row, Var};
 use crate::state::Status;
+use crate::vector::Table;
 
 /// Columns per row above which a model counts as wide.
 const WIDE_RATIO: usize = 2;
@@ -283,7 +284,7 @@ impl<'a, 'clock> SiftingEngine<'a, 'clock> {
         let mut ray = IndexVec::with_capacity(self.model.var_count());
         ray.fill(self.model.var_count(), 0.0);
         for (sub_var, &value) in restricted.iter() {
-            let var = Self::entry(&self.columns, sub_var)?;
+            let var = self.columns.at(sub_var)?;
             *ray.get_mut(var).ok_or(Error::DimensionMismatch)? = value;
         }
         Ok(ray)
@@ -318,7 +319,7 @@ impl<'a, 'clock> SiftingEngine<'a, 'clock> {
             if status.is_basic() {
                 continue;
             }
-            let rc = Self::entry(state.reduced_costs(), col)?;
+            let rc = state.reduced_costs().at(col)?;
             let tol = self.dual_tol(state.col_cost(col)?);
             if !rc.is_finite() || status.dual_violation(rc, tol) > 0.0 {
                 return Ok(false);
@@ -347,10 +348,6 @@ impl<'a, 'clock> SiftingEngine<'a, 'clock> {
         let ops = Ops::new(usize_to_u64(std::mem::take(&mut self.pending_ops)));
         let _ = self.control.record(CounterFamily::Scan, ops);
         self.control.stop_reason()
-    }
-
-    fn entry<K: Key, V: Copy>(table: &IndexVec<K, V>, key: K) -> Result<V, Error> {
-        table.get(key).copied().ok_or(Error::DimensionMismatch)
     }
 }
 

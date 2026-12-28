@@ -166,7 +166,7 @@ impl PrimalEngine<'_, '_> {
         let delta = entering.sign * blocking.step;
         self.move_basics(delta)?;
         self.set_primal(entering.col, entering_x + delta)?;
-        if blocking.past {
+        if blocking.is_past {
             // A zero step leaves the column where it is, so its bound moves instead.
             self.bounds.shift(blocking.col, blocking.side, leaving_x)?;
         }
@@ -348,7 +348,7 @@ impl PrimalEngine<'_, '_> {
             .is_gt()
         {
             state.stall_count = 0;
-            state.bland = false;
+            state.is_bland = false;
         } else {
             state.stall_count = state.stall_count.saturating_add(1);
         }

@@ -445,7 +445,7 @@ fn bland_rule_alone_terminates() {
     engine.start().expect("start");
     engine.loop_state.perturb_rounds = MAX_PERTURB_ROUNDS;
     for _ in 0..100 {
-        engine.loop_state.bland = true;
+        engine.loop_state.is_bland = true;
         if let Some(outcome) = engine.advance().expect("advance") {
             let value = certify(&lp, &outcome, &core).expect("optimal");
             assert!((value + 5.0).abs() < 1e-6);
@@ -686,19 +686,19 @@ fn devex_updates_follow_the_pivot_row_and_reset() {
                 reference += alpha * alpha;
             }
         }
-        let reference = reference.max(1e-4);
+        let reference = milp_core::util::f64_max(reference, 1e-4);
         for (col, status) in old_partition.col_status().iter() {
             if status.is_basic() || col == entering {
                 continue;
             }
             let ratio = transformed(&lp, &old_core, col).get(pos).expect("a") / pivot;
             let before = *old.get(col).expect("w");
-            let expected = before.max(ratio * ratio * reference);
+            let expected = milp_core::util::f64_max(before, ratio * ratio * reference);
             raised += u32::from(expected > before);
             let stored = *weights.get(col).expect("w");
             assert!((stored - expected).abs() <= 1e-7 * expected);
         }
-        let expected = (reference / (pivot * pivot)).max(1.0);
+        let expected = milp_core::util::f64_max(reference / (pivot * pivot), 1.0);
         let stored = *weights.get(leaving).expect("w");
         assert!((stored - expected).abs() <= 1e-7 * expected);
     });
@@ -973,7 +973,7 @@ fn stalling_triggers_perturbation_then_bland() {
         engine.loop_state.stall_count = stall;
         assert!(engine.advance().expect("advance").is_none());
         assert_eq!(engine.bounds.is_perturbed(), perturbed);
-        assert_eq!(engine.loop_state.bland, bland);
+        assert_eq!(engine.loop_state.is_bland, bland);
     }
 }
 

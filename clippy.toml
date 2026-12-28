@@ -18,6 +18,10 @@ disallowed-types = [
 disallowed-methods = [
   { path = "f64::partial_cmp", reason = "Use total_cmp or explicit NaN-safe ordering helpers." },
   { path = "f32::partial_cmp", reason = "Use total_cmp or explicit NaN-safe ordering helpers." },
+  { path = "f64::max", reason = "f64::max discards NaN; use milp_core::units::Peak or explicit NaN-preserving logic." },
+  { path = "f64::min", reason = "f64::min discards NaN; use explicit NaN-preserving total_cmp logic." },
+  { path = "f32::max", reason = "f32::max discards NaN; use explicit NaN-preserving logic." },
+  { path = "f32::min", reason = "f32::min discards NaN; use explicit NaN-preserving logic." },
   { path = "f64::to_bits", reason = "Use milp_exact::Dyadic or milp_core::util instead of hand-rolled IEEE-754 bit manipulation." },
   { path = "f64::from_bits", reason = "Use milp_exact::dyadic::mul_pow2 or milp_exact::Dyadic instead of hand-rolled IEEE-754 bit construction." },
   { path = "f32::to_bits", reason = "Use milp_exact::Dyadic or milp_core::util instead of hand-rolled IEEE-754 bit manipulation." },

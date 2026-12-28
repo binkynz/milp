@@ -72,7 +72,7 @@ mod hypersparse {
         for (pos, &expected) in factor.ftran(&rhs).expect("ftran").iter() {
             let got = x.get(pos).expect("in range");
             assert!(
-                (got - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+                (got - expected).abs() <= 1e-9 * milp_core::util::f64_max(expected.abs(), 1.0),
                 "ftran {pos:?}: {got} vs {expected}"
             );
         }
@@ -87,7 +87,7 @@ mod hypersparse {
         for (row, &expected) in factor.btran(&dual_rhs).expect("btran").iter() {
             let got = y.get(row).expect("in range");
             assert!(
-                (got - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+                (got - expected).abs() <= 1e-9 * milp_core::util::f64_max(expected.abs(), 1.0),
                 "btran {row:?}: {got} vs {expected}"
             );
         }

@@ -163,8 +163,8 @@ impl ColWeights {
         else {
             return Ok(false);
         };
-        let reference = entering_weight.max(floor);
-        let mut largest = 0.0_f64;
+        let reference = milp_core::util::f64_max(entering_weight, floor);
+        let mut largest = milp_core::units::Peak::ZERO;
         for &col in alpha_row.touched() {
             if col == exchange.entering {
                 continue;
@@ -172,19 +172,19 @@ impl ColWeights {
             let alpha = alpha_row.get(col).ok_or(Error::DimensionMismatch)?;
             let ratio = alpha / exchange.alpha;
             let weight = weights.get_mut(col).ok_or(Error::DimensionMismatch)?;
-            *weight = weight.max(ratio * ratio * reference);
-            largest = largest.max(*weight);
+            *weight = milp_core::util::f64_max(*weight, ratio * ratio * reference);
+            largest.raise(*weight);
         }
         let leaving = weights
             .get_mut(exchange.leaving)
             .ok_or(Error::DimensionMismatch)?;
         let next = reference / (exchange.alpha * exchange.alpha);
-        let overflowed = !ColWeights::store_finite(leaving, next.max(1.0));
-        largest = largest.max(*leaving);
+        let overflowed = !ColWeights::store_finite(leaving, milp_core::util::f64_max(next, 1.0));
+        largest.raise(*leaving);
         *updates = updates.saturating_add(1);
         Ok(overflowed
             || *updates >= DEFAULT_DEVEX_RESET_PERIOD
-            || largest.total_cmp(&DEVEX_GROWTH_LIMIT).is_gt())
+            || largest.get().total_cmp(&DEVEX_GROWTH_LIMIT).is_gt())
     }
 
     /// Applies the Forrest-Goldfarb recurrence over the pivot row, with
@@ -217,13 +217,13 @@ impl ColWeights {
             let square = ratio * ratio;
             let weight = weights.get_mut(col).ok_or(Error::DimensionMismatch)?;
             let next = *weight - 2.0 * ratio * dot + square * entering_weight;
-            let _ = ColWeights::store_finite(weight, next.max(1.0 + square));
+            let _ = ColWeights::store_finite(weight, milp_core::util::f64_max(next, 1.0 + square));
         }
         let leaving = weights
             .get_mut(exchange.leaving)
             .ok_or(Error::DimensionMismatch)?;
         let next = entering_weight / (exchange.alpha * exchange.alpha);
-        let _ = ColWeights::store_finite(leaving, next.max(floor));
+        let _ = ColWeights::store_finite(leaving, milp_core::util::f64_max(next, floor));
         Ok(())
     }
 

@@ -21,6 +21,7 @@ use crate::error::Error;
 use crate::model::Model;
 use crate::scale::Scaling;
 use crate::slot::{self, Col, Position, Row, Var};
+use crate::vector::Table;
 
 /// Classification of an extended column index as structural variable or row logical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -531,13 +532,13 @@ impl State {
             partition,
             scratch: Scratch::new(row_count_u32),
         };
-        state.initialize_values(model, scaling);
+        state.initialize_values(model, scaling)?;
         Ok(state)
     }
 
     /// Initializes nonbasic primal values at their active bounds, computes initial
     /// logical activities `s = A x`, and populates initial reduced costs (`y = 0`).
-    fn initialize_values(&mut self, model: &Model, scaling: &Scaling) {
+    fn initialize_values(&mut self, model: &Model, scaling: &Scaling) -> Result<(), Error> {
         for (var, &interval) in self.bounds.iter() {
             let col = structural_col(var);
             let value = match self.partition.status(col) {
@@ -548,33 +549,25 @@ impl State {
                 _ => 0,
             };
             let scaled = scaling.scale_primal(var, i64_to_f64(value));
-            if let Some(slot) = self.primal.get_mut(col) {
-                *slot = scaled;
-            }
-            let cost = self.costs.get(var).copied().unwrap_or(0.0);
-            if let Some(rc_slot) = self.reduced_costs.get_mut(col) {
-                *rc_slot = cost;
-            }
+            *self.primal.at_mut(col)? = scaled;
+            let cost = self.costs.at(var)?;
+            *self.reduced_costs.at_mut(col)? = cost;
         }
 
         for row_idx in 0..self.row_count {
-            let Ok(row) = slot::key_from_usize::<Row>("state.rows", row_idx) else {
-                break;
-            };
+            let row = slot::key_from_usize::<Row>("state.rows", row_idx)?;
             let mut activity = 0.0;
             if let Some((vars, coeffs)) = model.row(row) {
                 for (&var, &coeff) in vars.iter().zip(coeffs) {
-                    let x = self.primal.get(structural_col(var)).copied().unwrap_or(0.0);
+                    let x = self.primal.at(structural_col(var))?;
                     let a = scaling.scale_coeff(row, var, i64_to_f64(coeff));
                     activity += a * x;
                 }
             }
-            if let Ok(col) = logical_col(self.var_count, row)
-                && let Some(slot) = self.primal.get_mut(col)
-            {
-                *slot = activity;
-            }
+            let col = logical_col(self.var_count, row)?;
+            *self.primal.at_mut(col)? = activity;
         }
+        Ok(())
     }
 
     /// Returns the number of constraint rows.
