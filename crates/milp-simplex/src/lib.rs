@@ -2,21 +2,57 @@
 //!
 //! `milp-simplex` solves bounded linear programs over exact `i64` problem data and
 //! certifies every terminal status (optimal, infeasible Farkas ray, or unbounded
-//! primal ray) using exact arithmetic from `milp-exact`:
+//! primal ray) using exact arithmetic from `milp-exact`.
 //!
-//! - **`SimplexCore`**: reusable revised simplex kernel supporting warm-started
-//!   primal and dual solves, sparse LU basis updates, and deterministic pricing and
-//!   tie-breaking rules.
-//! - **`RunControl`**: explicit run-state coordination between the core pivot loop,
-//!   cooperative cancellation, and caller-provided work accounting.
-//! - **Role-typed `BudgetCap` / `StopCap`**: compile-time separation between hard
-//!   global stopping caps and scoped phase/probe budgets so inner sub-solves cannot
-//!   overrun outer deterministic limits.
+//! Foundation modules:
+//!
+//! - [`error`]: single structured crate-level [`Error`] enum (zero free-form strings).
+//! - [`slot`]: typed `u32` slot indices ([`slot::Var`], [`slot::Row`],
+//!   [`slot::Position`], [`slot::Col`]) over [`milp_core::index::Key`].
+//! - [`counter`]: deterministic [`counter::RunControl`] and [`counter::Tallies`]
+//!   built directly on [`milp_core::clock`].
+//! - [`policy`]: lean validated [`policy::SimplexPolicy`] with
+//!   [`milp_core::units::FiniteF64`] tolerances.
+//! - [`sparse`]: encapsulated CSC/CSR [`sparse::Lines`]/[`sparse::Matrix`],
+//!   [`sparse::Bitmap`], and [`sparse::Scattered`] accumulator.
+//! - [`model`]: immutable exact `i64` LP [`model::Model`] and validated
+//!   [`model::Builder`].
+//! - [`scale`]: deterministic dyadic row/column equilibration ([`scale::Scaling`]).
+//! - [`state`]: single-owner working [`state::State`], [`state::Partition`], and
+//!   [`state::Scratch`] buffers.
+//! - [`factor`]: sparse Markowitz LU [`factor::Factorization`], Forrest-Tomlin
+//!   [`factor::RowEta`] updates, and hyper-sparse FTRAN/BTRAN solves.
+//! - [`basis`]: basis inverse lifecycle ([`basis::SimplexCore`]),
+//!   [`basis::RefactorTrigger`], and algebraic [`basis::PricingWeights`].
+//! - [`bound`]: exact bound tightening, reversible [`bound::Change`] records, and
+//!   384-bit implied row activity bounds.
+//! - [`cert`]: exact 384-bit [`milp_exact::value::Value`] residual checks and
+//!   optimality, Farkas, and unbounded-ray certificates.
 //!
 //! # References
 //!
 //! - D. L. Applegate, W. Cook, S. Dash, and D. G. Espinoza (2007), "Exact Solutions
 //!   to Linear Programming Problems", *Operations Research Letters*.
+//! - J. J. H. Forrest and J. A. Tomlin (1972), "Updated triangular factors of the
+//!   basis to maintain sparsity in the product form simplex method",
+//!   *Mathematical Programming*.
+//! - J. J. H. Forrest and D. Goldfarb (1992), "Steepest-edge simplex algorithms for
+//!   linear programming", *Mathematical Programming*.
 
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+pub mod basis;
+pub mod bound;
+pub mod cert;
+pub mod counter;
+pub mod error;
+pub mod factor;
+pub mod model;
+pub mod policy;
+pub mod scale;
+pub mod slot;
+pub mod sparse;
+pub mod state;
+
+pub use self::error::Error;
