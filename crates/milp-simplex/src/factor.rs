@@ -41,10 +41,6 @@ pub struct Factorization {
     col_perm: IndexVec<Position, Position>,
     inv_col_perm: IndexVec<Position, Position>,
     lower_cols: IndexVec<Position, Vec<(Position, f64)>>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by reach-based BTRAN in factor/solve.rs")
-    )]
     lower_rows: IndexVec<Position, Vec<(Position, f64)>>,
     upper_rows: IndexVec<Position, Vec<(Position, f64)>>,
     upper_cols: IndexVec<Position, Vec<(Position, f64)>>,
@@ -200,10 +196,6 @@ impl Factorization {
     }
 
     /// Returns the strictly lower factor rows `L[i, k]` sorted ascending by `k`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by reach-based BTRAN in factor/solve.rs")
-    )]
     #[must_use]
     pub(super) const fn lower_rows(&self) -> &IndexVec<Position, Vec<(Position, f64)>> {
         &self.lower_rows
