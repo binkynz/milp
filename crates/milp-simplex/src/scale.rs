@@ -247,7 +247,7 @@ fn normal_pow2(exp: i32) -> f64 {
 /// Multiplies `value` by exact power of two `2^exp` via IEEE 754 exponent construction.
 #[must_use]
 pub fn mul_pow2(value: f64, mut exp: i32) -> f64 {
-    if exp == 0 || !value.is_finite() || (value.to_bits() << 1) == 0 {
+    if exp == 0 || !value.is_finite() || value.abs().total_cmp(&0.0).is_eq() {
         return value;
     }
     let mut out = value;

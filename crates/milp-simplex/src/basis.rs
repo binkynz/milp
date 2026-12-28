@@ -6,6 +6,7 @@ mod weights;
 
 use milp_core::clock::Ops;
 use milp_core::index::IndexVec;
+use milp_core::sparse::Lines;
 use milp_core::units::FiniteF64;
 use milp_core::util::usize_to_u64;
 
@@ -18,7 +19,6 @@ use crate::model::Model;
 use crate::policy::SimplexPolicy;
 use crate::scale::Scaling;
 use crate::slot::{self, Col, Position, Row};
-use crate::sparse::Lines;
 use crate::state::{self, ColumnKind, State, Status, signed_i64_to_f64};
 
 /// Default residual drift multiplier above `primal_tol` / `dual_tol` triggering refactorization.
@@ -48,11 +48,9 @@ impl SimplexCore {
         policy.validate()?;
         let scaling = Scaling::compute(model, policy.scaling());
         let state = State::from_model(model, &scaling)?;
-        let weights = PricingWeights::new(
-            policy.pricing(),
-            model.row_count(),
-            policy.min_edge_weight(),
-        );
+        let row_count_u32 = slot::checked_len("basis.rows", model.row_count())?;
+        let weights =
+            PricingWeights::new(policy.pricing(), row_count_u32, policy.min_edge_weight());
         let drift_raw = policy.primal_tol().get().max(policy.dual_tol().get()) * DRIFT_FACTOR;
         let drift_limit = FiniteF64::new(drift_raw).unwrap_or(FiniteF64::ONE);
         let trigger = RefactorTrigger::new(policy.refactor(), drift_limit);
@@ -281,8 +279,12 @@ impl SimplexCore {
         let mut rhs: IndexVec<Row, f64> = IndexVec::with_capacity(dim);
         rhs.fill(dim, 0.0);
 
-        for (var_idx, rows, coeffs) in model.by_col().all_lines() {
-            let var = slot::key_from_usize::<slot::Var>("basis.vars", var_idx)?;
+        let by_col = model.by_col();
+        for var_u32 in 0..by_col.line_count() {
+            let Some((rows, coeffs)) = by_col.line(var_u32) else {
+                continue;
+            };
+            let var = slot::Var::new(var_u32);
             let col = state::structural_col(var);
             if self.state.partition().is_basic(col) {
                 continue;
@@ -433,26 +435,31 @@ fn build_basis_columns(
     state: &State,
 ) -> Result<Lines<Row, f64>, Error> {
     let dim = model.row_count();
+    let dim_u32 = slot::checked_len("basis.rows", dim)?;
     let var_count = model.var_count();
-    let mut triplets: Vec<(Position, Row, f64)> = Vec::new();
-    for (pos, &col) in state.partition().basic_cols().iter() {
+    let mut columns = Lines::with_capacity(dim_u32, dim, dim);
+    let mut line_buf: Vec<(Row, f64)> = Vec::new();
+    for (_, &col) in state.partition().basic_cols().iter() {
+        line_buf.clear();
         match state::classify_col(var_count, dim, col)? {
             ColumnKind::Structural(var) => {
                 let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
+                line_buf.reserve(rows.len());
                 for (&row, &coeff) in rows.iter().zip(coeffs) {
                     if coeff == 0 {
                         continue;
                     }
                     let scaled = scaling.scale_coeff(row, var, signed_i64_to_f64(coeff));
-                    triplets.push((pos, row, scaled));
+                    line_buf.push((row, scaled));
                 }
             }
             ColumnKind::Logical(row) => {
-                triplets.push((pos, row, -1.0));
+                line_buf.push((row, -1.0));
             }
         }
+        let _ = columns.push_line(line_buf.iter().copied())?;
     }
-    Lines::from_triplets(dim, &triplets)
+    Ok(columns)
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 use milp_core::clock::{BudgetCap, CancelToken, DetClock, FamilyWeights, Ops, StopCap, Work};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
-use milp_core::index::IndexVec;
+use milp_core::index::{BitSet, IndexVec};
+use milp_core::sparse::{Lines, Matrix, Scattered};
 use milp_core::units::FiniteF64;
 use milp_exact::value::Value;
 use milp_simplex::basis::{PricingWeights, RefactorReason, RefactorTrigger, SimplexCore};
@@ -15,7 +16,6 @@ use milp_simplex::factor::Factorization;
 use milp_simplex::model::Model;
 use milp_simplex::policy::{PricingMode, RefactorLimits, ScalingMode, SimplexPolicy};
 use milp_simplex::slot::{Position, Row, Var};
-use milp_simplex::sparse::{Bitmap, Matrix, Scattered};
 use milp_simplex::state::{Status, structural_col};
 use proptest::prelude::*;
 
@@ -50,31 +50,31 @@ fn mat_t_mul_vec(dim: usize, triplets: &[(Row, Position, f64)], y: &[f64]) -> Ve
 proptest! {
     #[test]
     fn bitmap_and_scattered_preserve_sorted_support(
-        len in 1_usize..64,
-        ops in prop::collection::vec((0_usize..64, -20_i32..20), 0..40),
+        len in 1_u32..64,
+        ops in prop::collection::vec((0_u32..64, -20_i32..20), 0..40),
     ) {
-        let mut bitmap = Bitmap::new(len);
+        let len_usize = usize::try_from(len).expect("small len");
+        let mut bitmap: BitSet<Var> = BitSet::new(len);
         let mut scattered: Scattered<Var> = Scattered::new(len);
-        let mut expected = vec![0.0_f64; len];
+        let mut expected = vec![0.0_f64; len_usize];
 
         for (raw_idx, delta_i) in ops {
             let idx = raw_idx % len;
             let delta = f64::from(delta_i);
-            let _ = bitmap.set(idx);
-            let var = Var::new(u32::try_from(idx).expect("small index"));
-            scattered.add(var, delta).expect("add");
-            if let Some(slot) = expected.get_mut(idx) {
+            let var = Var::new(idx);
+            let _ = bitmap.insert(var);
+            scattered.accumulate(var, delta, |cur, d| cur + d).expect("accumulate");
+            if let Some(slot) = expected.get_mut(usize::try_from(idx).expect("small index")) {
                 *slot += delta;
             }
         }
 
-        let ones: Vec<usize> = bitmap.iter_ones().collect();
+        let ones: Vec<Var> = bitmap.iter().collect();
         prop_assert!(ones.windows(2).all(|w| matches!(w, [a, b] if a < b)));
-        prop_assert_eq!(ones.len(), bitmap.count_ones());
+        prop_assert_eq!(ones.len(), usize::try_from(bitmap.count_ones()).expect("count"));
 
-        let mut drained = Vec::new();
-        scattered.drain_sorted(1e-12, &mut drained);
-        prop_assert!(scattered.is_empty());
+        let drained = scattered.drain_sorted();
+        prop_assert_eq!(scattered.touched_count(), 0);
         prop_assert!(drained.windows(2).all(|w| matches!(w, [(a, _), (b, _)] if a < b)));
         for (idx, exp) in expected.iter().enumerate() {
             let var = Var::new(u32::try_from(idx).expect("small index"));
@@ -85,23 +85,33 @@ proptest! {
 
     #[test]
     fn sparse_matrix_transpose_matches_triplets(
-        rows in 1_usize..8,
-        cols in 1_usize..8,
+        rows in 1_u32..8,
+        cols in 1_u32..8,
         vals in prop::collection::vec((-5_i64..=5).prop_filter("nonzero", |&v| v != 0), 0..24),
-        coords in prop::collection::vec((0_usize..8, 0_usize..8), 0..24),
+        coords in prop::collection::vec((0_u32..8, 0_u32..8), 0..24),
     ) {
         let mut seen = std::collections::BTreeSet::new();
         let mut triplets = Vec::new();
+        let cols_usize = usize::try_from(cols).expect("small cols");
+        let mut buckets: Vec<Vec<(Row, i64)>> = (0..cols_usize).map(|_| Vec::new()).collect();
         for ((r, c), v) in coords.into_iter().zip(vals) {
             let rr = r % rows;
             let cc = c % cols;
             if seen.insert((rr, cc)) {
-                let row = Row::new(u32::try_from(rr).expect("row"));
-                let var = Var::new(u32::try_from(cc).expect("var"));
+                let row = Row::new(rr);
+                let var = Var::new(cc);
                 triplets.push((row, var, v));
+                if let Some(bucket) = buckets.get_mut(usize::try_from(cc).expect("small col")) {
+                    bucket.push((row, v));
+                }
             }
         }
-        let matrix = Matrix::from_triplets(rows, cols, &triplets).expect("matrix");
+        let mut by_col = Lines::with_capacity(rows, cols_usize, triplets.len());
+        for mut bucket in buckets {
+            bucket.sort_by_key(|&(row, _)| row);
+            by_col.push_line(bucket).expect("push_line");
+        }
+        let matrix = Matrix::from_columns(by_col).expect("matrix");
         prop_assert_eq!(matrix.nnz(), triplets.len());
         for &(row, var, v) in &triplets {
             let (row_vars, row_vals) = matrix.row(row).expect("row");

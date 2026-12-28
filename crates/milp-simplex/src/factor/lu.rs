@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 
 use milp_core::index::IndexVec;
+use milp_core::sparse::Lines;
+use milp_core::util::u32_to_usize;
 
 use super::Factorization;
 use crate::error::Error;
 use crate::policy::SimplexPolicy;
 use crate::slot::{self, Position, Row};
-use crate::sparse::Lines;
 
 struct Active {
     dim: usize,
@@ -24,7 +25,7 @@ struct Active {
 
 impl Active {
     fn from_columns(dim: usize, columns: &Lines<Row, f64>, zero_tol: f64) -> Result<Active, Error> {
-        if columns.line_count() != dim {
+        if u32_to_usize(columns.line_count()) != dim {
             return Err(Error::DimensionMismatch);
         }
         let mut rows: IndexVec<Row, BTreeMap<Position, f64>> = IndexVec::with_capacity(dim);
@@ -39,8 +40,11 @@ impl Active {
         col_max.fill(dim, 0.0);
 
         let mut max_initial = 0.0_f64;
-        for (col_idx, row_slice, val_slice) in columns.all_lines() {
-            let pos = slot::key_from_usize::<Position>("factor.cols", col_idx)?;
+        for col_u32 in 0..columns.line_count() {
+            let Some((row_slice, val_slice)) = columns.line(col_u32) else {
+                continue;
+            };
+            let pos = Position::new(col_u32);
             let mut local_max = 0.0_f64;
             for (&row, &val) in row_slice.iter().zip(val_slice) {
                 if row.index() >= dim {

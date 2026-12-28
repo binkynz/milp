@@ -14,13 +14,13 @@
 
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
-use milp_core::util::u64_to_f64;
+use milp_core::sparse::Scattered;
+use milp_core::util::{u32_to_usize, u64_to_f64};
 
 use crate::error::Error;
 use crate::model::Model;
 use crate::scale::Scaling;
 use crate::slot::{self, Col, Position, Row, Var};
-use crate::sparse::Scattered;
 
 /// Classification of an extended column index as structural variable or row logical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -362,11 +362,12 @@ pub struct Scratch {
 impl Scratch {
     /// Allocates zeroed scratch buffers sized for `row_count`.
     #[must_use]
-    pub fn new(row_count: usize) -> Scratch {
-        let mut row_work = IndexVec::with_capacity(row_count);
-        row_work.fill(row_count, 0.0);
-        let mut pos_work = IndexVec::with_capacity(row_count);
-        pos_work.fill(row_count, 0.0);
+    pub fn new(row_count: u32) -> Scratch {
+        let len = u32_to_usize(row_count);
+        let mut row_work = IndexVec::with_capacity(len);
+        row_work.fill(len, 0.0);
+        let mut pos_work = IndexVec::with_capacity(len);
+        pos_work.fill(len, 0.0);
         Scratch {
             ftran_rhs: Scattered::new(row_count),
             ftran_out: Scattered::new(row_count),
@@ -378,13 +379,14 @@ impl Scratch {
     }
 
     /// Resizes and clears all scratch buffers for `row_count`.
-    pub fn resize(&mut self, row_count: usize) {
-        self.ftran_rhs.resize(row_count);
-        self.ftran_out.resize(row_count);
-        self.btran_rhs.resize(row_count);
-        self.btran_out.resize(row_count);
-        self.row_work.fill(row_count, 0.0);
-        self.pos_work.fill(row_count, 0.0);
+    pub fn resize(&mut self, row_count: u32) {
+        let len = u32_to_usize(row_count);
+        self.ftran_rhs = Scattered::new(row_count);
+        self.ftran_out = Scattered::new(row_count);
+        self.btran_rhs = Scattered::new(row_count);
+        self.btran_out = Scattered::new(row_count);
+        self.row_work.fill(len, 0.0);
+        self.pos_work.fill(len, 0.0);
     }
 }
 
@@ -446,6 +448,7 @@ impl State {
         let mut reduced_costs: IndexVec<Col, f64> = IndexVec::with_capacity(col_count);
         reduced_costs.fill(col_count, 0.0);
 
+        let row_count_u32 = slot::checked_len("state.rows", row_count)?;
         let mut state = State {
             row_count,
             var_count,
@@ -459,7 +462,7 @@ impl State {
             dual,
             reduced_costs,
             partition,
-            scratch: Scratch::new(row_count),
+            scratch: Scratch::new(row_count_u32),
         };
         state.initialize_values(model, scaling);
         Ok(state)

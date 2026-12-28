@@ -66,5 +66,17 @@ pub enum Error {
     Invariant(#[from] milp_core::InvariantError),
 }
 
+impl From<milp_core::sparse::Error> for Error {
+    fn from(err: milp_core::sparse::Error) -> Error {
+        match err {
+            milp_core::sparse::Error::CapacityExceeded { kind, count, max } => {
+                Error::CapacityExceeded { kind, count, max }
+            }
+            // Maps `IndexOutOfRange` (and any future sparse error variant).
+            _ => Error::DimensionMismatch,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

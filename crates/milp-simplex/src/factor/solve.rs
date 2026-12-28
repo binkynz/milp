@@ -1,11 +1,12 @@
 //! Hyper-sparse FTRAN (`B x = b`) and BTRAN (`B^T y = c`) triangular solves.
 
 use milp_core::index::IndexVec;
+use milp_core::sparse::Scattered;
+use milp_core::util::u32_to_usize;
 
 use super::Factorization;
 use crate::error::Error;
 use crate::slot::{Position, Row};
-use crate::sparse::Scattered;
 
 /// Applies `E_t ... E_1 L^-1 P` to `rhs`, returning the vector in permuted slot space.
 pub(super) fn ftran_lower_and_etas(
@@ -73,13 +74,17 @@ pub(super) fn ftran_sparse(
     work: &mut IndexVec<Position, f64>,
     zero_tol: f64,
 ) -> Result<(), Error> {
-    if rhs.len() != factor.dim || out.len() != factor.dim || work.len() != factor.dim {
+    if u32_to_usize(rhs.len()) != factor.dim
+        || u32_to_usize(out.len()) != factor.dim
+        || work.len() != factor.dim
+    {
         return Err(Error::DimensionMismatch);
     }
     out.clear();
     work.fill(factor.dim, 0.0);
 
-    for (orig_row, val) in rhs.iter() {
+    for &orig_row in rhs.touched() {
+        let val = rhs.get(orig_row).unwrap_or(0.0);
         if val == 0.0 {
             continue;
         }
@@ -131,13 +136,17 @@ pub(super) fn btran_sparse(
     work: &mut IndexVec<Position, f64>,
     zero_tol: f64,
 ) -> Result<(), Error> {
-    if rhs.len() != factor.dim || out.len() != factor.dim || work.len() != factor.dim {
+    if u32_to_usize(rhs.len()) != factor.dim
+        || u32_to_usize(out.len()) != factor.dim
+        || work.len() != factor.dim
+    {
         return Err(Error::DimensionMismatch);
     }
     out.clear();
     work.fill(factor.dim, 0.0);
 
-    for (orig_col, val) in rhs.iter() {
+    for &orig_col in rhs.touched() {
+        let val = rhs.get(orig_col).unwrap_or(0.0);
         if val == 0.0 {
             continue;
         }

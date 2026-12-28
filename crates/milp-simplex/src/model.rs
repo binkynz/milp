@@ -15,10 +15,10 @@ mod builder;
 
 use milp_core::domain::{Interval, ObjSense};
 use milp_core::index::IndexVec;
+use milp_core::sparse::{Lines, Matrix};
 
 pub use self::builder::Builder;
 use crate::slot::{Row, Var};
-use crate::sparse::{Lines, Matrix};
 
 /// Validated, immutable `i64` linear program stored with synchronized CSC/CSR views.
 #[derive(Clone, Debug)]
@@ -28,7 +28,7 @@ pub struct Model {
     obj: IndexVec<Var, i64>,
     bounds: IndexVec<Var, Interval<i64>>,
     row_bounds: IndexVec<Row, Interval<i64>>,
-    matrix: Matrix<i64>,
+    matrix: Matrix<Row, Var, i64>,
 }
 
 impl Model {
@@ -112,7 +112,7 @@ impl Model {
 
     /// Returns the synchronized CSC/CSR constraint matrix.
     #[must_use]
-    pub const fn matrix(&self) -> &Matrix<i64> {
+    pub const fn matrix(&self) -> &Matrix<Row, Var, i64> {
         &self.matrix
     }
 

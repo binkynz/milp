@@ -13,10 +13,8 @@
 //!   built directly on [`milp_core::clock`].
 //! - [`policy`]: lean validated [`policy::SimplexPolicy`] with
 //!   [`milp_core::units::FiniteF64`] tolerances.
-//! - [`sparse`]: encapsulated CSC/CSR [`sparse::Lines`]/[`sparse::Matrix`],
-//!   [`sparse::Bitmap`], and [`sparse::Scattered`] accumulator.
 //! - [`model`]: immutable exact `i64` LP [`model::Model`] and validated
-//!   [`model::Builder`].
+//!   [`model::Builder`] backed by [`milp_core::sparse`].
 //! - [`scale`]: deterministic dyadic row/column equilibration ([`scale::Scaling`]).
 //! - [`state`]: single-owner working [`state::State`], [`state::Partition`], and
 //!   [`state::Scratch`] buffers.
@@ -52,7 +50,6 @@ pub mod model;
 pub mod policy;
 pub mod scale;
 pub mod slot;
-pub mod sparse;
 pub mod state;
 
 pub use self::error::Error;

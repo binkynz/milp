@@ -8,13 +8,13 @@
 //! - [`PricingWeights::Devex`]: approximate reference-framework weights with explicit
 //!   reset counter.
 
-use milp_core::index::IndexVec;
+use milp_core::index::{BitSet, IndexVec};
 use milp_core::units::FiniteF64;
+use milp_core::util::u32_to_usize;
 
 use crate::error::Error;
 use crate::policy::PricingMode;
 use crate::slot::Position;
-use crate::sparse::Bitmap;
 
 /// Default maximum Devex updates executed before resetting the reference framework.
 pub const DEFAULT_DEVEX_RESET_PERIOD: u32 = 25;
@@ -36,7 +36,7 @@ pub enum PricingWeights {
         /// Dense approximate weight table keyed by basis [`Position`].
         weights: IndexVec<Position, f64>,
         /// Reference framework indicating basis slots included in the norm.
-        framework: Bitmap,
+        framework: BitSet<Position>,
         /// Strict positive floor applied after every update.
         min_weight: FiniteF64,
         /// Number of pivot updates applied since the last framework reset.
@@ -47,24 +47,23 @@ pub enum PricingWeights {
 impl PricingWeights {
     /// Allocates initialized pricing weights for `mode` over `row_count` basis slots.
     #[must_use]
-    pub fn new(mode: PricingMode, row_count: usize, min_weight: FiniteF64) -> PricingWeights {
+    pub fn new(mode: PricingMode, row_count: u32, min_weight: FiniteF64) -> PricingWeights {
+        let len = u32_to_usize(row_count);
         match mode {
             PricingMode::Dantzig => PricingWeights::Dantzig,
             PricingMode::SteepestEdge => {
-                let mut weights = IndexVec::with_capacity(row_count);
-                weights.fill(row_count, 1.0);
+                let mut weights = IndexVec::with_capacity(len);
+                weights.fill(len, 1.0);
                 PricingWeights::SteepestEdge {
                     weights,
                     min_weight,
                 }
             }
             PricingMode::Devex => {
-                let mut weights = IndexVec::with_capacity(row_count);
-                weights.fill(row_count, 1.0);
-                let mut framework = Bitmap::new(row_count);
-                for idx in 0..row_count {
-                    let _ = framework.set(idx);
-                }
+                let mut weights = IndexVec::with_capacity(len);
+                weights.fill(len, 1.0);
+                let mut framework = BitSet::new(row_count);
+                framework.fill_all();
                 PricingWeights::Devex {
                     weights,
                     framework,
@@ -111,11 +110,12 @@ impl PricingWeights {
     }
 
     /// Resets all stored edge weights to `1.0` and re-initializes the Devex framework.
-    pub fn reset(&mut self, row_count: usize) {
+    pub fn reset(&mut self, row_count: u32) {
+        let len = u32_to_usize(row_count);
         match self {
             PricingWeights::Dantzig => {}
             PricingWeights::SteepestEdge { weights, .. } => {
-                weights.fill(row_count, 1.0);
+                weights.fill(len, 1.0);
             }
             PricingWeights::Devex {
                 weights,
@@ -123,12 +123,9 @@ impl PricingWeights {
                 updates_since_reset,
                 ..
             } => {
-                weights.fill(row_count, 1.0);
-                framework.clear_all();
+                weights.fill(len, 1.0);
                 framework.resize(row_count);
-                for idx in 0..row_count {
-                    let _ = framework.set(idx);
-                }
+                framework.fill_all();
                 *updates_since_reset = 0;
             }
         }
@@ -293,7 +290,7 @@ impl PricingWeights {
                 *weight_slot = clamp_weight(estimate, floor);
             }
         }
-        let _ = framework.set_key(leaving);
+        let _ = framework.insert(leaving);
         *updates_since_reset = updates_since_reset.saturating_add(1);
         Ok(*updates_since_reset >= reset_period.max(1))
     }

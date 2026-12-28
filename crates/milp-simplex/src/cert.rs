@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
+use milp_exact::Dyadic;
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 
@@ -34,42 +35,12 @@ fn exact_err() -> Error {
 /// Returns `None` for non-finite inputs or exponents/mantissas exceeding 384-bit [`Wide`].
 #[must_use]
 pub fn dyadic_from_f64(value: f64) -> Option<Value> {
-    if !value.is_finite() {
-        return None;
-    }
-    let bits = value.to_bits();
-    let is_negative = (bits >> 63) != 0;
-    let exp_bits = (bits >> 52) & 0x7ff;
-    let frac = bits & ((1_u64 << 52) - 1);
-    if exp_bits == 0 && frac == 0 {
-        return Some(Value::ZERO);
-    }
-
-    let (mut sig, mut exp) = if exp_bits == 0 {
-        (frac, -1022_i32 - 52)
+    let d = Dyadic::from_f64(value)?;
+    if d.exponent() >= 0 {
+        d.scaled_wide(0).map(Value::from_integer)
     } else {
-        let unbiased = i32::try_from(exp_bits).ok()?.checked_sub(1023)?;
-        ((1_u64 << 52) | frac, unbiased.checked_sub(52)?)
-    };
-
-    let trailing = sig.trailing_zeros();
-    sig >>= trailing;
-    let trailing_i32 = i32::try_from(trailing).ok()?;
-    exp = exp.checked_add(trailing_i32)?;
-
-    let mut num = Wide::from_i128(i128::from(sig));
-    if is_negative {
-        num = num.checked_neg()?;
-    }
-
-    if exp >= 0 {
-        let shift = u32::try_from(exp).ok()?;
-        let scaled = num.shl(shift)?;
-        Some(Value::from_integer(scaled))
-    } else {
-        let shift = u32::try_from(exp.checked_neg()?).ok()?;
-        let den = Wide::ONE.shl(shift)?;
-        Value::new(num, den)
+        let shift = d.exponent().unsigned_abs();
+        Value::new(Wide::from_i64(d.mantissa()), Wide::ONE.shl(shift)?)
     }
 }
 

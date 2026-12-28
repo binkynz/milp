@@ -54,6 +54,25 @@ fn converts_from_invariant_error() {
 }
 
 #[test]
+fn converts_from_sparse_error() {
+    let cap = milp_core::sparse::Error::CapacityExceeded {
+        kind: "lines",
+        count: 99,
+        max: u32::MAX,
+    };
+    assert_eq!(
+        Error::from(cap),
+        Error::CapacityExceeded {
+            kind: "lines",
+            count: 99,
+            max: u32::MAX,
+        }
+    );
+    let oob = milp_core::sparse::Error::IndexOutOfRange { index: 5, limit: 3 };
+    assert_eq!(Error::from(oob), Error::DimensionMismatch);
+}
+
+#[test]
 fn error_is_copy_and_compact() {
     let err = Error::SingularBasis { rank: 2, dim: 4 };
     let copied = err;

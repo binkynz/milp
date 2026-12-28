@@ -23,13 +23,13 @@ mod lu;
 mod solve;
 
 use milp_core::index::IndexVec;
+use milp_core::sparse::{Lines, Scattered};
 use milp_core::util::u64_to_f64;
 
 pub use self::eta::RowEta;
 use crate::error::Error;
 use crate::policy::SimplexPolicy;
-use crate::slot::{Position, Row};
-use crate::sparse::Lines;
+use crate::slot::{self, Position, Row};
 
 /// Sparse Markowitz LU factorization augmented with Forrest-Tomlin row etas.
 #[derive(Clone, Debug)]
@@ -85,7 +85,9 @@ impl Factorization {
         entries: &[(Row, Position, f64)],
         policy: &SimplexPolicy,
     ) -> Result<Factorization, Error> {
-        let mut by_col: Vec<(Position, Row, f64)> = Vec::with_capacity(entries.len());
+        let dim_u32 = slot::checked_len("factor.dim", dim)?;
+        let mut buckets: Vec<Vec<(Row, f64)>> = (0..dim).map(|_| Vec::new()).collect();
+        let mut nnz = 0_usize;
         for &(row, col, val) in entries {
             if row.index() >= dim || col.index() >= dim {
                 return Err(Error::DimensionMismatch);
@@ -94,10 +96,25 @@ impl Factorization {
                 return Err(Error::NumericalFailure { stage: "lu_input" });
             }
             if val != 0.0 {
-                by_col.push((col, row, val));
+                let bucket = buckets
+                    .get_mut(col.index())
+                    .ok_or(Error::DimensionMismatch)?;
+                bucket.push((row, val));
+                nnz = nnz.saturating_add(1);
             }
         }
-        let columns = Lines::from_triplets(dim, &by_col)?;
+        let mut columns = Lines::with_capacity(dim_u32, dim, nnz);
+        for mut bucket in buckets {
+            bucket.sort_by_key(|&(row, _)| row);
+            for pair in bucket.windows(2) {
+                if let [(prev, _), (next, _)] = pair
+                    && prev == next
+                {
+                    return Err(Error::DuplicateEntry);
+                }
+            }
+            let _ = columns.push_line(bucket)?;
+        }
         Factorization::factorize(dim, &columns, policy)
     }
 
@@ -251,8 +268,8 @@ impl Factorization {
     /// [`Error::NumericalFailure`] if a non-finite value is produced.
     pub fn ftran_sparse(
         &self,
-        rhs: &crate::sparse::Scattered<Row>,
-        out: &mut crate::sparse::Scattered<Position>,
+        rhs: &Scattered<Row>,
+        out: &mut Scattered<Position>,
         work: &mut IndexVec<Position, f64>,
         zero_tol: f64,
     ) -> Result<(), Error> {
@@ -267,8 +284,8 @@ impl Factorization {
     /// [`Error::NumericalFailure`] if a non-finite value is produced.
     pub fn btran_sparse(
         &self,
-        rhs: &crate::sparse::Scattered<Position>,
-        out: &mut crate::sparse::Scattered<Row>,
+        rhs: &Scattered<Position>,
+        out: &mut Scattered<Row>,
         work: &mut IndexVec<Position, f64>,
         zero_tol: f64,
     ) -> Result<(), Error> {

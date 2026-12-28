@@ -1,10 +1,10 @@
 use milp_core::index::IndexVec;
+use milp_core::sparse::Scattered;
 
 use super::Factorization;
 use crate::error::Error;
 use crate::policy::SimplexPolicy;
 use crate::slot::{Position, Row};
-use crate::sparse::Scattered;
 
 fn mat_vec(dim: usize, entries: &[(Row, Position, f64)], x: &IndexVec<Position, f64>) -> Vec<f64> {
     let mut out = vec![0.0_f64; dim];
@@ -66,9 +66,10 @@ fn markowitz_lu_ftran_and_btran_accuracy() {
     assert!(max_diff(&mat_t_vec(dim, &entries, &y), dual_rhs.as_slice()) < 1e-11);
 
     // Sparse solves match dense solves exactly.
-    let mut sp_rhs: Scattered<Row> = Scattered::new(dim);
+    let dim_u32 = u32::try_from(dim).expect("dim");
+    let mut sp_rhs: Scattered<Row> = Scattered::new(dim_u32);
     sp_rhs.set(Row::new(2), 3.5).expect("set");
-    let mut sp_out: Scattered<Position> = Scattered::new(dim);
+    let mut sp_out: Scattered<Position> = Scattered::new(dim_u32);
     let mut work: IndexVec<Position, f64> = IndexVec::new();
     work.fill(dim, 0.0);
     factor
@@ -79,7 +80,7 @@ fn markowitz_lu_ftran_and_btran_accuracy() {
     *dense_single.get_mut(Row::new(2)).expect("slot") = 3.5;
     let dense_x = factor.ftran(&dense_single).expect("dense");
     for (pos, &expected) in dense_x.iter() {
-        assert!((sp_out.get(pos) - expected).abs() < 1e-12);
+        assert!((sp_out.get(pos).unwrap_or(0.0) - expected).abs() < 1e-12);
     }
 }
 
