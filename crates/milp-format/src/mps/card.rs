@@ -174,17 +174,21 @@ impl Splitter {
     /// Splits a `COLUMNS` record.
     pub(super) fn column(self, line: Line<'_>) -> Result<ColumnCard<'_>, Error> {
         const REASON: &str = "a column record needs a name and one or two row and value pairs";
-        if self == Splitter::Fixed {
-            let fields = Fields::split(line)?;
-            // The keyword of a marker may stand in the fifth field, with the fourth left blank.
-            if fields.first.row == MARKER
-                && fields.first.value.is_empty()
-                && fields.second.value.is_empty()
-            {
-                return Ok(ColumnCard::Marker(fields.second.row));
+        let VectorCard { set, pairs } = match self {
+            Splitter::Free => Tokens::split(line)?.entries(line, REASON)?,
+            Splitter::Fixed => {
+                let fields = Fields::split(line)?;
+                // The keyword of a marker may stand in the fifth field, with the fourth left blank.
+                if fields.kind.is_empty()
+                    && fields.first.row == MARKER
+                    && fields.first.value.is_empty()
+                    && fields.second.value.is_empty()
+                {
+                    return Ok(ColumnCard::Marker(fields.second.row));
+                }
+                fields.entries(line, REASON)?
             }
-        }
-        let VectorCard { set, pairs } = self.entries(line, REASON)?;
+        };
         match (set, pairs) {
             (_, [Some(pair), None]) if pair.row == MARKER => Ok(ColumnCard::Marker(pair.value)),
             (Some(name), _) => Ok(ColumnCard::Entries { name, pairs }),
@@ -194,7 +198,11 @@ impl Splitter {
 
     /// Splits an `RHS` or `RANGES` record.
     pub(super) fn vector(self, line: Line<'_>) -> Result<VectorCard<'_>, Error> {
-        self.entries(line, "a record needs one or two row and value pairs")
+        const REASON: &str = "a record needs one or two row and value pairs";
+        match self {
+            Splitter::Free => Tokens::split(line)?.entries(line, REASON),
+            Splitter::Fixed => Fields::split(line)?.entries(line, REASON),
+        }
     }
 
     /// Splits a `BOUNDS` record; `is_column` tells column names from set names and numbers.
@@ -246,41 +254,6 @@ impl Splitter {
         }
         Ok(card)
     }
-
-    /// Splits an optional leading name and one or two pairs.
-    fn entries<'a>(self, line: Line<'a>, reason: &'static str) -> Result<VectorCard<'a>, Error> {
-        let pair = |row, value| Some(Pair { row, value });
-        match self {
-            Splitter::Free => {
-                let (set, pairs) = match *Tokens::split(line)?.as_slice() {
-                    [row, value] => (None, [pair(row, value), None]),
-                    [set, row, value] => (Some(set), [pair(row, value), None]),
-                    [row, value, other, second] => (None, [pair(row, value), pair(other, second)]),
-                    [set, row, value, other, second] => {
-                        (Some(set), [pair(row, value), pair(other, second)])
-                    }
-                    _ => return Err(line.error(reason)),
-                };
-                Ok(VectorCard { set, pairs })
-            }
-            Splitter::Fixed => {
-                let fields = Fields::split(line)?;
-                if !fields.kind.is_empty()
-                    || !fields.first.is_complete()
-                    || !(fields.second.is_empty() || fields.second.is_complete())
-                {
-                    return Err(line.error(reason));
-                }
-                Ok(VectorCard {
-                    set: fields.set(),
-                    pairs: [
-                        Some(fields.first),
-                        (!fields.second.is_empty()).then_some(fields.second),
-                    ],
-                })
-            }
-        }
-    }
 }
 
 /// Second field of an integrality marker.
@@ -321,6 +294,21 @@ impl<'a> Tokens<'a> {
 
     fn as_slice(&self) -> &[&'a str] {
         self.items.get(..self.len).unwrap_or(&[])
+    }
+
+    /// Reads an optional leading name and one or two pairs.
+    fn entries(&self, line: Line<'a>, reason: &'static str) -> Result<VectorCard<'a>, Error> {
+        let pair = |row, value| Some(Pair { row, value });
+        let (set, pairs) = match *self.as_slice() {
+            [row, value] => (None, [pair(row, value), None]),
+            [set, row, value] => (Some(set), [pair(row, value), None]),
+            [row, value, other, second] => (None, [pair(row, value), pair(other, second)]),
+            [set, row, value, other, second] => {
+                (Some(set), [pair(row, value), pair(other, second)])
+            }
+            _ => return Err(line.error(reason)),
+        };
+        Ok(VectorCard { set, pairs })
     }
 }
 
@@ -371,5 +359,22 @@ impl<'a> Fields<'a> {
     /// The second field, or `None` when it is blank.
     fn set(&self) -> Option<&'a str> {
         (!self.name.is_empty()).then_some(self.name)
+    }
+
+    /// Reads an optional leading name and one or two pairs.
+    fn entries(self, line: Line<'a>, reason: &'static str) -> Result<VectorCard<'a>, Error> {
+        if !self.kind.is_empty()
+            || !self.first.is_complete()
+            || !(self.second.is_empty() || self.second.is_complete())
+        {
+            return Err(line.error(reason));
+        }
+        Ok(VectorCard {
+            set: self.set(),
+            pairs: [
+                Some(self.first),
+                (!self.second.is_empty()).then_some(self.second),
+            ],
+        })
     }
 }

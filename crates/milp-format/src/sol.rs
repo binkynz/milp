@@ -15,7 +15,8 @@
 //! ```
 //!
 //! The first line is `OPTIMAL`, `FEASIBLE`, `INFEASIBLE`, `UNBOUNDED`, or `UNKNOWN`. An
-//! `OBJECTIVE` line follows, which only `OPTIMAL` requires, and then one line per variable.
+//! `OBJECTIVE` line follows, which only `OPTIMAL` requires, and then one line per variable; an
+//! `OBJECTIVE` line after a variable is an error.
 //! `INFEASIBLE` and `UNBOUNDED` stand alone. Values are read as integers, fractions, or decimal
 //! literals and written as integers or reduced fractions. Blank lines are skipped. `OBJECTIVE` is
 //! reserved and cannot name a variable.
@@ -25,8 +26,8 @@ use std::io::{BufRead, Cursor, Write};
 #[cfg(feature = "fs")]
 use std::{fs::File, io::BufReader, path::Path};
 
-use milp_exact::Rational;
-use milp_exact::decimal::Decimal;
+use milp_exact::decimal::{self, Decimal};
+use milp_exact::rational::{self, Rational};
 
 use crate::error::Error;
 
@@ -92,15 +93,20 @@ impl Status {
 
 /// Parses an integer, fraction, or decimal literal without rounding.
 fn parse_value(text: &str, line: usize) -> Result<Rational, Error> {
-    if let Ok(value) = text.parse::<Rational>() {
-        return Ok(value);
-    }
-    let value = text.parse::<Decimal>().map_err(|_| Error::InvalidNumber {
+    let reason = match text.parse::<Rational>() {
+        Ok(value) => return Ok(value),
+        Err(rational::Error::ZeroDenominator) => "the denominator is zero",
+        Err(_) => match text.parse::<Decimal>() {
+            Ok(value) => return Ok(value.to_rational()),
+            Err(decimal::Error::ScaleOutOfRange) => "the decimal exponent is out of range",
+            Err(_) => "expected an integer, a fraction, or a decimal number",
+        },
+    };
+    Err(Error::InvalidNumber {
         format: "sol",
         line,
-        reason: "expected an integer, a fraction, or a decimal number in range",
-    })?;
-    Ok(value.to_rational())
+        reason,
+    })
 }
 
 /// Reads an exact [`Solution`] from a buffered `.sol` stream.
@@ -140,6 +146,13 @@ pub fn read<R: BufRead>(reader: R) -> Result<Solution, Error> {
                 reason: "expected a name and a value",
             });
         };
+        if name == OBJECTIVE && !values.is_empty() {
+            return Err(Error::Parse {
+                format: "sol",
+                line,
+                reason: "the objective must precede the variables",
+            });
+        }
         let value = parse_value(value, line)?;
         let (kind, previous) = if name == OBJECTIVE {
             ("objective", objective.replace(value))
@@ -184,7 +197,7 @@ pub fn read_str(text: &str) -> Result<Solution, Error> {
 /// # Errors
 ///
 /// Returns [`Error::Io`] on write failure or [`Error::Unsupported`] when a variable name is
-/// empty, reserved, or contains whitespace.
+/// empty, reserved, or contains whitespace or control characters.
 pub fn write<W: Write>(solution: &Solution, mut writer: W) -> Result<(), Error> {
     let (status, objective, values) = match solution {
         Solution::Optimal { objective, values } => ("OPTIMAL", Some(objective), Some(values)),
@@ -194,12 +207,14 @@ pub fn write<W: Write>(solution: &Solution, mut writer: W) -> Result<(), Error> 
         Solution::Unknown { objective, values } => ("UNKNOWN", objective.as_ref(), Some(values)),
     };
     let values = || values.into_iter().flatten();
-    if values()
-        .any(|(name, _)| name.is_empty() || name == OBJECTIVE || name.contains(char::is_whitespace))
-    {
+    if values().any(|(name, _)| {
+        name.is_empty()
+            || name == OBJECTIVE
+            || name.contains(|c: char| c.is_whitespace() || c.is_control())
+    }) {
         return Err(Error::Unsupported {
             format: "sol",
-            feature: "empty or reserved names or names with whitespace",
+            feature: "empty or reserved names or names with whitespace or controls",
             line: None,
         });
     }

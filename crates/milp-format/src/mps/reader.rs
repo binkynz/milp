@@ -138,9 +138,10 @@ impl ColumnDraft<'_> {
 struct Selection<'a>(Option<&'a str>);
 
 impl<'a> Selection<'a> {
-    /// Whether records under `set` apply. An unnamed record always does.
+    /// Whether records under `set` apply. A blank name counts as a name of its own.
     fn accepts(&mut self, set: Option<&'a str>) -> bool {
-        set.is_none_or(|set| *self.0.get_or_insert(set) == set)
+        let key = set.unwrap_or("");
+        *self.0.get_or_insert(key) == key
     }
 }
 
@@ -334,7 +335,15 @@ impl<'a> Reader<'a> {
             "G" => Some(RelSense::Ge),
             _ => return Err(line.error("unknown row type")),
         };
-        if self.row_index.insert(name, self.rows.len()).is_some() {
+        let count = self.rows.len();
+        if u32::try_from(count).is_err() {
+            return Err(Error::CapacityExceeded {
+                kind: "rows",
+                count,
+                max: u32::MAX,
+            });
+        }
+        if self.row_index.insert(name, count).is_some() {
             return Err(duplicate(line, "row", name));
         }
         self.rows.push(RowDraft {

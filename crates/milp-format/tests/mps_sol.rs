@@ -197,6 +197,56 @@ fn fixed_layout_allows_blanks_in_names_and_auto_detects_it() {
 }
 
 #[test]
+fn auto_keeps_fixed_vector_names_that_look_like_a_pair() {
+    // Free format would read the vector name `R 1` as the value 1 of row `R`.
+    let text = [
+        "ROWS\n".to_owned(),
+        card("N", "COST", &[]),
+        card("L", "R", &[]),
+        card("L", "ROW", &[]),
+        "COLUMNS\n".to_owned(),
+        card("", "X", &[("R", "1"), ("ROW", "1")]),
+        "RHS\n".to_owned(),
+        card("", "R 1", &[("ROW", "7")]),
+        "RANGES\n".to_owned(),
+        card("", "R 1", &[("ROW", "2")]),
+        "ENDATA\n".to_owned(),
+    ]
+    .concat();
+    let problem = auto(&text).unwrap();
+    let constraints: Vec<_> = problem
+        .rows
+        .iter()
+        .map(|(_, row)| &row.constraint)
+        .collect();
+    let range = RawConstraint::Range {
+        lower: int(5),
+        upper: int(7),
+    };
+    assert_eq!(constraints, [&RawConstraint::Le(int(0)), &range]);
+    assert_eq!(read_str(&text, FIXED).unwrap(), problem);
+    assert_ne!(read_str(&text, FREE).unwrap(), problem);
+}
+
+#[test]
+fn fixed_marker_rejects_a_record_type() {
+    for pairs in [
+        [("'MARKER'", ""), ("'INTORG'", "")].as_slice(),
+        &[("'MARKER'", "'INTORG'")],
+    ] {
+        let plain = card("", "M1", pairs);
+        let original = card("", "M1", &[("'MARKER'", ""), ("'INTORG'", "")]);
+        let text = fixed_text("COL A").replace(&original, &plain);
+        assert!(read_str(&text, FIXED).is_ok(), "{text}");
+        let typed = text.replace(&plain, &card("UP", "M1", pairs));
+        assert!(
+            matches!(read_str(&typed, FIXED), Err(Error::Parse { line: 6, .. })),
+            "{typed}"
+        );
+    }
+}
+
+#[test]
 fn fixed_layout_is_strict_about_columns() {
     // Records of free width are not aligned.
     assert!(matches!(
@@ -232,6 +282,7 @@ fn objective_sense_spellings() {
         ("OBJSENSE MAXIMIZE\n", ObjSense::Maximize),
         ("OBJSENSE\n    MINIMIZE\n", ObjSense::Minimize),
         ("OBJSENSE\n    min\n", ObjSense::Minimize),
+        ("OBJSENSE\n", ObjSense::Minimize),
         ("", ObjSense::Minimize),
     ] {
         let problem = auto(&format!("{header}{}", with_sections("L", ""))).unwrap();
@@ -357,6 +408,8 @@ fn bound_types() {
     assert_bounds(" MI B x\n", Continuous, open(), open());
     assert_bounds(" MI B x 0\n UP B x 3\n", Continuous, open(), fin(3));
     assert_bounds(" PL B x\n", Continuous, fin(0), open());
+    assert_bounds(" FR B x 0\n", Continuous, open(), open());
+    assert_bounds(" PL B x 0\n", Continuous, fin(0), open());
     assert_bounds(" BV B x\n", Binary, fin(0), fin(1));
     assert_bounds(" BV x 1\n", Binary, fin(0), fin(1));
     assert_bounds(" BV B x\n FX B x 0\n", Binary, fin(0), fin(0));
@@ -416,6 +469,48 @@ fn only_the_first_named_vector_applies() {
     assert_eq!(row.constraint, RawConstraint::Le(int(1)));
     let column = problem.cols.get(OrigCol::new(0)).unwrap();
     assert_eq!(column.bounds.upper(), &fin(3));
+}
+
+#[test]
+fn unnamed_and_named_vectors_do_not_merge() {
+    // Each case lists the set names of successive records; only the first set applies.
+    for (sets, applied) in [
+        (["", "one", ""], [true, false, true]),
+        (["one", "", "one"], [true, false, true]),
+        (["one", "two", ""], [true, false, false]),
+    ] {
+        let mut text = "ROWS\n N c\n L r0\n L r1\n L r2\nCOLUMNS\n".to_owned();
+        for index in 0..3 {
+            writeln!(text, "    x{index} r{index} 1").unwrap();
+        }
+        for (section, lead, name) in [
+            ("RHS", "   ", "r"),
+            ("RANGES", "   ", "r"),
+            ("BOUNDS", " UP", "x"),
+        ] {
+            writeln!(text, "{section}").unwrap();
+            for (index, set) in sets.iter().enumerate() {
+                writeln!(text, "{lead} {set} {name}{index} 5").unwrap();
+            }
+        }
+        text.push_str("ENDATA\n");
+        let problem = auto(&text).unwrap();
+        for ((_, row), applies) in problem.rows.iter().zip(applied) {
+            let expected = if applies {
+                RawConstraint::Range {
+                    lower: int(0),
+                    upper: int(5),
+                }
+            } else {
+                RawConstraint::Le(int(0))
+            };
+            assert_eq!(row.constraint, expected, "{text}");
+        }
+        for ((_, column), applies) in problem.cols.iter().zip(applied) {
+            let expected = if applies { fin(5) } else { Endpoint::Unbounded };
+            assert_eq!(column.bounds.upper(), &expected, "{text}");
+        }
+    }
 }
 
 #[test]
@@ -560,15 +655,47 @@ fn gzip_input_is_capped_after_decompression() {
     }
 }
 
+/// File in the test directory, removed even when the test panics.
+#[cfg(feature = "fs")]
+struct TempFile(std::path::PathBuf);
+
+#[cfg(feature = "fs")]
+impl TempFile {
+    fn new(name: &str) -> TempFile {
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        TempFile(dir.join(format!("{}-{name}", std::process::id())))
+    }
+}
+
+#[cfg(feature = "fs")]
+impl std::ops::Deref for TempFile {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(feature = "fs")]
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        // The test may have removed the file already, and a panic here could abort the run.
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("{}: {error}", self.0.display());
+        }
+    }
+}
+
 #[cfg(feature = "fs")]
 #[test]
 fn paths_detect_compression() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let path = |name: &str| dir.join(format!("{}-{name}", std::process::id()));
+    let path = TempFile::new;
     let problem = auto(SMALL).unwrap();
 
     let magic = path("magic.txt");
-    std::fs::write(&magic, gzip(SMALL.as_bytes())).unwrap();
+    std::fs::write(&*magic, gzip(SMALL.as_bytes())).unwrap();
     assert_eq!(mps::read_path(&magic, AUTO).unwrap(), problem);
     assert!(matches!(
         mps::read_path(&magic, limited(SMALL.len() - 1)),
@@ -578,13 +705,13 @@ fn paths_detect_compression() {
     let (plain, packed) = (path("plain.txt"), path("packed.gz"));
     mps::write_path(&problem, &plain).unwrap();
     mps::write_path(&problem, &packed).unwrap();
-    assert!(std::fs::read(&plain).unwrap().starts_with(b"NAME"));
-    assert!(std::fs::read(&packed).unwrap().starts_with(&[0x1f, 0x8b]));
+    assert!(std::fs::read(&*plain).unwrap().starts_with(b"NAME"));
+    assert!(std::fs::read(&*packed).unwrap().starts_with(&[0x1f, 0x8b]));
     assert_eq!(mps::read_path(&plain, AUTO).unwrap(), problem);
     assert_eq!(mps::read_path(&packed, AUTO).unwrap(), problem);
 
     // The extension alone selects decompression.
-    std::fs::write(&packed, SMALL).unwrap();
+    std::fs::write(&*packed, SMALL).unwrap();
     assert!(matches!(
         mps::read_path(&packed, AUTO),
         Err(Error::Io { .. })
@@ -599,7 +726,7 @@ fn paths_detect_compression() {
     assert_eq!(sol::read_path(&sol_path).unwrap(), solution);
 
     for file in [magic, plain, packed, sol_path] {
-        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&*file).unwrap();
         assert!(matches!(mps::read_path(&file, AUTO), Err(Error::Io { .. })));
         assert!(matches!(sol::read_path(&file), Err(Error::Io { .. })));
     }
@@ -718,6 +845,54 @@ fn unwritable_models() {
 }
 
 #[test]
+fn unwritable_numbers_say_why() {
+    let power = |base: i64, exponent: u32| {
+        (0..u32::BITS).rev().fold(int(1), |power, bit| {
+            let square = &power * &power;
+            if exponent >> bit & 1 == 1 {
+                &square * &int(base)
+            } else {
+                square
+            }
+        })
+    };
+    let inverse = |value: Rational| (&int(1) / &value).unwrap();
+    let write = |value: Rational| {
+        let mut problem = auto(SMALL).unwrap();
+        problem.objectives.first_mut().unwrap().offset = value;
+        mps::write_string(&problem)
+    };
+    let endless = "number without a finite decimal form";
+    let range = "number with a decimal exponent out of range";
+    for (value, expected) in [
+        (q(1, 3), endless),
+        (q(1, 30), endless),
+        (inverse(power(5, 100_000)), range),
+        (inverse(power(2, 100_000)), range),
+        (inverse(power(5, 10_001)), range),
+        (inverse(power(2, 10_001)), range),
+        (power(10, 10_001), range),
+    ] {
+        let result = write(value);
+        assert!(
+            matches!(result, Err(Error::Unsupported { feature, .. }) if feature == expected),
+            "{result:?}"
+        );
+    }
+    for value in [
+        inverse(power(5, 10_000)),
+        inverse(power(2, 10_000)),
+        power(10, 10_000),
+    ] {
+        let text = write(value.clone()).unwrap();
+        assert_eq!(
+            auto(&text).unwrap().objectives.first().unwrap().offset,
+            value
+        );
+    }
+}
+
+#[test]
 fn solutions_round_trip() {
     let values = BTreeMap::from([
         ("x".to_owned(), q(-22, 7)),
@@ -779,6 +954,7 @@ fn malformed_solutions() {
         "FEASIBLE\nx\n",
         "FEASIBLE\nx 1 2\n",
         "DONE\nx 1\n",
+        "FEASIBLE\nx 1\nOBJECTIVE 1\n",
     ] {
         assert!(
             matches!(sol::read_str(text), Err(Error::Parse { format: "sol", .. })),
@@ -794,15 +970,22 @@ fn malformed_solutions() {
             Err(Error::DuplicateName { kind, line: 3, .. }) if kind == expected
         ));
     }
-    for value in ["1/0", "x", "1.5/2", "inf", "1e99999"] {
+    let literal = "expected an integer, a fraction, or a decimal number";
+    for (value, expected) in [
+        ("1/0", "the denominator is zero"),
+        ("x", literal),
+        ("1.5/2", literal),
+        ("inf", literal),
+        ("1e99999", "the decimal exponent is out of range"),
+    ] {
         assert!(
             matches!(
                 sol::read_str(&format!("FEASIBLE\nx {value}\n")),
                 Err(Error::InvalidNumber {
                     format: "sol",
                     line: 2,
-                    ..
-                })
+                    reason,
+                }) if reason == expected
             ),
             "{value}"
         );
@@ -813,7 +996,7 @@ fn malformed_solutions() {
             Err(Error::UnexpectedEof { format: "sol", .. })
         ));
     }
-    for name in ["", "two words", "OBJECTIVE"] {
+    for name in ["", "two words", "bell\u{7}", "OBJECTIVE"] {
         let solution = Solution::Feasible {
             objective: None,
             values: BTreeMap::from([(name.to_owned(), int(1))]),

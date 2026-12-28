@@ -12,12 +12,15 @@
 //!   column starts a comment.
 //! - The first `N` row, or the one `OBJNAME` selects, is the objective. Its right-hand side is the
 //!   negated objective constant. Other `N` rows become free rows, whose right-hand sides have no
-//!   effect.
+//!   effect. Ranges on `N` rows are ignored.
+//! - An absent or empty `OBJSENSE` section means minimization.
 //! - A range `R` turns `L` into `[rhs - |R|, rhs]`, `G` into `[rhs, rhs + |R|]`, and `E` into
 //!   `[rhs, rhs + R]` or, for negative `R`, `[rhs + R, rhs]`.
 //! - Columns default to `[0, +inf)`, integer ones included. A negative upper bound without a lower
-//!   bound makes the lower side unbounded. `BV` may be followed by tighter bounds.
-//! - Only the first named vector of `RHS`, `RANGES`, and `BOUNDS` applies.
+//!   bound makes the lower side unbounded. `MI` without an upper bound gives `(-inf, +inf)`. `BV`
+//!   may be followed by tighter bounds. `FR`, `MI`, `PL`, and `BV` ignore a number after the column.
+//! - Only the first vector of `RHS`, `RANGES`, and `BOUNDS` applies. A blank name is a vector name
+//!   of its own, so unnamed and named records never merge.
 //! - Every number is taken literally; no magnitude stands for infinity.
 
 mod card;
@@ -212,11 +215,11 @@ fn parse(bytes: &[u8], layout: Layout) -> Result<RawProblem, Error> {
     let result = match layout {
         Layout::Free => attempt(Splitter::Free),
         Layout::Fixed => attempt(Splitter::Fixed),
-        // Free format reads fixed-column files as well, unless names contain blanks. Such a file
-        // fails in free format, and a file that fails in both is judged by the layout that got
-        // further.
-        Layout::Auto => attempt(Splitter::Free).or_else(|free| {
-            attempt(Splitter::Fixed).map_err(|fixed| {
+        // Fixed format goes first, because free format may split a fixed name that contains blanks
+        // into different fields without failing. A file that fails in both is judged by the layout
+        // that got further.
+        Layout::Auto => attempt(Splitter::Fixed).or_else(|fixed| {
+            attempt(Splitter::Free).map_err(|free| {
                 if fixed.reached > free.reached {
                     fixed
                 } else {

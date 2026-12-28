@@ -261,22 +261,31 @@ fn check_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Error> {
 
 /// Converts to a terminating decimal, which exists when the denominator is `2^a * 5^b`.
 fn decimal(value: &Rational) -> Result<Decimal, Error> {
-    let error = || unsupported("number without a finite decimal form");
+    let endless = || unsupported("number without a finite decimal form");
+    let out_of_range = || unsupported("number with a decimal exponent out of range");
     let denominator = value.denominator();
-    let twos = denominator.trailing_zeros().ok_or_else(error)?;
+    let twos = denominator.trailing_zeros().ok_or_else(endless)?;
+    // Both exponents are bounded before the work that grows with them.
+    let twos = i32::try_from(twos).map_err(|_| out_of_range())?;
+    if twos > Decimal::MAX_SCALE {
+        return Err(out_of_range());
+    }
     let mut rest = denominator.as_ref() >> twos;
     let mut fives = 0;
-    while Rational::from(&rest % 5_u32).is_zero() {
+    while &rest % 5_u32 == 0.into() {
+        if fives == Decimal::MAX_SCALE {
+            return Err(out_of_range());
+        }
         rest /= 5_u32;
         fives += 1;
     }
-    let scale = i32::try_from(twos.max(fives)).map_err(|_| error())?;
-    if Rational::from(rest) != Rational::ONE || scale > Decimal::MAX_SCALE {
-        return Err(error());
+    if rest != 1.into() {
+        return Err(endless());
     }
-    let power = Decimal::new(1.into(), -scale).map_err(|_| error())?;
+    let scale = twos.max(fives);
+    let power = Decimal::new(1.into(), -scale).map_err(|_| out_of_range())?;
     let mantissa = value * &power.to_rational();
-    Decimal::new(mantissa.numerator().into_owned(), scale).map_err(|_| error())
+    Decimal::new(mantissa.numerator().into_owned(), scale).map_err(|_| out_of_range())
 }
 
 const fn unsupported(feature: &'static str) -> Error {
