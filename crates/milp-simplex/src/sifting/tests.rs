@@ -479,12 +479,13 @@ fn purge_never_drops_the_same_column_twice() {
     let dropped = engine.purged.count_ones();
     assert_eq!(dropped, 200 - 32);
     assert_eq!(engine.columns.len(), 32);
+    let first_purged = engine.purged.clone();
     activate_all(&mut engine);
     engine.purge().expect("purge");
     assert!(
-        engine.purged.iter().all(|var| {
-            engine.active.contains(var) || !engine.columns.as_slice().contains(&var)
-        })
+        first_purged
+            .iter()
+            .all(|var| { engine.active.contains(var) && engine.columns.as_slice().contains(&var) })
     );
     assert!(engine.active.count_ones() >= dropped);
 }
@@ -624,6 +625,46 @@ fn a_ray_with_a_tiny_unbounded_entry_is_not_a_proof() {
         "{outcome:?}"
     );
     assert_full_dimension(&lp, &core);
+}
+
+#[test]
+fn a_ray_whose_large_bounds_cancel_is_not_a_proof() {
+    const LARGE: i64 = 8_000_000_000_000_000_000;
+    const STRONG: i64 = 100_080_000_000_000;
+    // Feasible at (LARGE, 0, STRONG).
+    let cols: Vec<Column> = vec![
+        (between(0, LARGE), 0, vec![1, 0]),
+        (between(0, 1), 0, vec![-1_000_800, STRONG]),
+        (between(0, 100_090_000_000_000), 0, vec![0, 1]),
+    ];
+    let rows = [at_least(LARGE), at_least(STRONG)];
+    let lp = model(ObjSense::Minimize, &rows, &cols);
+    let mut core = SimplexCore::new(&lp, policy(ScalingMode::Off)).expect("core");
+    let mut clock = clock();
+    let mut control = RunControl::new(&mut clock);
+    let mut engine = SiftingEngine::new(&lp, &mut core, &mut control).expect("engine");
+    // The exact total is 100, but the terms of size LARGE absorb the small ones.
+    engine
+        .multipliers
+        .as_mut_slice()
+        .copy_from_slice(&[1.0, 1e-8]);
+    assert!(matches!(engine.is_farkas_proof(), Ok(false)));
+    assert_eq!(engine.pending_ops, 0);
+}
+
+#[test]
+fn non_finite_duals_are_a_recoverable_failure() {
+    let lp = hidden_optimum(ObjSense::Minimize);
+    let mut core = SimplexCore::new(&lp, SimplexPolicy::default()).expect("core");
+    let mut sub_core = SimplexCore::new(&lp, SimplexPolicy::default()).expect("core");
+    let mut clock = clock();
+    let mut control = RunControl::new(&mut clock);
+    let mut engine = SiftingEngine::new(&lp, &mut core, &mut control).expect("engine");
+    for value in [f64::NAN, f64::INFINITY] {
+        sub_core.state_mut().dual_mut().as_mut_slice().fill(value);
+        let err = engine.load_duals(&sub_core).expect_err("non-finite dual");
+        assert!(SiftingEngine::is_recoverable(err), "{err:?}");
+    }
 }
 
 #[test]

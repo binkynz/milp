@@ -3,7 +3,7 @@
 use milp_core::index::IndexVec;
 use milp_core::util::{i64_to_f64, sort_by_score_desc};
 
-use super::SiftingEngine;
+use super::{BOUND_ROUNDOFF, SiftingEngine};
 use crate::basis::SimplexCore;
 use crate::counter::StopKind;
 use crate::error::Error;
@@ -26,6 +26,14 @@ pub(super) struct Candidate {
     pub(super) score: f64,
 }
 
+/// Contribution of one column to the total of a Farkas proof.
+#[derive(Clone, Copy, Debug)]
+struct Term {
+    value: f64,
+    /// Sum of absolute values that the roundoff of `value` and of the total scales with.
+    magnitude: f64,
+}
+
 impl Candidate {
     /// Orders `candidates` by descending score, then ascending column.
     pub(super) fn rank(candidates: &mut [Candidate]) {
@@ -40,6 +48,11 @@ impl SiftingEngine<'_, '_> {
             let scaled = Self::entry(sub_core.state().dual(), row)?;
             let unscaled = sub_core.scaling().unscale_dual(row, scaled);
             *slot = self.core.scaling().scale_dual(row, unscaled);
+            if !slot.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: "sifting_duals",
+                });
+            }
         }
         Ok(())
     }
@@ -103,18 +116,28 @@ impl SiftingEngine<'_, '_> {
             Objective::Cost => Self::entry(self.core.state().costs(), var)?,
             Objective::Farkas => 0.0,
         };
+        let (rc, _) = self.summed_cost(var, init)?;
+        Ok((rc, self.dual_tol(init)))
+    }
+
+    /// Returns the scaled reduced cost of `var` from the cost `init`, and the sum of the
+    /// absolute terms behind it.
+    fn summed_cost(&self, var: Var, init: f64) -> Result<(f64, f64), Error> {
         let (rows, coeffs) = self.model.col(var).ok_or(Error::DimensionMismatch)?;
         let mut rc = init;
+        let mut magnitude = init.abs();
         for (&row, &coeff) in rows.iter().zip(coeffs) {
             let entry = self.core.scaling().scale_coeff(row, var, i64_to_f64(coeff));
-            rc -= entry * Self::entry(&self.multipliers, row)?;
+            let term = entry * Self::entry(&self.multipliers, row)?;
+            rc -= term;
+            magnitude += term.abs();
         }
         if !rc.is_finite() {
             return Err(Error::NumericalFailure {
                 stage: "sifting_reduced_cost",
             });
         }
-        Ok((rc, self.dual_tol(init)))
+        Ok((rc, magnitude))
     }
 
     /// Returns the scan operations needed to price `var`.
@@ -125,40 +148,65 @@ impl SiftingEngine<'_, '_> {
     /// Checks that the loaded ray proves the full model infeasible.
     ///
     /// Every point satisfies `sum_j d_j x_j - sum_i f_i s_i = 0` for `d = A^T f`, so the
-    /// ray is a proof when the maximum of that sum over all working bounds is negative.
+    /// ray is a proof when the maximum of that sum over all working bounds is negative by
+    /// more than the roundoff it may carry.
     pub(super) fn is_farkas_proof(&mut self) -> Result<bool, Error> {
+        let proof = self.is_ray_total_negative();
+        // The proof is complete, so a stop waits for the caller.
+        let _ = self.flush_ops();
+        proof
+    }
+
+    fn is_ray_total_negative(&mut self) -> Result<bool, Error> {
         let mut total = 0.0;
+        let mut magnitude = 0.0;
         for var in self.model.bounds().keys() {
-            let (rc, _) = self.reduced_cost(var, Objective::Farkas)?;
-            let Some(term) = self.largest_term(state::structural_col(var), rc)? else {
+            let _ = self.tick(self.col_ops(var));
+            let (rc, rc_magnitude) = self.summed_cost(var, 0.0)?;
+            let col = state::structural_col(var);
+            let Some(term) = self.largest_term(col, rc, rc_magnitude)? else {
                 return Ok(false);
             };
-            total += term;
-            // The proof is one pass from done, so a stop waits for the caller.
-            let _ = self.tick(self.col_ops(var));
+            total += term.value;
+            magnitude += term.magnitude;
         }
+        let _ = self.tick(self.multipliers.len());
         for (row, &multiplier) in self.multipliers.iter() {
             let col = state::logical_col(self.model.var_count(), row)?;
-            let Some(term) = self.largest_term(col, multiplier)? else {
+            // A multiplier is not a sum, so it carries no roundoff of its own.
+            let Some(term) = self.largest_term(col, multiplier, 0.0)? else {
                 return Ok(false);
             };
-            total += term;
+            total += term.value;
+            magnitude += term.magnitude;
         }
-        Ok(total.is_finite() && total < -self.core.policy().primal_tol().get())
+        let margin = self.core.policy().primal_tol().get() + BOUND_ROUNDOFF * magnitude;
+        Ok(total.is_finite() && total < -margin)
     }
 
     /// Returns the maximum of `-rc * x` over the working bounds of `col`, or `None` when it
     /// is unbounded.
-    fn largest_term(&self, col: Col, rc: f64) -> Result<Option<f64>, Error> {
+    ///
+    /// `rc_magnitude` sums the absolute terms behind `rc`. Roundoff in `rc` may flip its
+    /// sign, so it is weighed by the larger bound.
+    fn largest_term(&self, col: Col, rc: f64, rc_magnitude: f64) -> Result<Option<Term>, Error> {
         let (lower, upper) = self
             .core
             .state()
             .scaled_col_bounds(col, self.core.scaling())?;
         let bound = if rc > 0.0 { lower } else { upper };
-        Ok(match bound {
-            Some(bound) => Some(-rc * bound),
-            None if rc.abs() <= self.core.policy().zero_tol().get() => Some(0.0),
-            None => None,
-        })
+        let value = match bound {
+            Some(bound) => -rc * bound,
+            None if rc.abs() <= self.core.policy().zero_tol().get() => 0.0,
+            None => return Ok(None),
+        };
+        let widest = lower
+            .into_iter()
+            .chain(upper)
+            .fold(0.0_f64, |acc, bound| acc.max(bound.abs()));
+        Ok(Some(Term {
+            value,
+            magnitude: value.abs() + rc_magnitude * widest,
+        }))
     }
 }

@@ -48,7 +48,7 @@ impl SiftingEngine<'_, '_> {
     }
 
     /// Returns the working-set size above which inactive columns are purged.
-    pub(super) fn purge_limit(&self) -> usize {
+    fn purge_limit(&self) -> usize {
         self.model
             .row_count()
             .saturating_mul(PURGE_PER_ROW)
@@ -102,6 +102,7 @@ impl SiftingEngine<'_, '_> {
             return Ok(());
         }
         let mut idle = Vec::new();
+        let mut ops = 0_usize;
         for &var in self.columns.as_slice() {
             let basic = self.warm.as_ref().is_some_and(|warm| warm.is_basic(var));
             if basic || self.recent.contains(var) || self.purged.contains(var) {
@@ -113,8 +114,10 @@ impl SiftingEngine<'_, '_> {
             if score > KEEP_REDUCED_COST * (1.0 + cost.abs()) {
                 idle.push(Candidate { var, score });
             }
-            self.pending_ops = self.pending_ops.saturating_add(self.col_ops(var));
+            ops = ops.saturating_add(self.col_ops(var));
         }
+        // The next restriction polls again, so a stop waits for it.
+        let _ = self.tick(ops);
         Candidate::rank(&mut idle);
         for cand in idle.iter().take(size.saturating_sub(limit / 2)) {
             let _ = self.active.remove(cand.var);
@@ -133,10 +136,11 @@ impl SiftingEngine<'_, '_> {
             if self.active.contains(var) {
                 continue;
             }
-            if let Some(stop) = self.tick(self.col_ops(var)) {
+            let pin = i128::from(self.pinned_value(var)?);
+            let ops = if pin == 0 { 1 } else { self.col_ops(var) };
+            if let Some(stop) = self.tick(ops) {
                 return Ok(Restriction::Stopped(stop));
             }
-            let pin = i128::from(self.pinned_value(var)?);
             if pin == 0 {
                 continue;
             }
@@ -169,9 +173,9 @@ impl SiftingEngine<'_, '_> {
             let _ = builder.add_row(interval)?;
         }
         let mut entries: Vec<(Row, i64)> = Vec::new();
-        for idx in 0..self.columns.len() {
-            let sub_var = crate::slot::key_from_usize::<Var>("sifting.vars", idx)?;
-            let var = Self::entry(&self.columns, sub_var)?;
+        // A copy, since polling for a stop borrows the engine.
+        let columns = self.columns.clone();
+        for &var in columns.as_slice() {
             let bounds = Self::entry(self.core.state().bounds(), var)?;
             let cost = self.model.obj_coeff(var).ok_or(Error::DimensionMismatch)?;
             let (rows, coeffs) = self.model.col(var).ok_or(Error::DimensionMismatch)?;
@@ -195,7 +199,7 @@ impl SiftingEngine<'_, '_> {
             Status::AtLower | Status::Fixed => *interval.lower(),
             Status::AtUpper => *interval.upper(),
             Status::SuperBasic => Endpoint::Finite(0),
-            Status::Basic { .. } => Endpoint::Unbounded,
+            Status::Basic { .. } => return Err(Error::DimensionMismatch),
         };
         endpoint.finite().ok_or(Error::InvalidBound)
     }
