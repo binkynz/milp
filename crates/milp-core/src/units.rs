@@ -1,0 +1,233 @@
+//! Exact integer-scaled ratio units and validated totally ordered floating-point scalars.
+//!
+//! Provides:
+//! - [`PerMille`] (parts per thousand) and [`Ppm`] (parts per million) with overflow-safe
+//!   `u128` scaling helpers.
+//! - [`FiniteF64`], a validated finite (non-NaN, non-infinite) `f64` implementing
+//!   `Eq`, `Ord`, `PartialEq`, `PartialOrd`, and `Hash` consistently via [`f64::total_cmp`].
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
+/// Error returned when constructing a [`FiniteF64`] from NaN or infinity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("expected a finite floating-point value")]
+pub struct NotFiniteError;
+
+/// Exact integer-scaled ratio in parts per thousand (`value / 1_000`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct PerMille(u32);
+
+impl PerMille {
+    /// Denominator representing `1.0` (`1_000`).
+    pub const DENOM: u32 = 1_000;
+
+    /// Zero ratio (`0 / 1_000`).
+    pub const ZERO: PerMille = PerMille(0);
+
+    /// Unit ratio (`1_000 / 1_000`).
+    pub const ONE: PerMille = PerMille(PerMille::DENOM);
+
+    /// Wraps a raw parts-per-thousand numerator.
+    #[must_use]
+    pub const fn new(value: u32) -> PerMille {
+        PerMille(value)
+    }
+
+    /// Returns the raw parts-per-thousand numerator.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Computes `floor(value * self / 1_000)` using exact `u128` intermediate math,
+    /// saturating to `u64::MAX`.
+    #[must_use]
+    pub fn scale_u64(self, value: u64) -> u64 {
+        let numerator = u128::from(value) * u128::from(self.0);
+        let quotient = numerator / u128::from(PerMille::DENOM);
+        u64::try_from(quotient).unwrap_or(u64::MAX)
+    }
+
+    /// Computes `ceil(value * self / 1_000)` using exact `u128` intermediate math,
+    /// saturating to `u64::MAX`.
+    #[must_use]
+    pub fn scale_u64_ceil(self, value: u64) -> u64 {
+        let denom = u128::from(PerMille::DENOM);
+        let numerator = u128::from(value) * u128::from(self.0);
+        let quotient = numerator.saturating_add(denom - 1) / denom;
+        u64::try_from(quotient).unwrap_or(u64::MAX)
+    }
+
+    /// Converts this ratio to [`Ppm`], saturating at `u32::MAX`.
+    #[must_use]
+    pub const fn to_ppm(self) -> Ppm {
+        Ppm::new(self.0.saturating_mul(1_000))
+    }
+
+    /// Converts this ratio to a floating-point value.
+    #[must_use]
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.0) / f64::from(PerMille::DENOM)
+    }
+}
+
+impl fmt::Display for PerMille {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.0, PerMille::DENOM)
+    }
+}
+
+/// Exact integer-scaled ratio in parts per million (`value / 1_000_000`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Ppm(u32);
+
+impl Ppm {
+    /// Denominator representing `1.0` (`1_000_000`).
+    pub const DENOM: u32 = 1_000_000;
+
+    /// Zero ratio (`0 / 1_000_000`).
+    pub const ZERO: Ppm = Ppm(0);
+
+    /// Unit ratio (`1_000_000 / 1_000_000`).
+    pub const ONE: Ppm = Ppm(Ppm::DENOM);
+
+    /// Wraps a raw parts-per-million numerator.
+    #[must_use]
+    pub const fn new(value: u32) -> Ppm {
+        Ppm(value)
+    }
+
+    /// Returns the raw parts-per-million numerator.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Computes `floor(value * self / 1_000_000)` using exact `u128` intermediate math,
+    /// saturating to `u64::MAX`.
+    #[must_use]
+    pub fn scale_u64(self, value: u64) -> u64 {
+        let numerator = u128::from(value) * u128::from(self.0);
+        let quotient = numerator / u128::from(Ppm::DENOM);
+        u64::try_from(quotient).unwrap_or(u64::MAX)
+    }
+
+    /// Computes `ceil(value * self / 1_000_000)` using exact `u128` intermediate math,
+    /// saturating to `u64::MAX`.
+    #[must_use]
+    pub fn scale_u64_ceil(self, value: u64) -> u64 {
+        let denom = u128::from(Ppm::DENOM);
+        let numerator = u128::from(value) * u128::from(self.0);
+        let quotient = numerator.saturating_add(denom - 1) / denom;
+        u64::try_from(quotient).unwrap_or(u64::MAX)
+    }
+
+    /// Converts this ratio to a floating-point value.
+    #[must_use]
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.0) / f64::from(Ppm::DENOM)
+    }
+}
+
+impl From<PerMille> for Ppm {
+    fn from(value: PerMille) -> Ppm {
+        value.to_ppm()
+    }
+}
+
+impl fmt::Display for Ppm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} ppm", self.0)
+    }
+}
+
+/// Validated finite (non-NaN, non-infinite) `f64` with total ordering via [`f64::total_cmp`].
+///
+/// Equality, ordering, and hashing all agree with [`f64::total_cmp`] (so `-0.0` compares
+/// strictly less than `+0.0`).
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct FiniteF64(f64);
+
+impl FiniteF64 {
+    /// Positive zero (`0.0`).
+    pub const ZERO: FiniteF64 = FiniteF64(0.0);
+
+    /// Unit value (`1.0`).
+    pub const ONE: FiniteF64 = FiniteF64(1.0);
+
+    /// Validates that `value` is finite (neither NaN nor infinite).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotFiniteError`] if `value` is NaN or infinite.
+    pub const fn new(value: f64) -> Result<FiniteF64, NotFiniteError> {
+        if value.is_finite() {
+            Ok(FiniteF64(value))
+        } else {
+            Err(NotFiniteError)
+        }
+    }
+
+    /// Returns the wrapped finite `f64`.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl Default for FiniteF64 {
+    fn default() -> FiniteF64 {
+        FiniteF64::ZERO
+    }
+}
+
+impl PartialEq for FiniteF64 {
+    fn eq(&self, other: &FiniteF64) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+
+impl Eq for FiniteF64 {}
+
+impl PartialOrd for FiniteF64 {
+    fn partial_cmp(&self, other: &FiniteF64) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FiniteF64 {
+    fn cmp(&self, other: &FiniteF64) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl Hash for FiniteF64 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl TryFrom<f64> for FiniteF64 {
+    type Error = NotFiniteError;
+
+    fn try_from(value: f64) -> Result<FiniteF64, NotFiniteError> {
+        FiniteF64::new(value)
+    }
+}
+
+impl From<FiniteF64> for f64 {
+    fn from(value: FiniteF64) -> f64 {
+        value.0
+    }
+}
+
+impl fmt::Display for FiniteF64 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
