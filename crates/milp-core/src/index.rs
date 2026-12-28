@@ -1,11 +1,15 @@
-//! Sealed dense index keys, checked [`IndexVec`] tables, and [`define_index_id!`].
+//! Sealed dense index keys, checked [`IndexVec`] tables, typed [`BitSet`] masks, and
+//! [`define_index_id!`].
 //!
 //! [`IndexVec`] exposes only checked lookups and iterators; panicking indexing operators
 //! (`Index` / `IndexMut`) are intentionally absent so out-of-range keys can never panic.
 
+mod bitset;
+
 use std::hash::Hash;
 use std::marker::PhantomData;
 
+pub use self::bitset::BitSet;
 #[doc(inline)]
 pub use crate::define_index_id;
 use crate::invariant::{self, Origin};

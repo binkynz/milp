@@ -7,6 +7,8 @@
 //! - **Wide and vast fixed-width arithmetic**: checked and widening signed/unsigned
 //!   multi-word integer kernels used on hot LP and propagation paths without heap
 //!   allocation.
+//! - **Exact [`Dyadic`] decomposition**: zero-dependency `mantissa * 2^exponent`
+//!   representation for exact `f64` decoding and common power-of-two scaling.
 //! - **Optional `bigint` tier**: feature-gated arbitrary-precision fallback when
 //!   intermediate values exceed fixed-width bounds.
 //! - **Single `Rational` representation**: canonical reduced exact rational type
@@ -31,6 +33,7 @@
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod decimal;
+pub mod dyadic;
 pub mod integer;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
@@ -45,3 +48,5 @@ pub mod wide;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub use rational::Rational;
+
+pub use self::dyadic::Dyadic;

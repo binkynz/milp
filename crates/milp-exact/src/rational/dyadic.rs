@@ -1,90 +1,17 @@
-//! Powers of two and binary floats.
+//! Conversions between [`Dyadic`] values, [`Rational`], and `f64`.
 //!
-//! Every finite `f64` is a [`Dyadic`]: an integer times a power of two. A row of them reaches a
-//! common integer scale by shifting alone, without a greatest common divisor. Conversion from a
-//! float is exact; conversion to one rounds and is meant for reporting and steering only.
+//! Conversion from a finite float is exact; conversion to one rounds to nearest with ties to even
+//! and is meant for reporting and steering only.
 
 use num_bigint::{BigInt, BigUint};
 
 use super::{Error, Rational, Repr};
+use crate::dyadic::{Dyadic, FRACTION_BITS, LEAST_EXPONENT};
 use crate::integer::word;
-
-/// Stored significand bits of an `f64`, without the implicit leading one.
-const FRACTION_BITS: u32 = 52;
-/// Exponent of the smallest positive `f64`.
-const LEAST_EXPONENT: i32 = -1074;
-
-/// The exact value `mantissa * 2^exponent`, with an odd mantissa or zero as `0 * 2^0`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Dyadic {
-    mantissa: i64,
-    exponent: i32,
-}
-
-impl Dyadic {
-    /// Decodes a float exactly, or returns `None` when it is not finite.
-    #[must_use]
-    pub fn from_f64(value: f64) -> Option<Self> {
-        if !value.is_finite() {
-            return None;
-        }
-        let bits = value.to_bits();
-        let fraction = bits & ((1 << FRACTION_BITS) - 1);
-        let field = i32::try_from((bits >> FRACTION_BITS) & 0x7FF).ok()?;
-        let (magnitude, exponent) = if field == 0 {
-            (fraction, LEAST_EXPONENT)
-        } else {
-            (fraction | (1 << FRACTION_BITS), LEAST_EXPONENT + field - 1)
-        };
-        if magnitude == 0 {
-            return Some(Self {
-                mantissa: 0,
-                exponent: 0,
-            });
-        }
-        let zeros = magnitude.trailing_zeros();
-        let odd = i64::try_from(magnitude >> zeros).ok()?;
-        Some(Self {
-            mantissa: if value.is_sign_negative() { -odd } else { odd },
-            exponent: exponent.checked_add_unsigned(zeros)?,
-        })
-    }
-
-    /// The odd mantissa, or zero.
-    #[must_use]
-    pub const fn mantissa(self) -> i64 {
-        self.mantissa
-    }
-
-    /// The power of two that scales the mantissa.
-    #[must_use]
-    pub const fn exponent(self) -> i32 {
-        self.exponent
-    }
-
-    /// Least `shift` for which every value times `2^shift` is an integer.
-    #[must_use]
-    pub fn common_shift(values: &[Self]) -> u32 {
-        values
-            .iter()
-            .map(|value| value.exponent.min(0).unsigned_abs())
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Returns `self * 2^shift`, or `None` when that is not an integer.
-    #[must_use]
-    pub fn scaled(self, shift: u32) -> Option<BigInt> {
-        let exponent = i64::from(self.exponent) + i64::from(shift);
-        u64::try_from(exponent)
-            .ok()
-            .map(|bits| BigInt::from(self.mantissa) << bits)
-    }
-}
 
 impl From<Dyadic> for Rational {
     fn from(value: Dyadic) -> Self {
-        Self::from_dyadic(BigInt::from(value.mantissa), value.exponent)
+        Self::from_dyadic(BigInt::from(value.mantissa()), value.exponent())
     }
 }
 

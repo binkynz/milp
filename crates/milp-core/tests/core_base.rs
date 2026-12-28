@@ -7,13 +7,14 @@ use milp_core::coord::{
     PresolvedCol, PresolvedRow, RowMap, RuleId, WorkerId,
 };
 use milp_core::domain::{self, BoundSide, Endpoint, Interval, ObjSense, RelSense, VarKind};
-use milp_core::index::{IndexVec, define_index_id};
+use milp_core::index::{BitSet, IndexVec, define_index_id};
 use milp_core::invariant::{self, Origin};
 use milp_core::pacing::{
     DEFAULT_CALL_SLICE_SHARE, DEFAULT_LP_WORK_SHARE, RuleAllowance, RuleAllowanceInput,
     regime_multiplier, roi_factor,
 };
 use milp_core::rng::DeterministicRng;
+use milp_core::sparse::{self, Lines, Matrix, Scattered};
 use milp_core::units::{FiniteF64, NotFiniteError, PerMille, Ppm};
 use milp_core::util::{
     fnv1a_64, fnv1a_64_update, saturating_u64, set_bits, sort_by_score_desc, split_u64,
@@ -362,6 +363,103 @@ fn rng_next_index_and_shuffle_are_deterministic() {
     rng_a.shuffle(&mut xs_a);
     rng_b.shuffle(&mut xs_b);
     assert_eq!(xs_a, xs_b);
+}
+
+#[test]
+fn bitset_handles_boundaries_resize_and_iteration() {
+    let mut bits: BitSet<TestSlot> = BitSet::new(70);
+    assert_eq!(bits.len(), 70);
+    assert!(!bits.is_empty());
+    assert_eq!(bits.count_ones(), 0);
+    assert!(bits.insert(TestSlot::new(0)));
+    assert!(!bits.insert(TestSlot::new(0)));
+    assert!(bits.insert(TestSlot::new(63)));
+    assert!(bits.insert(TestSlot::new(69)));
+    assert!(!bits.insert(TestSlot::new(70)));
+    assert!(bits.contains(TestSlot::new(69)));
+    assert!(!bits.contains(TestSlot::new(70)));
+    assert_eq!(bits.count_ones(), 3);
+    let collected: Vec<u32> = bits.iter().map(TestSlot::get).collect();
+    assert_eq!(collected, vec![0, 63, 69]);
+    assert!(bits.remove(TestSlot::new(63)));
+    assert!(!bits.remove(TestSlot::new(63)));
+
+    bits.fill_all();
+    assert_eq!(bits.count_ones(), 70);
+    bits.resize(65);
+    assert_eq!(bits.count_ones(), 65);
+    bits.resize(130);
+    assert_eq!(bits.count_ones(), 65);
+    bits.clear();
+    assert_eq!(bits.count_ones(), 0);
+}
+
+#[test]
+fn sparse_lines_matrix_and_transpose_round_trip() {
+    let mut cols: Lines<OrigRow, i64> = Lines::with_capacity(3, 2, 4);
+    assert_eq!(
+        cols.push_line([(OrigRow::new(0), 2), (OrigRow::new(2), -5)]),
+        Ok(0)
+    );
+    assert_eq!(
+        cols.push_line([(OrigRow::new(1), 7), (OrigRow::new(2), 3)]),
+        Ok(1)
+    );
+    assert_eq!(
+        cols.push_line([(OrigRow::new(3), 1)]),
+        Err(sparse::Error::IndexOutOfRange { index: 3, limit: 3 })
+    );
+    assert_eq!(cols.line_count(), 2);
+    assert_eq!(cols.nnz(), 4);
+
+    let matrix: Matrix<OrigRow, OrigCol, i64> = Matrix::from_columns(cols).unwrap();
+    assert_eq!(matrix.row_count(), 3);
+    assert_eq!(matrix.col_count(), 2);
+    assert_eq!(
+        matrix.row(OrigRow::new(2)),
+        Some((
+            [OrigCol::new(0), OrigCol::new(1)].as_slice(),
+            [-5, 3].as_slice()
+        ))
+    );
+    assert_eq!(
+        matrix.col(OrigCol::new(1)),
+        Some((
+            [OrigRow::new(1), OrigRow::new(2)].as_slice(),
+            [7, 3].as_slice()
+        ))
+    );
+    assert_eq!(matrix.row(OrigRow::new(9)), None);
+}
+
+#[test]
+fn scattered_accumulates_drains_sorted_and_clears() {
+    let mut acc: Scattered<TestSlot> = Scattered::new(8);
+    acc.accumulate(TestSlot::new(5), 2.5, |old, d| old + d)
+        .unwrap();
+    acc.accumulate(TestSlot::new(1), 1.0, |old, d| old + d)
+        .unwrap();
+    acc.accumulate(TestSlot::new(5), -0.5, |old, d| old + d)
+        .unwrap();
+    assert_eq!(acc.touched_count(), 2);
+    assert!(acc.is_marked(TestSlot::new(5)));
+    assert_eq!(
+        acc.set(TestSlot::new(8), 1.0),
+        Err(sparse::Error::IndexOutOfRange { index: 8, limit: 8 })
+    );
+    let drained = acc.drain_sorted();
+    assert_eq!(
+        drained,
+        vec![(TestSlot::new(1), 1.0), (TestSlot::new(5), 2.0)]
+    );
+    assert_eq!(acc.touched_count(), 0);
+    assert_eq!(acc.get(TestSlot::new(5)), Some(0.0));
+
+    acc.set(TestSlot::new(3), 4.0).unwrap();
+    acc.clear();
+    assert_eq!(acc.touched_count(), 0);
+    assert!(!acc.is_marked(TestSlot::new(3)));
+    assert_eq!(acc.get(TestSlot::new(3)), Some(0.0));
 }
 
 proptest! {

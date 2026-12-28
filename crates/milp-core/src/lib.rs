@@ -12,8 +12,9 @@
 //! - **Execution and cancellation**: `threads`-gated [`exec::Execution`] pool
 //!   coordination and cooperative [`clock::CancelToken`] signaling, cleanly degradable
 //!   to single-threaded and WebAssembly targets when `threads` is disabled.
-//! - **Domain & coordinates**: unambiguous [`domain`] types, sealed [`index`] tables,
-//!   and space-tagged [`coord`] identifiers preventing space mix-ups at compile time.
+//! - **Domain & coordinates**: unambiguous [`domain`] types, sealed [`index`] tables and
+//!   [`index::BitSet`] masks, space-tagged [`coord`] identifiers, and compressed [`sparse`]
+//!   storage preventing space mix-ups at compile time.
 //! - **Deterministic randomness**: seedable [`rng::DeterministicRng`] (`SplitMix64`)
 //!   ensuring bit-identical replay across runs and worker schedules.
 //! - **Structured errors**: [`InvariantError`] for explicit internal-invariant
@@ -30,6 +31,7 @@ pub mod index;
 pub mod invariant;
 pub mod pacing;
 pub mod rng;
+pub mod sparse;
 pub mod units;
 pub mod util;
 

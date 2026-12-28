@@ -18,8 +18,8 @@ use std::str::FromStr;
 
 use num_bigint::BigInt;
 
-pub use self::dyadic::Dyadic;
 use self::gcd::gcd;
+pub use crate::dyadic::Dyadic;
 use crate::integer::Fraction;
 
 /// An exact rational number of any size.
