@@ -4,9 +4,7 @@ use rustc_lint_defs::{declare_lint, declare_lint_pass};
 use rustc_middle::ty::{self, Ty, UintTy};
 use rustc_span::sym;
 
-use crate::util::{
-    emit_hir_lint, is_diagnostic_adt, is_enforced_crate, is_in_test_code, peel_option_box,
-};
+use crate::util::{emit_hir_lint, is_diagnostic_adt, is_in_test_code, peel_option_box};
 
 declare_lint! {
     /// Rejects structs that store a redundant integer length/count field alongside a collection.
@@ -17,7 +15,15 @@ declare_lint! {
 
 declare_lint_pass!(RedundantLenField => [REDUNDANT_LEN_FIELD]);
 
-const COLLECTION_TYPES: &[&str] = &["Vec", "IndexVec", "BTreeMap", "Lines"];
+const COLLECTION_TYPES: &[&str] = &[
+    "Vec",
+    "IndexVec",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "Lines",
+    "Matrix",
+];
 
 fn is_redundant_name(name: &str) -> bool {
     matches!(name, "dim" | "len" | "original_vars" | "original_rows") || name.ends_with("_count")
@@ -43,10 +49,7 @@ impl<'tcx> LateLintPass<'tcx> for RedundantLenField {
         let ItemKind::Struct(ident, _generics, variant_data) = item.kind else {
             return;
         };
-        if !is_enforced_crate(cx)
-            || item.span.from_expansion()
-            || is_in_test_code(cx, item.hir_id())
-        {
+        if item.span.from_expansion() || is_in_test_code(cx, item.hir_id()) {
             return;
         }
         let fields = variant_data.fields();

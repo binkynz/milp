@@ -30,7 +30,21 @@ pub struct FloatRangeError {
 }
 
 /// Exact integer-scaled ratio (`value / DENOM`) with overflow-safe `u128` scaling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// `DENOM` must be strictly positive; constructing [`ScaledRatio<0>`] fails at compile time:
+///
+/// ```compile_fail
+/// use milp_core::units::ScaledRatio;
+///
+/// let _invalid = ScaledRatio::<0>::new(1);
+/// ```
+///
+/// ```compile_fail
+/// use milp_core::units::ScaledRatio;
+///
+/// let _invalid = ScaledRatio::<0>::default();
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct ScaledRatio<const DENOM: u32>(u32);
 
@@ -39,14 +53,27 @@ impl<const DENOM: u32> ScaledRatio<DENOM> {
     pub const DENOM: u32 = DENOM;
 
     /// Zero ratio (`0 / DENOM`).
-    pub const ZERO: ScaledRatio<DENOM> = ScaledRatio(0);
+    pub const ZERO: ScaledRatio<DENOM> = {
+        const {
+            assert!(DENOM > 0, "ScaledRatio denominator must be non-zero");
+        }
+        ScaledRatio(0)
+    };
 
     /// Unit ratio (`DENOM / DENOM`).
-    pub const ONE: ScaledRatio<DENOM> = ScaledRatio(DENOM);
+    pub const ONE: ScaledRatio<DENOM> = {
+        const {
+            assert!(DENOM > 0, "ScaledRatio denominator must be non-zero");
+        }
+        ScaledRatio(DENOM)
+    };
 
     /// Wraps a raw scaled numerator.
     #[must_use]
     pub const fn new(value: u32) -> ScaledRatio<DENOM> {
+        const {
+            assert!(DENOM > 0, "ScaledRatio denominator must be non-zero");
+        }
         ScaledRatio(value)
     }
 
@@ -57,11 +84,11 @@ impl<const DENOM: u32> ScaledRatio<DENOM> {
     }
 
     /// Computes `floor(value * self / DENOM)` using exact `u128` intermediate math,
-    /// saturating to `u64::MAX`. Returns `0` if `DENOM == 0`.
+    /// saturating to `u64::MAX`.
     #[must_use]
     pub fn scale_u64(self, value: u64) -> u64 {
-        if DENOM == 0 {
-            return 0;
+        const {
+            assert!(DENOM > 0, "ScaledRatio denominator must be non-zero");
         }
         let numerator = u128::from(value) * u128::from(self.0);
         let quotient = numerator / u128::from(DENOM);
@@ -69,11 +96,11 @@ impl<const DENOM: u32> ScaledRatio<DENOM> {
     }
 
     /// Computes `ceil(value * self / DENOM)` using exact `u128` intermediate math,
-    /// saturating to `u64::MAX`. Returns `0` if `DENOM == 0`.
+    /// saturating to `u64::MAX`.
     #[must_use]
     pub fn scale_u64_ceil(self, value: u64) -> u64 {
-        if DENOM == 0 {
-            return 0;
+        const {
+            assert!(DENOM > 0, "ScaledRatio denominator must be non-zero");
         }
         let denom = u128::from(DENOM);
         let numerator = u128::from(value) * u128::from(self.0);
@@ -92,7 +119,16 @@ impl<const DENOM: u32> ScaledRatio<DENOM> {
     /// Converts this ratio to a floating-point value.
     #[must_use]
     pub fn as_f64(self) -> f64 {
+        const {
+            assert!(DENOM > 0, "ScaledRatio denominator must be non-zero");
+        }
         f64::from(self.0) / f64::from(DENOM)
+    }
+}
+
+impl<const DENOM: u32> Default for ScaledRatio<DENOM> {
+    fn default() -> ScaledRatio<DENOM> {
+        ScaledRatio::ZERO
     }
 }
 

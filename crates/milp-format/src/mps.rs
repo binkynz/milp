@@ -3,7 +3,7 @@
 //! Numeric literals are parsed directly into exact [`milp_exact::Rational`] values
 //! without passing through floating-point intermediates. [`read_gzip`] enforces
 //! [`ReadOptions::max_bytes`] against **decompressed** byte counts via
-//! [`std::io::Read::take`]. [`write_raw`] rejects models with multiple objectives,
+//! [`std::io::Read::take`]. [`Writer::write_raw`] rejects models with multiple objectives,
 //! priority levels, or non-terminating decimal coefficients with [`Error::Unsupported`].
 //!
 //! # Reading conventions
@@ -41,7 +41,7 @@ use milp_core::raw::RawProblem;
 
 use self::card::Splitter;
 use self::reader::Reader;
-use self::writer::Writer;
+pub use self::writer::Writer;
 use crate::error::{Error, Format, ParseReason};
 use crate::limit::ByteBudget;
 
@@ -106,35 +106,61 @@ pub fn read_gzip<R: Read>(reader: R, options: ReadOptions) -> Result<RawProblem,
     parse(&bytes, options.layout)
 }
 
-/// Writes an exact [`RawProblem`] in canonical free-format MPS notation.
-///
-/// # Errors
-///
-/// Returns [`Error::Unsupported`] when `problem` has multiple objectives, non-empty
-/// priority levels, or coefficients that cannot be emitted without loss, or
-/// [`Error::Io`] on write failure.
-pub fn write_raw<W: Write>(problem: &RawProblem, mut writer: W) -> Result<(), Error> {
-    let bytes = Writer::render(problem)?;
-    writer
-        .write_all(&bytes)
-        .and_then(|()| writer.flush())
-        .map_err(|source| Error::Io {
-            context: "MPS write",
-            source,
-        })
-}
+impl Writer {
+    /// Writes an exact [`RawProblem`] in canonical free-format MPS notation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] when `problem` has multiple objectives, non-empty
+    /// priority levels, or coefficients that cannot be emitted without loss, or
+    /// [`Error::Io`] on write failure.
+    pub fn write_raw<W: Write>(problem: &RawProblem, mut writer: W) -> Result<(), Error> {
+        let bytes = Writer::render(problem)?;
+        writer
+            .write_all(&bytes)
+            .and_then(|()| writer.flush())
+            .map_err(|source| Error::Io {
+                context: "MPS write",
+                source,
+            })
+    }
 
-/// Serializes an exact [`RawProblem`] into an MPS [`String`].
-///
-/// # Errors
-///
-/// Returns [`Error`] for the same conditions as [`write_raw`].
-pub fn write_string(problem: &RawProblem) -> Result<String, Error> {
-    let mut bytes = Vec::new();
-    write_raw(problem, &mut bytes)?;
-    String::from_utf8(bytes).map_err(|_| {
-        InvariantError::new(Origin::Format, "MPS writer emitted non-UTF-8 output").into()
-    })
+    /// Serializes an exact [`RawProblem`] into an MPS [`String`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] for the same conditions as [`Writer::write_raw`].
+    pub fn write_string(problem: &RawProblem) -> Result<String, Error> {
+        let mut bytes = Vec::new();
+        Self::write_raw(problem, &mut bytes)?;
+        String::from_utf8(bytes).map_err(|_| {
+            InvariantError::new(Origin::Format, "MPS writer emitted non-UTF-8 output").into()
+        })
+    }
+
+    /// Writes an exact [`RawProblem`] to a filesystem path, compressed when the extension is `.gz`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] on unsupported model features or filesystem write failures.
+    #[cfg(feature = "fs")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
+    pub fn write_path(problem: &RawProblem, path: &Path) -> Result<(), Error> {
+        let mut bytes = Writer::render(problem)?;
+        let error = |source| Error::Io {
+            context: "MPS file write",
+            source,
+        };
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"))
+        {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&bytes).map_err(error)?;
+            bytes = encoder.finish().map_err(error)?;
+        }
+        std::fs::write(path, bytes).map_err(error)
+    }
 }
 
 /// Reads an exact [`RawProblem`] from a filesystem path.
@@ -162,30 +188,6 @@ pub fn read_path(path: &Path, options: ReadOptions) -> Result<RawProblem, Error>
     } else {
         read_raw(reader, options)
     }
-}
-
-/// Writes an exact [`RawProblem`] to a filesystem path, compressed when the extension is `.gz`.
-///
-/// # Errors
-///
-/// Returns [`Error`] on unsupported model features or filesystem write failures.
-#[cfg(feature = "fs")]
-#[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
-pub fn write_path(problem: &RawProblem, path: &Path) -> Result<(), Error> {
-    let mut bytes = Writer::render(problem)?;
-    let error = |source| Error::Io {
-        context: "MPS file write",
-        source,
-    };
-    if path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"))
-    {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&bytes).map_err(error)?;
-        bytes = encoder.finish().map_err(error)?;
-    }
-    std::fs::write(path, bytes).map_err(error)
 }
 
 fn parse(bytes: &[u8], layout: Layout) -> Result<RawProblem, Error> {

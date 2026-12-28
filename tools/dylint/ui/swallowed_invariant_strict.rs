@@ -1,5 +1,5 @@
 // compile-flags: --crate-name milp_core
-#![allow(dead_code)]
+#![allow(dead_code, foreign_free_fn)]
 
 mod invariant {
     #[derive(Debug)]

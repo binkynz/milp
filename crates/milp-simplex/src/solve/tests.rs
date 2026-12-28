@@ -1,14 +1,15 @@
 use milp_core::clock::{DetClock, FamilyWeights, StopCap, Work};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
+use milp_core::exec::Execution;
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 
 use crate::counter::{RunControl, StopKind};
 use crate::model::{Builder, Model};
 use crate::outcome::LpOutcome;
-use crate::policy::{Method, PresolveMode, SimplexPolicy};
-use crate::slot::Var;
+use crate::policy::{EngineKind, PresolveMode, SimplexPolicy, SolveStrategy};
+use crate::slot::LpCol;
 use crate::solve;
 
 fn fresh_clock() -> DetClock {
@@ -43,43 +44,46 @@ fn rational(num: i64, den: i64) -> Value {
     Value::new(Wide::from_i64(num), Wide::from_i64(den)).unwrap()
 }
 
-fn add_constraint(builder: &mut Builder, bounds: Interval<i64>, terms: &[(Var, i64)]) {
+fn add_constraint(builder: &mut Builder, bounds: Interval<i64>, terms: &[(LpCol, i64)]) {
     let row = builder.add_row(bounds).unwrap();
-    for &(var, coeff) in terms {
-        builder.add_entry(row, var, coeff).unwrap();
+    for &(col, coeff) in terms {
+        builder.add_entry(row, col, coeff).unwrap();
     }
 }
 
-fn assert_all_methods_agree(model: &Model, expected_obj: Value) {
-    let methods = [
-        Method::Auto,
-        Method::Dual,
-        Method::Primal,
-        Method::Sifting,
-        Method::Barrier,
-    ];
+fn all_strategies() -> [SolveStrategy; 5] {
+    [
+        SolveStrategy::Auto,
+        SolveStrategy::Explicit(EngineKind::Dual),
+        SolveStrategy::Explicit(EngineKind::Primal),
+        SolveStrategy::Explicit(EngineKind::Sifting),
+        SolveStrategy::Explicit(EngineKind::Barrier),
+    ]
+}
+
+fn assert_all_strategies_agree(model: &Model, expected_obj: Value) {
     for presolve in [PresolveMode::Off, PresolveMode::Auto] {
-        for method in methods {
+        for strategy in all_strategies() {
             let policy = SimplexPolicy::default()
-                .with_method(method)
+                .with_strategy(strategy)
                 .with_presolve(presolve);
             let mut clock = fresh_clock();
             let mut control = RunControl::new(&mut clock);
-            let outcome = solve(model, policy, &mut control).unwrap();
+            let outcome = solve(model, policy, &Execution::Inline, &mut control).unwrap();
             match &outcome {
                 LpOutcome::Optimal(cert) => {
                     cert.reverify(model).unwrap();
                     assert_eq!(
                         cert.objective(),
                         expected_obj,
-                        "method={method:?} presolve={presolve:?}"
+                        "strategy={strategy:?} presolve={presolve:?}"
                     );
                 }
                 LpOutcome::Infeasible(_)
                 | LpOutcome::Unbounded(_)
                 | LpOutcome::DualInfeasible
                 | LpOutcome::Stopped(_) => panic!(
-                    "unexpected outcome {outcome:?} for method={method:?} presolve={presolve:?}"
+                    "unexpected outcome {outcome:?} for strategy={strategy:?} presolve={presolve:?}"
                 ),
             }
         }
@@ -87,13 +91,7 @@ fn assert_all_methods_agree(model: &Model, expected_obj: Value) {
 }
 
 #[test]
-fn certifies_fractional_non_dyadic_optima_across_all_methods() {
-    // min  3 x + 2 y
-    // s.t. 7 x + 2 y >= 1
-    //      2 x + 11 y >= 1
-    //      x, y >= 0
-    // Optimal basis intersection:
-    //   x = 9 / 73, y = 5 / 73, obj = 37 / 73.
+fn certifies_fractional_non_dyadic_optima_across_all_strategies() {
     let mut builder = Model::builder();
     let x = builder.add_var(nonneg(), 3).unwrap();
     let y = builder.add_var(nonneg(), 2).unwrap();
@@ -101,16 +99,11 @@ fn certifies_fractional_non_dyadic_optima_across_all_methods() {
     add_constraint(&mut builder, at_least(1), &[(x, 2), (y, 11)]);
     let model = builder.build().unwrap();
 
-    assert_all_methods_agree(&model, rational(37, 73));
+    assert_all_strategies_agree(&model, rational(37, 73));
 }
 
 #[test]
 fn certifies_maximize_with_offset_ranged_row_and_free_var() {
-    // max  10 + 5 x - y
-    // s.t.  2 <= 3 x + y <= 7
-    //       1 <= x <= 4
-    //       y free
-    // With y = 2 - 3 x, obj = 10 + 5 x - (2 - 3 x) = 8 + 8 x, max at x = 4, y = -10, obj = 40.
     let mut builder = Model::builder();
     builder.set_sense(ObjSense::Maximize);
     builder.set_obj_offset(10).unwrap();
@@ -119,12 +112,11 @@ fn certifies_maximize_with_offset_ranged_row_and_free_var() {
     add_constraint(&mut builder, ranged(2, 7), &[(x, 3), (y, 1)]);
     let model = builder.build().unwrap();
 
-    assert_all_methods_agree(&model, Value::from_i64(40));
+    assert_all_strategies_agree(&model, Value::from_i64(40));
 }
 
 #[test]
 fn certifies_infeasible_models_including_free_variables() {
-    // x + y = 5, x + y <= 2, y free -> infeasible via equality + upper bound.
     let mut builder = Model::builder();
     let x = builder.add_var(nonneg(), 1).unwrap();
     let y = builder.add_var(free_interval(), 0).unwrap();
@@ -133,21 +125,15 @@ fn certifies_infeasible_models_including_free_variables() {
     let model = builder.build().unwrap();
 
     for presolve in [PresolveMode::Off, PresolveMode::Auto] {
-        for method in [
-            Method::Auto,
-            Method::Dual,
-            Method::Primal,
-            Method::Sifting,
-            Method::Barrier,
-        ] {
+        for strategy in all_strategies() {
             let policy = SimplexPolicy::default()
-                .with_method(method)
+                .with_strategy(strategy)
                 .with_presolve(presolve);
             let mut clock = fresh_clock();
             let mut control = RunControl::new(&mut clock);
-            let outcome = solve(&model, policy, &mut control).unwrap();
+            let outcome = solve(&model, policy, &Execution::Inline, &mut control).unwrap();
             let LpOutcome::Infeasible(cert) = outcome else {
-                panic!("expected Infeasible for {method:?}/{presolve:?}, got {outcome:?}");
+                panic!("expected Infeasible for {strategy:?}/{presolve:?}, got {outcome:?}");
             };
             cert.reverify(&model).unwrap();
         }
@@ -156,11 +142,6 @@ fn certifies_infeasible_models_including_free_variables() {
 
 #[test]
 fn certifies_unbounded_models_even_under_dual_and_auto() {
-    // min -2 x - y
-    // s.t. x - y <= 1
-    //      x + 2 y >= 2
-    //      x, y >= 0
-    // Feasible at (0, 1); ray (1, 1) satisfies x-y=0<=0, x+2y=3>=0, obj rate = -3 < 0.
     let mut builder = Model::builder();
     let x = builder.add_var(nonneg(), -2).unwrap();
     let y = builder.add_var(nonneg(), -1).unwrap();
@@ -169,22 +150,17 @@ fn certifies_unbounded_models_even_under_dual_and_auto() {
     let model = builder.build().unwrap();
 
     for presolve in [PresolveMode::Off, PresolveMode::Auto] {
-        for method in [
-            Method::Auto,
-            Method::Dual,
-            Method::Primal,
-            Method::Sifting,
-            Method::Barrier,
-        ] {
+        for strategy in all_strategies() {
             let policy = SimplexPolicy::default()
-                .with_method(method)
+                .with_strategy(strategy)
                 .with_presolve(presolve);
             let mut clock = fresh_clock();
             let mut control = RunControl::new(&mut clock);
-            let outcome = solve(&model, policy, &mut control).unwrap();
+            let outcome = solve(&model, policy, &Execution::Inline, &mut control).unwrap();
             let LpOutcome::Unbounded(cert) = outcome else {
-                panic!("expected Unbounded for {method:?}/{presolve:?}, got {outcome:?}");
+                panic!("expected Unbounded for {strategy:?}/{presolve:?}, got {outcome:?}");
             };
+            cert.reverify(&model).unwrap();
             assert!(cert.obj_rate().is_negative());
         }
     }
@@ -192,11 +168,6 @@ fn certifies_unbounded_models_even_under_dual_and_auto() {
 
 #[test]
 fn primal_and_dual_infeasible_model_proves_infeasible() {
-    // min -x - y
-    // s.t. x - y >= 2
-    //      x - y <= 1
-    //      x, y >= 0
-    // Dual infeasible (unbounded cost direction) AND primal infeasible (contradictory rows).
     let mut builder = Model::builder();
     let x = builder.add_var(nonneg(), -1).unwrap();
     let y = builder.add_var(nonneg(), -1).unwrap();
@@ -205,15 +176,20 @@ fn primal_and_dual_infeasible_model_proves_infeasible() {
     let model = builder.build().unwrap();
 
     for presolve in [PresolveMode::Off, PresolveMode::Auto] {
-        for method in [Method::Auto, Method::Dual, Method::Primal, Method::Barrier] {
+        for strategy in [
+            SolveStrategy::Auto,
+            SolveStrategy::Explicit(EngineKind::Dual),
+            SolveStrategy::Explicit(EngineKind::Primal),
+            SolveStrategy::Explicit(EngineKind::Barrier),
+        ] {
             let policy = SimplexPolicy::default()
-                .with_method(method)
+                .with_strategy(strategy)
                 .with_presolve(presolve);
             let mut clock = fresh_clock();
             let mut control = RunControl::new(&mut clock);
-            let outcome = solve(&model, policy, &mut control).unwrap();
+            let outcome = solve(&model, policy, &Execution::Inline, &mut control).unwrap();
             let LpOutcome::Infeasible(cert) = outcome else {
-                panic!("expected Infeasible for {method:?}/{presolve:?}, got {outcome:?}");
+                panic!("expected Infeasible for {strategy:?}/{presolve:?}, got {outcome:?}");
             };
             cert.reverify(&model).unwrap();
         }
@@ -221,9 +197,9 @@ fn primal_and_dual_infeasible_model_proves_infeasible() {
 }
 
 #[test]
-fn enforces_policy_max_iterations_and_merges_tallies() {
+fn enforces_run_control_iteration_limit_and_work_cap() {
     let mut builder = Model::builder();
-    let vars: Vec<Var> = (0_i64..6)
+    let vars: Vec<LpCol> = (0_i64..6)
         .map(|i| builder.add_var(nonneg(), -(i + 1)).unwrap())
         .collect();
     for (k, pair) in vars.windows(2).enumerate() {
@@ -242,24 +218,23 @@ fn enforces_policy_max_iterations_and_merges_tallies() {
     }
     let model = builder.build().unwrap();
 
-    let zero_cap = SimplexPolicy::default()
+    let dual = SimplexPolicy::default()
         .with_presolve(PresolveMode::Off)
-        .with_method(Method::Dual)
-        .with_max_iterations(Some(0));
+        .with_strategy(SolveStrategy::Explicit(EngineKind::Dual));
     let mut clock = fresh_clock();
-    let mut control = RunControl::new(&mut clock);
-    let outcome = solve(&model, zero_cap, &mut control).unwrap();
+    let mut control = RunControl::new(&mut clock).with_iteration_limit(Some(0));
+    let outcome = solve(&model, dual, &Execution::Inline, &mut control).unwrap();
     assert!(matches!(
         outcome,
         LpOutcome::Stopped(StopKind::IterationLimit)
     ));
 
-    let uncapped = SimplexPolicy::default()
+    let primal = SimplexPolicy::default()
         .with_presolve(PresolveMode::Off)
-        .with_method(Method::Primal);
+        .with_strategy(SolveStrategy::Explicit(EngineKind::Primal));
     let mut clock = fresh_clock();
     let mut control = RunControl::new(&mut clock);
-    let outcome = solve(&model, uncapped, &mut control).unwrap();
+    let outcome = solve(&model, primal, &Execution::Inline, &mut control).unwrap();
     let LpOutcome::Optimal(cert) = outcome else {
         panic!("expected Optimal, got {outcome:?}");
     };
@@ -268,13 +243,12 @@ fn enforces_policy_max_iterations_and_merges_tallies() {
 
     let mut clock = fresh_clock();
     let mut control = RunControl::new(&mut clock).with_stop(StopCap::new(Work::new(0)));
-    let outcome = solve(&model, uncapped, &mut control).unwrap();
+    let outcome = solve(&model, primal, &Execution::Inline, &mut control).unwrap();
     assert!(matches!(outcome, LpOutcome::Stopped(StopKind::WorkLimit)));
 }
 
 #[test]
 fn presolve_recovers_optimal_and_unbounded_with_substitutions() {
-    // Variable x0 is fixed by a singleton equality, x1 is forced by activity bounds.
     let mut builder = Model::builder();
     let x0 = builder.add_var(nonneg(), 5).unwrap();
     let x1 = builder.add_var(nonneg(), 3).unwrap();
@@ -287,14 +261,14 @@ fn presolve_recovers_optimal_and_unbounded_with_substitutions() {
     let policy = SimplexPolicy::default().with_presolve(PresolveMode::Auto);
     let mut clock = fresh_clock();
     let mut control = RunControl::new(&mut clock);
-    let LpOutcome::Optimal(cert) = solve(&opt_model, policy, &mut control).unwrap() else {
+    let LpOutcome::Optimal(cert) =
+        solve(&opt_model, policy, &Execution::Inline, &mut control).unwrap()
+    else {
         panic!("expected Optimal");
     };
     cert.reverify(&opt_model).unwrap();
-    // x0 = 2 (forced by 2*x0 = 4), x1 >= 2, x1 + x2 >= 5 -> x1 = 2, x2 = 3 -> obj = 10 + 6 + 3 = 19.
     assert_eq!(cert.objective(), Value::from_i64(19));
 
-    // Unbounded after fixing x0 = 2.
     let mut ub = Model::builder();
     let a = ub.add_var(nonneg(), 1).unwrap();
     let b = ub.add_var(nonneg(), -4).unwrap();
@@ -305,89 +279,22 @@ fn presolve_recovers_optimal_and_unbounded_with_substitutions() {
 
     let mut clock = fresh_clock();
     let mut control = RunControl::new(&mut clock);
-    let LpOutcome::Unbounded(cert) = solve(&ub_model, policy, &mut control).unwrap() else {
+    let LpOutcome::Unbounded(cert) =
+        solve(&ub_model, policy, &Execution::Inline, &mut control).unwrap()
+    else {
         panic!("expected Unbounded");
     };
+    cert.reverify(&ub_model).unwrap();
     assert!(cert.obj_rate().is_negative());
-}
-
-#[test]
-fn presolve_fallback_shares_single_max_iterations_budget() {
-    // Primal and dual infeasible model causes Dual fallback into Primal, exercising
-    // shared iteration accounting across PresolveMode::Auto and unpresolved retries.
-    let mut builder = Model::builder();
-    let x = builder.add_var(nonneg(), -1).unwrap();
-    let y = builder.add_var(nonneg(), -1).unwrap();
-    add_constraint(&mut builder, at_least(2), &[(x, 1), (y, -1)]);
-    add_constraint(&mut builder, at_most(1), &[(x, 1), (y, -1)]);
-    let model = builder.build().unwrap();
-
-    for cap in [0_u64, 1, 2] {
-        let policy = SimplexPolicy::default()
-            .with_presolve(PresolveMode::Auto)
-            .with_method(Method::Dual)
-            .with_max_iterations(Some(cap));
-        let mut clock = fresh_clock();
-        let mut control = RunControl::new(&mut clock);
-        let outcome = solve(&model, policy, &mut control).unwrap();
-        assert!(
-            control.tallies().iterations <= cap,
-            "cap={cap}, got iterations={} outcome={outcome:?}",
-            control.tallies().iterations
-        );
-    }
-}
-
-#[test]
-fn exact_basis_charges_ops_and_respects_stop_cap() {
-    use crate::basis::SimplexCore;
-    use crate::solve::exact_lu::{ExactBasis, FactorOutcome};
-    use crate::state::Status;
-
-    // 2x2 invertible structural basis.
-    let mut builder = Model::builder();
-    let x0 = builder.add_var(nonneg(), 1).unwrap();
-    let x1 = builder.add_var(nonneg(), 1).unwrap();
-    add_constraint(&mut builder, fixed(3), &[(x0, 2), (x1, 1)]);
-    add_constraint(&mut builder, fixed(5), &[(x0, 1), (x1, 3)]);
-    let model = builder.build().unwrap();
-    let core = SimplexCore::new(&model, SimplexPolicy::default()).unwrap();
-    let mut partition = core.state().partition().clone();
-    let r0 = model.row_bounds().keys().next().unwrap();
-    let r1 = model.row_bounds().keys().nth(1).unwrap();
-    let l0 = crate::state::logical_col(2, r0).unwrap();
-    let l1 = crate::state::logical_col(2, r1).unwrap();
-    let p0 = partition.position_of(l0).unwrap();
-    let p1 = partition.position_of(l1).unwrap();
-    partition
-        .pivot(p0, crate::state::structural_col(x0), Status::AtLower)
-        .unwrap();
-    partition
-        .pivot(p1, crate::state::structural_col(x1), Status::AtLower)
-        .unwrap();
-
-    // Stopped immediately on zero work cap.
-    let mut clock = fresh_clock();
-    let mut control = RunControl::new(&mut clock).with_stop(StopCap::new(Work::new(0)));
-    let stopped = ExactBasis::factor(&model, &partition, &mut control).unwrap();
-    assert!(matches!(
-        stopped,
-        FactorOutcome::Stopped(StopKind::WorkLimit)
-    ));
-
-    // Factored with exact ops recorded.
-    let mut clock = fresh_clock();
-    let mut control = RunControl::new(&mut clock);
-    let factored = ExactBasis::factor(&model, &partition, &mut control).unwrap();
-    assert!(matches!(factored, FactorOutcome::Factored(_)));
-    assert!(control.tallies().exact_checks >= 1);
 }
 
 #[test]
 fn certify_handles_zero_nan_farkas_and_maximize_unbounded() {
     use milp_core::index::IndexVec;
 
-    use crate::basis::SimplexCore;
+    use crate::engine::bound::WorkingView;
+    use crate::engine::scale::Scaling;
+    use crate::engine::state::Basis;
     use crate::solve::certify::{Certifier, CertifyResult};
 
     let mut builder = Model::builder();
@@ -399,23 +306,104 @@ fn certify_handles_zero_nan_farkas_and_maximize_unbounded() {
 
     let policy = SimplexPolicy::default()
         .with_presolve(PresolveMode::Off)
-        .with_method(Method::Auto);
+        .with_strategy(SolveStrategy::Auto);
     let mut clock = fresh_clock();
     let mut control = RunControl::new(&mut clock);
-    let LpOutcome::Unbounded(cert) = solve(&model, policy, &mut control).unwrap() else {
+    let LpOutcome::Unbounded(cert) =
+        solve(&model, policy, &Execution::Inline, &mut control).unwrap()
+    else {
         panic!("expected Unbounded for Maximize problem");
     };
+    cert.reverify(&model).unwrap();
     assert!(cert.obj_rate() > Value::ZERO);
 
-    // Zero / NaN Farkas vectors fail cleanly without panicking.
-    let core = SimplexCore::new(&model, policy).unwrap();
-    let certifier = Certifier::new(&model);
-    let mut bad_farkas: IndexVec<crate::slot::Row, f64> = IndexVec::new();
+    let view = WorkingView::from_model(&model);
+    let _scaling = Scaling::compute(&view, policy.scaling());
+    let basis = Basis::new_logical(view, policy.numerics()).unwrap();
+    let certifier = Certifier::new(view);
+    let mut bad_farkas: IndexVec<crate::slot::LpRow, f64> = IndexVec::new();
     bad_farkas.fill(model.row_count(), f64::NAN);
     let mut clock = fresh_clock();
     let mut control = RunControl::new(&mut clock);
     let res = certifier
-        .certify_infeasible(&core, &bad_farkas, &mut control)
+        .certify_infeasible(basis.partition(), &bad_farkas, &mut control)
         .unwrap();
     assert!(matches!(res, CertifyResult::Failed));
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn concurrent_race_is_deterministic_under_dedicated_and_pool() {
+    use milp_core::exec::{ThreadPool, ThreadPoolConfig, WorkerCount};
+
+    let mut builder = Model::builder();
+    let size = 16_usize;
+    let vars: Vec<LpCol> = (0..size)
+        .map(|j| {
+            let cost = i64::try_from((j * 7) % 11 + 2).unwrap();
+            builder.add_var(nonneg(), cost).unwrap()
+        })
+        .collect();
+    for i in 0..size {
+        let entries = [
+            (vars.get(i % size).copied().unwrap(), 4),
+            (vars.get((i + 1) % size).copied().unwrap(), 2),
+            (vars.get((i + 5) % size).copied().unwrap(), 1),
+        ];
+        let rhs = i64::try_from((i * 5) % 13 + 3).unwrap();
+        add_constraint(&mut builder, at_least(rhs), &entries);
+    }
+    let model = builder.build().unwrap();
+
+    let policy = SimplexPolicy::default()
+        .with_presolve(PresolveMode::Off)
+        .with_strategy(SolveStrategy::Concurrent);
+
+    let workers = WorkerCount::new(6).unwrap();
+    let dedicated = Execution::Dedicated(workers);
+    let pool = ThreadPool::new(&ThreadPoolConfig::new(workers)).unwrap();
+    let pooled = Execution::Pool { pool, workers };
+
+    let run_once = |exec: &Execution| {
+        let mut clock = fresh_clock();
+        let mut control = RunControl::new(&mut clock);
+        let outcome = solve(&model, policy, exec, &mut control).unwrap();
+        let LpOutcome::Optimal(ref cert) = outcome else {
+            panic!("expected Optimal, got {outcome:?}");
+        };
+        cert.reverify(&model).unwrap();
+        (outcome, control.elapsed(), control.finish())
+    };
+
+    let first = run_once(&dedicated);
+    for _ in 0..3 {
+        assert_eq!(run_once(&dedicated), first);
+        assert_eq!(run_once(&pooled), first);
+    }
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn concurrent_race_propagates_det_clock_cancel_token() {
+    use milp_core::clock::CancelToken;
+    use milp_core::exec::WorkerCount;
+
+    let mut builder = Model::builder();
+    let x = builder.add_var(nonneg(), 1).unwrap();
+    add_constraint(&mut builder, at_least(1), &[(x, 1)]);
+    let model = builder.build().unwrap();
+
+    let policy = SimplexPolicy::default()
+        .with_presolve(PresolveMode::Off)
+        .with_strategy(SolveStrategy::Concurrent);
+    let exec = Execution::Dedicated(WorkerCount::new(2).unwrap());
+
+    let cancel = CancelToken::new();
+    let mut clock =
+        DetClock::with_cancel(WorkerId::new(0), FamilyWeights::default(), cancel.clone());
+    let mut control = RunControl::new(&mut clock);
+    assert_eq!(control.cloned_cancels().len(), 1);
+    cancel.cancel();
+    let outcome = solve(&model, policy, &exec, &mut control).unwrap();
+    assert_eq!(outcome, LpOutcome::Stopped(StopKind::Cancelled));
 }

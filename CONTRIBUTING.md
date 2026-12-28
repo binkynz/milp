@@ -188,26 +188,31 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 | Function length | `<= 150` lines | `clippy::too_many_lines` |
 | Cognitive complexity | `<= 30` | `clippy::cognitive_complexity` |
 | Function arguments | `<= 6` | `clippy::too_many_arguments` |
-| Booleans in struct / fn | `<= 2` | `clippy::struct_excessive_bools`, `fn_params_excessive_bools` |
+| Booleans in struct / fn | `<= 1` | `clippy::struct_excessive_bools`, `fn_params_excessive_bools` |
 | Unit tests | Sibling `tests.rs` or `tests/` directory | Convention |
 | Module specs | `//!` rustdoc on every module | `just doc` (`-D warnings`) |
 | Visibility | Minimal (`pub(crate)` by default; no `unreachable_pub`) | `rustc` |
 
 ## Custom Dylint Lints (`tools/dylint`)
 
-All eleven structural lints run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD` and `ENGINE_MODULE_LAYERS` also skip test code.
+All sixteen structural lints run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD`, `FORBID_DYLINT_SUPPRESSION`, and `MODULE_LAYERS` also skip test code (`MODULE_LAYERS` skips `#[cfg(test)]` declarations during its unclassified-module check).
 
 | Lint | Rejects |
 | --- | --- |
 | `MIXED_FIELD_VISIBILITY` | Structs whose fields do not all share one visibility (`pub`, `pub(crate)`, `pub(super)`, or private) |
 | `TUPLE_REF_PARAMS` | Function parameters, destructured or not, whose type is a tuple with two or more references |
 | `MUT_BORROW_BAG` | Structs with four or more `&mut` fields, looking through `Option` and `Box` |
-| `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or*()`, `let _ = ...`, `_ = ...`) a `Result` whose error type transitively contains `milp_core::invariant::Error` |
-| `SWALLOWED_CONVERSION_ERROR` | Silently defaulting (`.unwrap_or*()`, `.map_or*()` on `TryFrom`/`TryInto` results or any `Result<_, TryFromIntError>`) instead of propagating with `?`, `.ok()`, or using `milp_core::util` |
-| `FOREIGN_FREE_FN` | Free functions with parameters (outside `milp-exact` and `milp-core::util`) whose signature and bounds reference zero types or traits defined in the current crate |
+| `STRUCT_FIELD_LIMIT` | Structs with more than 8 fields |
+| `REDUNDANT_LEN_FIELD` | Structs storing a redundant integer length/count field alongside a collection (`Vec`, `IndexVec`, `BTreeMap`, `BTreeSet`, `VecDeque`, `Lines`, `Matrix`) |
+| `MIXED_SCRATCH_OWNER` | Structs mixing 2 or more scratch fields with domain/model state or borrows (including one level into private helper structs) |
+| `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or*()`, `let Ok(...)`, `let _ = ...`, `_ = ...`) a `Result` whose error type transitively contains `milp_core::invariant::Error` |
+| `SWALLOWED_CONVERSION_ERROR` | Silently defaulting (`.unwrap_or*()`, `.map_or*()`, `.ok().unwrap_or*()`, `let Ok(...)`) a `TryFrom`/`TryInto` result or any `Result<_, TryFromIntError>` |
+| `FOREIGN_FREE_FN` | Free functions (outside `milp-exact` and `milp-core::util`) whose signature references zero non-error local types or traits |
 | `ORPHAN_FREE_FN` | Free functions with parameters (outside `milp-exact` and `milp-core::util`) whose non-error local types and traits all come from a single unrelated module |
 | `CFG_TEST_IN_PROD` | `#[cfg(test)]` on production struct fields, enum variants, or statements/expressions in non-test functions |
-| `ENGINE_MODULE_LAYERS` | Imports and inline paths that break the downward layer order of `milp::engine` and `api` |
+| `FORBID_DYLINT_SUPPRESSION` | `#[expect]`/`#[allow]` (direct or via `cfg_attr`) suppressing Dylint lints or structural Clippy limits (`too_many_arguments`, `too_many_lines`, `cognitive_complexity`, `struct_excessive_bools`) in production code |
+| `EXACT_CRATE_PURITY` | Raw `f64`/`f32` literals, `to_f64`, or float arithmetic inside `milp_exact` outside allowlisted IEEE-754 codec modules |
+| `MODULE_LAYERS` | Imports, inline paths, and unclassified non-test top-level modules across `milp_exact`, `milp_core`, `milp_format`, `milp_simplex`, and `milp` (strictly downward 0..17 table for `milp_simplex` root + `engine` modules) |
 | `DERIVED_FLOAT_PARTIAL_EQ` | `#[derive(PartialEq)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialEq` via `total_cmp`, or omit the derive) |
 | `DERIVED_FLOAT_PARTIAL_ORD` | `#[derive(PartialOrd)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialOrd` via `total_cmp`, or omit the derive) |
 

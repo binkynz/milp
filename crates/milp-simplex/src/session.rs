@@ -1,121 +1,195 @@
-//! Incremental warm-start LP session over an unpresolved working [`Model`].
+//! Incremental warm-start LP session over a strictly immutable [`Model`] and sparse
+//! bound overlay.
 //!
-//! [`Session`] never presolves silently so caller [`Var`] and [`Row`] handles and warm
-//! bases stay stable across tighten/solve/restore cycles. Every bound update mutates both
-//! `core.state_mut()` and `self.model` so exact certification and barrier always observe
-//! the active working bounds.
+//! [`Session`] never presolves silently and never mutates [`Model`]. Every bound update
+//! lives solely inside the internal bound overlay with opaque session-checked
+//! [`BoundChange`] handles, and scaling is computed once at session construction.
 
 use milp_core::domain::{BoundSide, Endpoint};
+use milp_core::exec::Execution;
 
-use crate::basis::SimplexCore;
+use crate::cert::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
 use crate::counter::RunControl;
+use crate::engine::bound::{BoundChange, BoundOverlay, WorkingView};
+use crate::engine::scale::Scaling;
+use crate::engine::state::{Basis, EngineState, Iterate, ScaledCosts, SimplexWorkspace};
 use crate::error::Error;
 use crate::model::Model;
 use crate::outcome::LpOutcome;
 use crate::policy::SimplexPolicy;
-use crate::slot::{Row, Var};
-use crate::solve::SolveContext;
-use crate::{bound, solve};
+use crate::slot::{LpCol, LpRow};
+use crate::solve::{self, EngineCheckpoint};
 
 /// Incremental single-owner LP solving session supporting warm-started bound updates.
 #[derive(Clone, Debug)]
 pub struct Session {
     model: Model,
-    core: SimplexCore,
+    overlay: BoundOverlay,
+    scaling: Scaling,
+    policy: SimplexPolicy,
+    basis: Basis,
+    iterate: Iterate,
+    costs: ScaledCosts,
 }
 
 impl Session {
-    /// Creates a new incremental session from `model` and validated `policy`.
+    /// Creates a new incremental session from immutable `model` and validated `policy`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if `policy` is invalid or basis initialization fails.
+    /// Returns [`Error`] if scaling or initial basis allocation fails.
     pub fn new(model: Model, policy: SimplexPolicy) -> Result<Session, Error> {
-        let core = SimplexCore::new(&model, policy)?;
-        Ok(Session { model, core })
+        let overlay = BoundOverlay::new();
+        let view = WorkingView::from_bounds(&model, &overlay);
+        let scaling = Scaling::compute(&view, policy.scaling());
+        let costs = ScaledCosts::from_model(&model, &scaling)?;
+        let basis = Basis::new_logical(view, policy.numerics())?;
+        let iterate = Iterate::initialize(view, &scaling, basis.partition(), &costs)?;
+        Ok(Session {
+            model,
+            overlay,
+            scaling,
+            policy,
+            basis,
+            iterate,
+            costs,
+        })
     }
 
-    /// Solves the current working model using the warm-start basis in [`SimplexCore`].
+    /// Solves the current active bound view using the warm-start basis and iterate.
     ///
     /// # Errors
     ///
     /// Returns [`Error`] on numerical failure, dimension mismatch, or internal invariants.
-    pub fn solve(&mut self, control: &mut RunControl<'_>) -> Result<LpOutcome, Error> {
-        solve::solve_core(&self.model, &mut self.core, control, SolveContext::Session)
-    }
-
-    /// Tightens one endpoint of variable `var` and synchronizes the working model.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if `var` is invalid, the bound is unsupported, or the domain empties.
-    pub fn tighten_var(
+    pub fn solve(
         &mut self,
-        var: Var,
-        side: BoundSide,
-        bound_value: Endpoint<i64>,
-    ) -> Result<Option<bound::Change>, Error> {
-        let change = bound::tighten_var(self.core.state_mut(), var, side, bound_value)?;
-        if change.is_some()
-            && let Some(&updated) = self.core.state().bounds().get(var)
-        {
-            self.model.set_var_bound(var, updated)?;
-        }
-        Ok(change)
+        exec: &Execution,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
+        let view = WorkingView::from_bounds(&self.model, &self.overlay);
+        let mut workspace = SimplexWorkspace::for_model(&self.model)?;
+        let mut cp = EngineCheckpoint {
+            state: EngineState {
+                basis: std::mem::replace(
+                    &mut self.basis,
+                    Basis::new_logical(view, self.policy.numerics())?,
+                ),
+                iterate: std::mem::replace(
+                    &mut self.iterate,
+                    Iterate {
+                        primal: milp_core::index::IndexVec::new(),
+                        dual: milp_core::index::IndexVec::new(),
+                        reduced_costs: milp_core::index::IndexVec::new(),
+                    },
+                ),
+            },
+            costs: std::mem::replace(
+                &mut self.costs,
+                ScaledCosts::from_model(&self.model, &self.scaling)?,
+            ),
+        };
+        let result = solve::solve_session_view(
+            solve::WarmContext {
+                view,
+                scaling: &self.scaling,
+                policy: &self.policy,
+            },
+            exec,
+            &mut cp,
+            &mut workspace,
+            control,
+        );
+        self.basis = cp.state.basis;
+        self.iterate = cp.state.iterate;
+        self.costs = cp.costs;
+        result
     }
 
-    /// Tightens one endpoint of row `row` and synchronizes the working model.
+    /// Tightens one endpoint of structural column `col`, returning an opaque [`BoundChange`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if `row` is invalid, the bound is unsupported, or the domain empties.
+    /// Returns [`Error`] if `col` is invalid, the endpoint is unsupported, or the domain empties.
+    pub fn tighten_col(
+        &mut self,
+        col: LpCol,
+        side: BoundSide,
+        bound: Endpoint<i64>,
+    ) -> Result<Option<BoundChange>, Error> {
+        self.overlay.tighten_col(&self.model, col, side, bound)
+    }
+
+    /// Tightens one endpoint of constraint row `row`, returning an opaque [`BoundChange`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if `row` is invalid, the endpoint is unsupported, or the domain empties.
     pub fn tighten_row(
         &mut self,
-        row: Row,
+        row: LpRow,
         side: BoundSide,
-        bound_value: Endpoint<i64>,
-    ) -> Result<Option<bound::Change>, Error> {
-        let change = bound::tighten_row(self.core.state_mut(), row, side, bound_value)?;
-        if change.is_some()
-            && let Some(&updated) = self.core.state().row_bounds().get(row)
-        {
-            self.model.set_row_bound(row, updated)?;
-        }
-        Ok(change)
+        bound: Endpoint<i64>,
+    ) -> Result<Option<BoundChange>, Error> {
+        self.overlay.tighten_row(&self.model, row, side, bound)
     }
 
-    /// Restores a previous bound tightening record on both working state and model.
+    /// Restores a previously applied [`BoundChange`] after validating session ownership
+    /// and endpoint order.
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if `change` references an out-of-range variable or row.
-    pub fn restore(&mut self, change: &bound::Change) -> Result<(), Error> {
-        bound::restore(self.core.state_mut(), change)?;
-        match change.target {
-            bound::Target::Var(var) => {
-                if let Some(&updated) = self.core.state().bounds().get(var) {
-                    self.model.set_var_bound(var, updated)?;
-                }
-            }
-            bound::Target::Row(row) => {
-                if let Some(&updated) = self.core.state().row_bounds().get(row) {
-                    self.model.set_row_bound(row, updated)?;
-                }
-            }
-        }
-        Ok(())
+    /// Returns [`Error::InvalidBound`] or [`Error::DimensionMismatch`] on foreign or
+    /// out-of-order restores.
+    pub fn restore(&mut self, change: &BoundChange) -> Result<(), Error> {
+        self.overlay.restore(&self.model, change)
     }
 
-    /// Borrows the synchronized working [`Model`].
+    /// Re-verifies an [`OptimalityCertificate`] against the session's active bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidCertificate`] or [`Error::DimensionMismatch`] if invalid.
+    pub fn reverify_optimal(&self, cert: &OptimalityCertificate) -> Result<(), Error> {
+        let view = WorkingView::from_bounds(&self.model, &self.overlay);
+        cert.reverify_view(view)
+    }
+
+    /// Re-verifies a [`FarkasCertificate`] against the session's active bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidCertificate`] if invalid.
+    pub fn reverify_infeasible(&self, cert: &FarkasCertificate) -> Result<(), Error> {
+        let view = WorkingView::from_bounds(&self.model, &self.overlay);
+        cert.reverify_view(view)
+    }
+
+    /// Re-verifies an [`UnboundedRayCertificate`] against the session's active bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidCertificate`] if invalid.
+    pub fn reverify_unbounded(&self, cert: &UnboundedRayCertificate) -> Result<(), Error> {
+        let view = WorkingView::from_bounds(&self.model, &self.overlay);
+        cert.reverify_view(view)
+    }
+
+    /// Borrows the immutable underlying [`Model`].
     #[must_use]
     pub const fn model(&self) -> &Model {
         &self.model
     }
 
-    /// Borrows the underlying [`SimplexCore`].
+    /// Borrows the configured [`SimplexPolicy`].
     #[must_use]
-    pub const fn core(&self) -> &SimplexCore {
-        &self.core
+    pub const fn policy(&self) -> &SimplexPolicy {
+        &self.policy
+    }
+
+    /// Returns `true` when the session currently holds a cached basis factorization.
+    #[must_use]
+    pub const fn has_factor(&self) -> bool {
+        self.basis.has_factor()
     }
 }
 

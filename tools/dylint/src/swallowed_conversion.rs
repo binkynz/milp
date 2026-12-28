@@ -5,8 +5,7 @@ use rustc_middle::ty::{self, Ty};
 use rustc_span::sym;
 
 use crate::util::{
-    def_path_segments, emit_hir_lint, is_diagnostic_adt, is_enforced_crate, is_in_test_code,
-    is_result_ok_pat,
+    def_path_segments, emit_hir_lint, is_diagnostic_adt, is_in_test_code, is_result_ok_pat,
 };
 
 declare_lint! {
@@ -105,9 +104,7 @@ impl<'tcx> LateLintPass<'tcx> for SwallowedConversionError {
                     );
                     return;
                 }
-                if is_enforced_crate(cx)
-                    && let Some(inner) = unwrap_ok_call(receiver)
-                {
+                if let Some(inner) = unwrap_ok_call(receiver) {
                     let inner_ty = cx.typeck_results().expr_ty(inner);
                     if is_try_conversion_expr(cx, inner) || is_try_from_int_result(cx, inner_ty) {
                         emit_hir_lint(
@@ -125,7 +122,7 @@ impl<'tcx> LateLintPass<'tcx> for SwallowedConversionError {
                 }
             }
             ExprKind::Let(let_expr) => {
-                if !is_enforced_crate(cx) || !is_result_ok_pat(cx, let_expr.pat) {
+                if !is_result_ok_pat(cx, let_expr.pat) {
                     return;
                 }
                 let init_ty = cx.typeck_results().expr_ty(let_expr.init);

@@ -8,8 +8,7 @@ use rustc_middle::ty::{self, GenericArgKind, Ty};
 use rustc_span::{Span, sym};
 
 use crate::util::{
-    def_path_segments, emit_hir_lint, is_diagnostic_adt, is_enforced_crate, is_in_test_code,
-    is_result_ok_pat,
+    def_path_segments, emit_hir_lint, is_diagnostic_adt, is_in_test_code, is_result_ok_pat,
 };
 
 declare_lint! {
@@ -101,10 +100,7 @@ impl<'tcx> LateLintPass<'tcx> for SwallowedInvariantError {
                 }
             }
             ExprKind::Let(let_expr) => {
-                if !is_enforced_crate(cx)
-                    || is_exempt(cx, expr.span, expr.hir_id)
-                    || !is_result_ok_pat(cx, let_expr.pat)
-                {
+                if is_exempt(cx, expr.span, expr.hir_id) || !is_result_ok_pat(cx, let_expr.pat) {
                     return;
                 }
                 let init_ty = cx.typeck_results().expr_ty(let_expr.init);

@@ -113,13 +113,17 @@ pub(super) struct PeerMatrix<T> {
 }
 
 impl<T: ExactScalar> PeerMatrix<T> {
-    pub(super) fn from_sparse(input: &[Vec<(ColIdx, T)>]) -> Result<Self, Error> {
+    pub(super) fn from_sparse(
+        input: &[Vec<(ColIdx, T)>],
+        mut charge: impl FnMut(u64) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let dim = input.len();
         let mut rows: Vec<Vec<RowEntry<T>>> = (0..dim).map(|_| Vec::new()).collect();
         let mut cols: Vec<Vec<ColEntry>> = (0..dim).map(|_| Vec::new()).collect();
         let mut seen = vec![false; dim];
 
         for (r_raw, entries) in input.iter().enumerate() {
+            charge(1)?;
             let row = RowIdx::new(r_raw);
             let mut touched = Vec::with_capacity(entries.len());
             for &(col, ref val) in entries {
@@ -132,6 +136,7 @@ impl<T: ExactScalar> PeerMatrix<T> {
                 }
                 *flag = true;
                 touched.push(c_raw);
+                charge(val.word_count())?;
                 if val.is_zero() {
                     continue;
                 }

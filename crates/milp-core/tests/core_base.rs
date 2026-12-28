@@ -12,7 +12,9 @@ use milp_core::coord::{
     OrigCol, OrigRow, PresolvedCol, PresolvedRow, RowMap, RuleId, SpaceMap, WorkerId,
 };
 use milp_core::domain::{self, BoundSide, Endpoint, Interval, ObjSense, RelSense, VarKind};
-use milp_core::index::{BitSet, DimensionError, IndexVec, define_index_id};
+use milp_core::index::{
+    BitSet, CapacityError, DimensionError, IndexVec, TableKind, Worklist, define_index_id,
+};
 use milp_core::invariant::{self, Origin};
 use milp_core::pacing::{
     DEFAULT_CALL_SLICE_SHARE, DEFAULT_LP_WORK_SHARE, GapState, LaunchDecision, RuleAllowance,
@@ -25,8 +27,8 @@ use milp_core::units::{
     Ppm, ScaledRatio, UnitHalfOpenF64,
 };
 use milp_core::util::{
-    f64_to_u64_saturating, i64_to_f64, saturating_u64, set_bits, sort_by_score_desc, split_u64,
-    u16_to_usize, u32_to_usize, u64_to_f64, usize_to_u64,
+    FnvHasher, f64_to_u64_saturating, i64_to_f64, saturating_u64, set_bits, sort_by_score_desc,
+    split_u64, u16_to_usize, u32_to_usize, u64_to_f64, usize_to_u64,
 };
 use proptest::prelude::*;
 
@@ -148,6 +150,30 @@ fn index_vec_operations_are_checked() {
     table.fill(3, 7);
     assert_eq!(table.keys().count(), 3);
     assert_eq!(table.iter().map(|(_, v)| *v).sum::<i32>(), 21);
+
+    assert_eq!(table.try_fill(2, 9), Ok(()));
+    assert_eq!(table.as_slice(), &[9, 9]);
+    let built: IndexVec<TestSlot, i32> = IndexVec::try_constant(3, 5).unwrap();
+    assert_eq!(built.as_slice(), &[5, 5, 5]);
+    #[cfg(target_pointer_width = "64")]
+    {
+        let too_large = usize::try_from(u32::MAX).unwrap() + 1;
+        assert_eq!(
+            table.try_fill(too_large, 0),
+            Err(CapacityError::u32_overflow(
+                TableKind::IndexTable,
+                too_large
+            ))
+        );
+        assert_eq!(
+            IndexVec::<TestSlot, i32>::try_constant(too_large, 0),
+            Err(CapacityError::u32_overflow(
+                TableKind::IndexTable,
+                too_large
+            ))
+        );
+        assert_eq!(table.as_slice(), &[9, 9]);
+    }
 
     let mut a: IndexVec<TestSlot, f64> = IndexVec::try_from_iter([1.0, 2.0]).unwrap();
     let b: IndexVec<TestSlot, f64> = IndexVec::try_from_iter([3.0, 4.0]).unwrap();
@@ -600,6 +626,110 @@ fn scattered_accumulates_drains_sorted_and_clears() {
     assert_eq!(acc.touched_count(), 0);
     assert!(!acc.is_marked(TestSlot::new(3)));
     assert_eq!(acc.get(TestSlot::new(3)), Some(0.0));
+}
+
+#[test]
+fn worklist_deduplicates_preserves_fifo_and_clears() {
+    let mut wl: Worklist<TestSlot> = Worklist::new(4);
+    assert!(wl.is_empty());
+    assert_eq!(wl.len(), 0);
+    assert_eq!(wl.pop(), None);
+
+    assert!(wl.push(TestSlot::new(2)));
+    assert!(!wl.push(TestSlot::new(2)));
+    assert!(wl.push(TestSlot::new(0)));
+    assert!(!wl.push(TestSlot::new(4)));
+    assert_eq!(wl.len(), 2);
+    assert!(!wl.is_empty());
+
+    assert_eq!(wl.pop(), Some(TestSlot::new(2)));
+    assert!(wl.push(TestSlot::new(2)));
+    assert_eq!(wl.pop(), Some(TestSlot::new(0)));
+    assert_eq!(wl.pop(), Some(TestSlot::new(2)));
+    assert_eq!(wl.pop(), None);
+    assert!(wl.is_empty());
+
+    let mut capped: Worklist<TestSlot> = Worklist::with_capacity(6, 4);
+    assert!(capped.push(TestSlot::new(1)));
+    assert!(capped.push(TestSlot::new(5)));
+    capped.clear();
+    assert!(capped.is_empty());
+    assert_eq!(capped.len(), 0);
+    assert!(capped.push(TestSlot::new(1)));
+    assert_eq!(capped.pop(), Some(TestSlot::new(1)));
+}
+
+#[test]
+fn scattered_ensure_len_preserves_matching_and_resets_changed() {
+    let mut acc: Scattered<TestSlot> = Scattered::new(4);
+    acc.set(TestSlot::new(2), 3.5).unwrap();
+    acc.ensure_len(4);
+    assert_eq!(acc.len(), 4);
+    assert_eq!(acc.touched_count(), 1);
+    assert!(acc.is_marked(TestSlot::new(2)));
+    assert_eq!(acc.get(TestSlot::new(2)), Some(3.5));
+
+    acc.ensure_len(6);
+    assert_eq!(acc.len(), 6);
+    assert_eq!(acc.touched_count(), 0);
+    assert!(!acc.is_marked(TestSlot::new(2)));
+    assert_eq!(acc.get(TestSlot::new(2)), Some(0.0));
+    assert_eq!(acc.get(TestSlot::new(5)), Some(0.0));
+
+    acc.set(TestSlot::new(5), 9.0).unwrap();
+    acc.ensure_len(2);
+    assert_eq!(acc.len(), 2);
+    assert_eq!(acc.touched_count(), 0);
+    assert_eq!(acc.get(TestSlot::new(5)), None);
+}
+
+#[test]
+fn peak_max_finite_abs_skips_non_finite_values() {
+    assert_eq!(
+        milp_core::util::max_finite_abs(&[]).total_cmp(&0.0),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        milp_core::util::max_finite_abs(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY])
+            .total_cmp(&0.0),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        milp_core::util::max_finite_abs(&[
+            -0.0,
+            f64::NAN,
+            -3.5,
+            f64::INFINITY,
+            2.25,
+            f64::NEG_INFINITY,
+        ])
+        .total_cmp(&3.5),
+        std::cmp::Ordering::Equal
+    );
+}
+
+#[test]
+fn fnv_hasher_matches_reference_vectors_and_typed_writes() {
+    assert_eq!(FnvHasher::default().finish(), 0xcbf2_9ce4_8422_2325);
+
+    let mut single = FnvHasher::new();
+    single.write_u8(b'a');
+    assert_eq!(single.finish(), 0xaf63_dc4c_8601_ec8c);
+
+    let mut bytes = FnvHasher::new();
+    bytes.write_bytes(b"foobar");
+    assert_eq!(bytes.finish(), 0x8594_4171_f739_67e8);
+
+    let mut typed = FnvHasher::new();
+    typed.write_u32(0x1234_5678);
+    typed.write_u64(0x0102_0304_0506_0708);
+    typed.write_i64(-42);
+
+    let mut manual = FnvHasher::new();
+    manual.write_bytes(&0x1234_5678_u32.to_le_bytes());
+    manual.write_bytes(&0x0102_0304_0506_0708_u64.to_le_bytes());
+    manual.write_bytes(&(-42_i64).to_le_bytes());
+    assert_eq!(typed.finish(), manual.finish());
 }
 
 proptest! {

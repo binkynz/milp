@@ -1,46 +1,79 @@
 use milp_core::index::{IndexVec, Key};
 
-use super::{Col, Position, Row, Var, checked_len, key_from_usize};
-use crate::error::Error;
+use super::{
+    Col, ColumnKind, LpCol, LpRow, Position, ReducedCol, ReducedRow, SubCol, classify_col,
+    logical_col, structural_col,
+};
+use crate::error::{Error, TableKind};
 
 #[test]
 fn typed_keys_round_trip_with_index_vec() {
-    let mut vars: IndexVec<Var, i64> = IndexVec::new();
-    let v0 = vars.push(10).expect("push v0");
-    let v1 = vars.push(20).expect("push v1");
-    assert_eq!(v0, Var::new(0));
-    assert_eq!(v1, Var::new(1));
-    assert_eq!(vars.get(v0), Some(&10));
-    assert_eq!(vars.get(v1), Some(&20));
+    let mut cols: IndexVec<LpCol, i64> = IndexVec::new();
+    let v0 = cols.push(10).expect("push v0");
+    let v1 = cols.push(20).expect("push v1");
+    assert_eq!(v0, LpCol::new(0));
+    assert_eq!(v1, LpCol::new(1));
+    assert_eq!(cols.get(v0), Some(&10));
+    assert_eq!(cols.get(v1), Some(&20));
 
-    let collected: Vec<(Var, i64)> = vars.iter().map(|(k, &v)| (k, v)).collect();
-    assert_eq!(collected, vec![(Var::new(0), 10), (Var::new(1), 20)]);
+    let collected: Vec<(LpCol, i64)> = cols.iter().map(|(k, &v)| (k, v)).collect();
+    assert_eq!(collected, vec![(LpCol::new(0), 10), (LpCol::new(1), 20)]);
 
-    let r = Row::from_index(3);
+    let r = LpRow::from_index(3);
     let p = Position::from_index(4);
     let c = Col::from_index(5);
-    assert_eq!((r.index(), p.index(), c.index()), (3, 4, 5));
+    let rc = ReducedCol::from_index(1);
+    let rr = ReducedRow::from_index(2);
+    let sc = SubCol::from_index(0);
+    assert_eq!(
+        (
+            r.index(),
+            p.index(),
+            c.index(),
+            rc.index(),
+            rr.index(),
+            sc.index()
+        ),
+        (3, 4, 5, 1, 2, 0)
+    );
+    assert_eq!(structural_col(v1), Col::new(1));
+    assert_eq!(logical_col(2, r), Ok(Col::new(5)));
+    assert_eq!(
+        classify_col(2, 4, Col::new(1)),
+        Ok(ColumnKind::Structural(v1))
+    );
+    assert_eq!(classify_col(2, 4, Col::new(5)), Ok(ColumnKind::Logical(r)));
+    assert_eq!(
+        classify_col(2, 4, Col::new(6)),
+        Err(Error::DimensionMismatch)
+    );
 }
 
 #[test]
 fn checked_len_and_key_conversion_boundaries() {
-    assert_eq!(checked_len("test", 0), Ok(0));
-    assert_eq!(checked_len("test", 42), Ok(42));
-    assert_eq!(key_from_usize::<Row>("row", 7), Ok(Row::new(7)));
+    assert_eq!(TableKind::IndexTable.checked_len(0), Ok(0));
+    assert_eq!(TableKind::IndexTable.checked_len(42), Ok(42));
+    assert_eq!(
+        TableKind::ModelRows.key_from_usize::<LpRow>(7),
+        Ok(LpRow::new(7))
+    );
 
     if usize::BITS > 32 {
         let too_big = usize::try_from(u64::from(u32::MAX) + 1).expect("fits on 64-bit");
         assert_eq!(
-            checked_len("table", too_big),
+            TableKind::IndexTable.checked_len(too_big),
             Err(Error::CapacityExceeded {
-                kind: "table",
+                kind: TableKind::IndexTable,
                 count: too_big,
                 max: u32::MAX,
             })
         );
         assert!(matches!(
-            key_from_usize::<Var>("var", too_big),
-            Err(Error::CapacityExceeded { kind: "var", .. })
+            TableKind::ModelVars.key_from_usize::<LpCol>(too_big),
+            Err(Error::CapacityExceeded {
+                kind: TableKind::ModelVars,
+                ..
+            })
         ));
     }
 }

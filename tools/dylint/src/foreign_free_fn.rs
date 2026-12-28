@@ -119,6 +119,25 @@ fn is_exempt_location(cx: &LateContext<'_>, def_id: DefId) -> bool {
             .is_some_and(|seg| seg == "util")
 }
 
+fn collect_non_error_locals<'tcx>(
+    cx: &LateContext<'tcx>,
+    def_id: DefId,
+    fn_sig: ty::FnSig<'tcx>,
+) -> Vec<DefId> {
+    let mut visited = BTreeSet::new();
+    let mut locals = BTreeMap::new();
+    for ty in fn_sig.inputs_and_output {
+        collect_local_from_ty(cx, ty, &mut visited, &mut locals);
+    }
+    for (clause, _) in cx.tcx.clauses_of(def_id).clauses {
+        collect_local_from_clause(cx, *clause, &mut visited, &mut locals);
+    }
+    locals
+        .into_values()
+        .filter(|&local_id| !is_error_type(cx, local_id))
+        .collect()
+}
+
 impl<'tcx> LateLintPass<'tcx> for ForeignFreeFn {
     fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx Item<'tcx>) {
         let ItemKind::Fn { ident, sig, .. } = item.kind else {
@@ -135,22 +154,15 @@ impl<'tcx> LateLintPass<'tcx> for ForeignFreeFn {
         if is_exempt_location(cx, def_id) {
             return;
         }
-        let mut visited = BTreeSet::new();
-        let mut locals = BTreeMap::new();
         let fn_sig = cx.tcx.fn_sig(def_id).instantiate_identity().skip_binder();
-        for ty in fn_sig.inputs_and_output {
-            collect_local_from_ty(cx, ty, &mut visited, &mut locals);
-        }
-        for (clause, _) in cx.tcx.clauses_of(def_id).clauses {
-            collect_local_from_clause(cx, *clause, &mut visited, &mut locals);
-        }
-        if locals.is_empty() {
+        let non_error_locals = collect_non_error_locals(cx, def_id, fn_sig);
+        if non_error_locals.is_empty() {
             emit_hir_lint(
                 cx,
                 FOREIGN_FREE_FN,
                 item.span,
                 format!(
-                    "free function `{ident}` references no type or trait defined in this crate"
+                    "free function `{ident}` references no non-error type or trait defined in this crate"
                 ),
                 Some(
                     "prefer stdlib methods, move onto the owning type's `impl`, or place shared primitives in `milp-exact` or `milp-core::util`".into(),
@@ -160,15 +172,12 @@ impl<'tcx> LateLintPass<'tcx> for ForeignFreeFn {
         }
         let fn_mod = def_path_segments(
             cx,
-            cx.tcx.parent_module_from_def_id(item.owner_id.def_id).to_def_id(),
+            cx.tcx
+                .parent_module_from_def_id(item.owner_id.def_id)
+                .to_def_id(),
         );
         let mut foreign_mods: BTreeSet<Vec<String>> = BTreeSet::new();
-        let mut has_non_error = false;
-        for local_id in locals.into_values() {
-            if is_error_type(cx, local_id) {
-                continue;
-            }
-            has_non_error = true;
+        for local_id in non_error_locals {
             let ty_mod = def_path_segments(
                 cx,
                 cx.tcx
@@ -180,8 +189,7 @@ impl<'tcx> LateLintPass<'tcx> for ForeignFreeFn {
             }
             foreign_mods.insert(ty_mod);
         }
-        if has_non_error
-            && foreign_mods.len() == 1
+        if foreign_mods.len() == 1
             && let Some(target_mod) = foreign_mods.into_iter().next()
         {
             let target_label = if target_mod.is_empty() {

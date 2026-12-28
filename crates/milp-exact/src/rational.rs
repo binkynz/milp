@@ -414,6 +414,21 @@ impl FromStr for Rational {
     }
 }
 
+/// Returns the positive least common multiple of the denominators of `values`
+/// (`1` when `values` is empty).
+#[must_use]
+pub fn lcm_denominators<'a>(values: impl IntoIterator<Item = &'a Value>) -> BigInt {
+    let mut common = BigInt::from(1);
+    for value in values {
+        let den = value.denominator();
+        if den == Wide::ONE {
+            continue;
+        }
+        common = lcm(&common, &den.to_bigint());
+    }
+    common
+}
+
 /// Parses ASCII digits with an optional sign.
 fn parse_integer(text: &str) -> Result<BigInt, Error> {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);

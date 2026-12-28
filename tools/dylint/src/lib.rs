@@ -16,7 +16,7 @@ dylint_linting::dylint_library!();
 
 mod borrow_bag;
 mod cfg_test_in_prod;
-mod engine_layers;
+mod module_layers;
 mod exact_purity;
 mod field_visibility;
 mod float_partial_eq;
@@ -40,7 +40,7 @@ pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &
         swallowed_invariant::SWALLOWED_INVARIANT_ERROR,
         cfg_test_in_prod::CFG_TEST_IN_PROD,
         cfg_test_in_prod::FORBID_DYLINT_SUPPRESSION,
-        engine_layers::ENGINE_MODULE_LAYERS,
+        module_layers::MODULE_LAYERS,
         exact_purity::EXACT_CRATE_PURITY,
         float_partial_eq::DERIVED_FLOAT_PARTIAL_EQ,
         float_partial_eq::DERIVED_FLOAT_PARTIAL_ORD,
@@ -69,7 +69,7 @@ pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &
         Box::new(swallowed_invariant::SwallowedInvariantError)
     }));
     lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(engine_layers::EngineModuleLayers::default())
+        Box::new(module_layers::ModuleLayers::default())
     }));
     lint_store.register_late_lint_pass(Box::new(|_| {
         Box::new(exact_purity::ExactCratePurity)

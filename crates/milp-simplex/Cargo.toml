@@ -13,6 +13,7 @@ categories = ["mathematics", "algorithms", "science"]
 [features]
 default = ["threads"]
 threads = ["milp-core/threads"]
+bigint = ["milp-exact/bigint", "milp-core/bigint"]
 
 [dependencies]
 milp-exact = { workspace = true }

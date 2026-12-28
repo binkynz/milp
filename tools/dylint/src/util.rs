@@ -1,19 +1,10 @@
 use rustc_ast as ast;
 use rustc_attr_ir::{Attribute, AttributeKind, CfgEntry};
 use rustc_hir::def::{CtorOf, DefKind, Res};
-use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_hir::{HirId, Pat, PatKind};
 use rustc_lint::{EarlyContext, LateContext, Lint, LintContext};
 use rustc_middle::ty::{self, AdtDef, Ty};
 use rustc_span::{Span, Symbol, sym};
-
-/// Crates currently covered by structural lints and tightened Result checks.
-/// `milp_simplex` is intentionally deferred until its internal refactor completes.
-pub const ENFORCED_CRATES: &[&str] = &["milp_exact", "milp_core", "milp_format", "milp"];
-
-pub fn is_enforced_crate(cx: &LateContext<'_>) -> bool {
-    ENFORCED_CRATES.contains(&cx.tcx.crate_name(LOCAL_CRATE).as_str())
-}
 
 /// Strips any nesting of `Option` and `Box` from `ty`.
 pub fn peel_option_box<'tcx>(cx: &LateContext<'tcx>, mut ty: Ty<'tcx>) -> Ty<'tcx> {

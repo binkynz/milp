@@ -1,118 +1,61 @@
-//! Algorithm dispatch and fallback ladders for [`crate::solve()`] and [`crate::Session`].
+//! Pre-allocation strategy selection before constructing basis, iterate, or workspace.
 
-use milp_core::units::{FiniteF64, finite_f64};
+use milp_core::exec::Execution;
 
-use crate::basis::SimplexCore;
 use crate::model::Model;
-use crate::policy::{Method, SimplexPolicy};
+use crate::policy::{EngineKind, SimplexPolicy, SolveStrategy};
 
-/// Caller context informing [`Dispatcher::choose`] whether warm-start reuse is active.
+/// Problem dimension `max(m, n)` at which `SolveStrategy::Auto` enables concurrent solving
+/// when at least two workers are available.
+pub(super) const AUTO_CONCURRENT_DIM: usize = 3_000;
+
+/// Selected execution plan determined strictly before allocating simplex state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SolveContext {
-    /// Fresh single-shot LP solve.
-    Fresh,
-    /// Incremental warm-start session solve.
-    Session,
+pub(super) enum DispatchPlan {
+    /// Run a single LP engine on the caller's thread.
+    Single(EngineKind),
+    /// Run a deterministic multi-worker concurrent LP race.
+    Concurrent,
 }
 
-/// One step in a primary-plus-fallback execution sequence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Attempt {
-    pub(super) method: Method,
-    pub(super) should_tighten_tols: bool,
-}
-
-/// Tightened tolerance target used on the final dual simplex retry.
-const TIGHT_TOL: FiniteF64 = finite_f64!(1e-9);
-
-/// Shape- and warmth-based LP algorithm selector.
+/// Pre-allocation dispatch selector.
 pub(super) struct Dispatcher;
 
 impl Dispatcher {
-    /// Selects the primary LP method for `model` and `core`.
-    pub(super) fn choose(model: &Model, core: &SimplexCore, context: SolveContext) -> Method {
-        match core.policy().method() {
-            Method::Auto => {
-                if context == SolveContext::Session && core.factor().is_some() {
-                    return Method::Dual;
+    /// Selects a [`DispatchPlan`] strictly before allocating basis/iterate/workspace buffers.
+    ///
+    /// - Explicit `EngineKind` always wins.
+    /// - `SolveStrategy::Concurrent` always runs the concurrent race.
+    /// - `SolveStrategy::Auto` runs concurrent when `exec.workers().get() >= 2` and
+    ///   `max(m, n) >= 3_000`.
+    /// - Warm `Session` `Auto` selects `Primal` when `warm_primal_feasible == Some(true)` and
+    ///   `Dual` otherwise.
+    /// - Cold single-thread `Auto` always selects `Dual` (zero magic Sifting/Barrier cutoffs).
+    #[must_use]
+    pub(super) fn select(
+        model: &Model,
+        policy: &SimplexPolicy,
+        exec: &Execution,
+        warm_primal_feasible: Option<bool>,
+    ) -> DispatchPlan {
+        match policy.strategy() {
+            SolveStrategy::Explicit(kind) => DispatchPlan::Single(kind),
+            SolveStrategy::Concurrent => DispatchPlan::Concurrent,
+            SolveStrategy::Auto => {
+                if let Some(is_primal_feasible) = warm_primal_feasible {
+                    return DispatchPlan::Single(if is_primal_feasible {
+                        EngineKind::Primal
+                    } else {
+                        EngineKind::Dual
+                    });
                 }
-                let m = model.row_count();
-                let n = model.var_count();
-                if m >= 8 && n >= m.saturating_mul(5) && n >= 256 {
-                    Method::Sifting
-                } else if m >= 2_000 && n >= 2_000 && model.nnz() >= 10_000 {
-                    Method::Barrier
+                let max_dim = model.row_count().max(model.var_count());
+                if exec.workers().get() >= 2 && max_dim >= AUTO_CONCURRENT_DIM {
+                    DispatchPlan::Concurrent
                 } else {
-                    Method::Dual
+                    DispatchPlan::Single(EngineKind::Dual)
                 }
             }
-            explicit @ (Method::Dual | Method::Primal | Method::Sifting | Method::Barrier) => {
-                explicit
-            }
         }
-    }
-
-    /// Returns the ordered fallback attempts after `primary` fails to certify.
-    pub(super) fn fallbacks(primary: Method) -> &'static [Attempt] {
-        match primary {
-            Method::Barrier | Method::Sifting | Method::Auto => &[
-                Attempt {
-                    method: Method::Dual,
-                    should_tighten_tols: false,
-                },
-                Attempt {
-                    method: Method::Primal,
-                    should_tighten_tols: false,
-                },
-            ],
-            Method::Dual => &[
-                Attempt {
-                    method: Method::Primal,
-                    should_tighten_tols: false,
-                },
-                Attempt {
-                    method: Method::Dual,
-                    should_tighten_tols: true,
-                },
-            ],
-            Method::Primal => &[Attempt {
-                method: Method::Dual,
-                should_tighten_tols: false,
-            }],
-        }
-    }
-
-    /// Builds a validated fallback policy for `attempt`, optionally tightening tolerances.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::error::Error::InvalidPolicy`] if the adjusted policy fails validation.
-    pub(super) fn fallback_policy(
-        base: &SimplexPolicy,
-        attempt: Attempt,
-    ) -> Result<Option<SimplexPolicy>, crate::error::Error> {
-        let mut next = base.with_method(attempt.method);
-        if attempt.should_tighten_tols {
-            if base.zero_tol() >= TIGHT_TOL {
-                return Ok(None);
-            }
-            if base.primal_tol() <= TIGHT_TOL && base.dual_tol() <= TIGHT_TOL {
-                return Ok(None);
-            }
-            let target_primal = if base.primal_tol() > TIGHT_TOL {
-                TIGHT_TOL
-            } else {
-                base.primal_tol()
-            };
-            let target_dual = if base.dual_tol() > TIGHT_TOL {
-                TIGHT_TOL
-            } else {
-                base.dual_tol()
-            };
-            next = next.with_primal_tol(target_primal)?;
-            next = next.with_dual_tol(target_dual)?;
-        }
-        next.validate()?;
-        Ok(Some(next))
     }
 }

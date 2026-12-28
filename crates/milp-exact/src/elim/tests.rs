@@ -1,6 +1,6 @@
 //! Unit tests for peer-indexed sparse Markowitz elimination.
 
-use super::{ColIdx, Error, Options, RowIdx, solve_sparse};
+use super::{ColIdx, Error, Options, RowIdx, Tableau, solve_sparse};
 use crate::algebra::ExactScalar;
 use crate::value::Value;
 
@@ -203,6 +203,45 @@ fn op_callback_stops_deterministically() {
     assert_eq!(res_a, Err(Error::Stopped));
     assert_eq!(res_b, Err(Error::Stopped));
     assert_eq!(seen_a, seen_b);
+}
+
+#[test]
+fn op_callback_stops_in_from_sparse_select_pivot_and_isolated_singleton() {
+    let rows = sparse_value(&[
+        vec![(0, 2), (1, 1), (2, 1)],
+        vec![(0, 1), (1, 3), (2, 1)],
+        vec![(0, 1), (1, 1), (2, 4)],
+    ]);
+    let rhs = rhs_value(&[1, 2, 3]);
+
+    let mut build_calls = 0_usize;
+    let early_build = Tableau::from_sparse(&rows, &rhs, &mut |_| {
+        build_calls += 1;
+        build_calls < 2
+    });
+    assert!(matches!(early_build, Err(Error::Stopped)));
+    assert_eq!(build_calls, 2);
+
+    let mut tableau = Tableau::from_sparse(&rows, &rhs, &mut |_| true).unwrap();
+    let mut pivot_calls = 0_usize;
+    let early_pivot = tableau.select_pivot(8, &mut |_| {
+        pivot_calls += 1;
+        false
+    });
+    assert!(matches!(early_pivot, Err(Error::Stopped)));
+    assert_eq!(pivot_calls, 1);
+
+    // Isolated 1x1 row singleton must charge `on_op` even without dependent rows.
+    let diag = sparse_value(&[vec![(0, 3)]]);
+    let diag_rhs = rhs_value(&[9]);
+    let mut diag_tableau = Tableau::from_sparse(&diag, &diag_rhs, &mut |_| true).unwrap();
+    let mut singleton_calls = 0_usize;
+    let stopped_singleton = diag_tableau.eliminate_row_singleton(RowIdx::new(0), &mut |_| {
+        singleton_calls += 1;
+        false
+    });
+    assert_eq!(stopped_singleton, Err(Error::Stopped));
+    assert_eq!(singleton_calls, 1);
 }
 
 #[test]

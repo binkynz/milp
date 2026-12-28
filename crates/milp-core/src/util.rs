@@ -197,3 +197,99 @@ pub fn narrow_model_i64(value: i128) -> Option<i64> {
         Ok(_) | Err(_) => None,
     }
 }
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Deterministic 64-bit FNV-1a hasher for reproducible cross-platform fingerprinting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FnvHasher(u64);
+
+impl FnvHasher {
+    /// Creates a new hasher initialized with the 64-bit FNV-1a offset basis.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(FNV_OFFSET_BASIS)
+    }
+
+    /// Mixes a single byte into the hash state.
+    #[inline]
+    pub const fn write_u8(&mut self, value: u8) {
+        self.0 ^= u64::from_le_bytes([value, 0, 0, 0, 0, 0, 0, 0]);
+        self.0 = self.0.wrapping_mul(FNV_PRIME);
+    }
+
+    /// Mixes a `u32` into the hash state in little-endian byte order.
+    #[inline]
+    pub const fn write_u32(&mut self, value: u32) {
+        let [b0, b1, b2, b3] = value.to_le_bytes();
+        self.write_u8(b0);
+        self.write_u8(b1);
+        self.write_u8(b2);
+        self.write_u8(b3);
+    }
+
+    /// Mixes a `u64` into the hash state in little-endian byte order.
+    #[inline]
+    pub const fn write_u64(&mut self, value: u64) {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
+        self.write_u8(b0);
+        self.write_u8(b1);
+        self.write_u8(b2);
+        self.write_u8(b3);
+        self.write_u8(b4);
+        self.write_u8(b5);
+        self.write_u8(b6);
+        self.write_u8(b7);
+    }
+
+    /// Mixes an `i64` into the hash state in little-endian byte order.
+    #[inline]
+    pub const fn write_i64(&mut self, value: i64) {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
+        self.write_u8(b0);
+        self.write_u8(b1);
+        self.write_u8(b2);
+        self.write_u8(b3);
+        self.write_u8(b4);
+        self.write_u8(b5);
+        self.write_u8(b6);
+        self.write_u8(b7);
+    }
+
+    /// Mixes a slice of bytes into the hash state.
+    #[inline]
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u8(byte);
+        }
+    }
+
+    /// Returns the current 64-bit hash digest.
+    #[inline]
+    #[must_use]
+    pub const fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for FnvHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Returns the largest finite absolute value in `values` (`0.0` when empty or when all
+/// entries are zero or non-finite).
+#[must_use]
+pub fn max_finite_abs(values: &[f64]) -> f64 {
+    let mut peak = crate::units::Peak::ZERO;
+    for &value in values {
+        if value.is_finite() {
+            peak.raise(value.abs());
+        }
+    }
+    peak.get()
+}

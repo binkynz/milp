@@ -1,102 +1,135 @@
-//! Top-level exact-certified LP solve entrypoint, method dispatch, and fallbacks.
+//! Top-level exact-certified LP solve entrypoint, pre-allocation dispatch, concurrent race,
+//! and warm recovery ladder.
 //!
-//! Dispatches across optional exact presolve, dual simplex, primal simplex, sifting,
-//! and barrier + crossover. Every terminal claim is verified in exact 384-bit [`Value`]
-//! arithmetic before returning. If presolve reduces a model whose solve yields an
-//! uncertified [`LpOutcome::DualInfeasible`], certification failure, or numerical
-//! breakdown, the solver falls back to the unpresolved model.
+//! Every terminal optimal, infeasible, or unbounded claim is verified in exact arithmetic
+//! before returning.
 
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "non-public module cannot use pub items under unreachable_pub"
-)]
 mod certify;
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "non-public module cannot use pub items under unreachable_pub"
-)]
+mod concurrent;
 mod dispatch;
-mod exact_lu;
+mod recovery;
 
-use milp_core::index::IndexVec;
-use milp_exact::value::Value;
+use std::sync::Arc;
+
+use milp_core::exec::Execution;
 
 #[cfg(test)]
-pub(crate) use self::certify::Certifier as TestCertifier;
-use self::certify::{Certifier, CertifyResult};
-use self::dispatch::Dispatcher;
-pub(crate) use self::dispatch::SolveContext;
-use crate::barrier::{self, BarrierOutcome};
-use crate::basis::SimplexCore;
-use crate::cert::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
-use crate::counter::{RunControl, StopKind};
+pub(crate) fn test_reconstruct_f64(
+    value: f64,
+    max_denom: i64,
+    tol: f64,
+) -> Option<milp_exact::value::Value> {
+    self::certify::Certifier::reconstruct_f64(value, max_denom, tol)
+}
+use self::certify::{PhaseResolution, certify_phase_outcome};
+use self::dispatch::{DispatchPlan, Dispatcher};
+use self::recovery::{RecoveryStart, recover_post_presolve, recover_warm};
+
+/// Borrowed immutable view, scaling, and policy for a warm recovery attempt.
+#[derive(Clone, Copy)]
+pub(crate) struct WarmContext<'a> {
+    pub(crate) view: WorkingView<'a>,
+    pub(crate) scaling: &'a Scaling,
+    pub(crate) policy: &'a SimplexPolicy,
+}
+use crate::counter::RunControl;
+use crate::engine::barrier::{self, BarrierOutcome};
+use crate::engine::bound::WorkingView;
+use crate::engine::kernel::SolveEnv;
+use crate::engine::phase::PhaseOutcome;
+use crate::engine::scale::Scaling;
+use crate::engine::state::{Basis, EngineState, Iterate, ScaledCosts, SimplexWorkspace};
+use crate::engine::{crossover, dual, presolve, primal, sifting};
 use crate::error::Error;
 use crate::model::Model;
-use crate::outcome::{LpOutcome, PhaseOutcome};
-use crate::policy::{Method, PresolveMode, SimplexPolicy};
-use crate::slot::Var;
-use crate::{crossover, dual, presolve, primal, sifting};
+use crate::outcome::LpOutcome;
+use crate::policy::{EngineKind, PresolveMode, SimplexPolicy};
 
-/// Internal certified outcome carrying the feasible base point needed for unbounded postsolve.
-enum CertifiedOutcome {
-    Optimal(OptimalityCertificate),
-    Infeasible(FarkasCertificate),
-    Unbounded {
-        cert: UnboundedRayCertificate,
-        base: IndexVec<Var, Value>,
-    },
-    DualInfeasible,
-    Stopped(StopKind),
+/// Owned simplex working state handed between primary solve and warm recovery rungs.
+pub(crate) struct EngineCheckpoint {
+    pub(crate) state: EngineState,
+    pub(crate) costs: ScaledCosts,
 }
 
-impl CertifiedOutcome {
-    fn into_lp_outcome(self) -> LpOutcome {
-        match self {
-            CertifiedOutcome::Optimal(cert) => LpOutcome::Optimal(cert),
-            CertifiedOutcome::Infeasible(cert) => LpOutcome::Infeasible(cert),
-            CertifiedOutcome::Unbounded { cert, .. } => LpOutcome::Unbounded(cert),
-            CertifiedOutcome::DualInfeasible => LpOutcome::DualInfeasible,
-            CertifiedOutcome::Stopped(stop) => LpOutcome::Stopped(stop),
-        }
-    }
-}
-
-/// Solves `model` under `policy` and returns an exact-certified [`LpOutcome`].
+/// Solves `model` under `policy` and execution mode `exec`, returning an exact-certified
+/// [`LpOutcome`].
 ///
 /// # Errors
 ///
-/// Returns [`Error`] on invalid policy, capacity overflow, numerical breakdown, or
+/// Returns [`Error`] on invalid policy construction, capacity overflow, numerical breakdown
+/// after exhausting recovery, exact arithmetic overflow (when `bigint` is disabled), or
 /// internal invariant violations.
 pub fn solve(
     model: &Model,
     policy: SimplexPolicy,
+    exec: &Execution,
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
-    policy.validate()?;
-    match policy.presolve() {
-        PresolveMode::Off => solve_unpresolved(model, policy, control),
-        PresolveMode::Auto => {
-            let mut scoped = control.child_with_iteration_limit(policy.max_iterations());
-            let result = solve_presolved(model, policy, &mut scoped);
-            let tallies = scoped.finish();
-            control.merge_tallies(&tallies);
-            result
-        }
+    if let Some(stop) = control.stop_reason() {
+        return Ok(LpOutcome::Stopped(stop));
     }
+    match policy.presolve() {
+        PresolveMode::Off => solve_unpresolved(model, policy, exec, control),
+        PresolveMode::Auto => solve_presolved(model, policy, exec, control),
+    }
+}
+
+/// Solves an active [`WorkingView`] in-place using a warm [`Session`](crate::Session) checkpoint.
+pub(crate) fn solve_session_view(
+    ctx: WarmContext<'_>,
+    exec: &Execution,
+    cp: &mut EngineCheckpoint,
+    ws: &mut SimplexWorkspace,
+    control: &mut RunControl<'_>,
+) -> Result<LpOutcome, Error> {
+    if let Some(stop) = control.stop_reason() {
+        return Ok(LpOutcome::Stopped(stop));
+    }
+    let warm_feasible =
+        if cp.state.basis.has_factor() || !cp.state.basis.partition().is_all_logical() {
+            Some(cp.state.iterate.is_primal_feasible(
+                ctx.view,
+                ctx.scaling,
+                ctx.policy.numerics(),
+            )?)
+        } else {
+            None
+        };
+    let plan = Dispatcher::select(ctx.view.model(), ctx.policy, exec, warm_feasible);
+    let primary = match plan {
+        DispatchPlan::Single(kind) => kind,
+        DispatchPlan::Concurrent => {
+            let overlay = ctx
+                .view
+                .overlay()
+                .filter(|bounds| !bounds.is_empty())
+                .cloned()
+                .map(Arc::new);
+            return concurrent::solve_concurrent(
+                &Arc::new(ctx.view.model().clone()),
+                overlay.as_ref(),
+                &Arc::new(ctx.scaling.clone()),
+                *ctx.policy,
+                exec,
+                control,
+            );
+        }
+    };
+    run_engine_with_recovery(primary, ctx, cp, ws, control)
 }
 
 fn solve_presolved(
     model: &Model,
     policy: SimplexPolicy,
+    exec: &Execution,
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
-    let presolve_outcome = presolve::run(model, control)?;
-    match presolve_outcome {
+    match presolve::run(model, control)? {
         presolve::Outcome::Reduced(reduced) => {
             let (reduced_model, postsolve) = reduced.into_parts();
-            let recovered =
-                solve_reduced_and_recover(model, &reduced_model, &postsolve, policy, control);
-            match recovered {
+            let (outcome, reduced_cp) =
+                solve_reduced(&reduced_model, &postsolve, model, policy, exec, control)?;
+            match outcome {
                 Ok(LpOutcome::DualInfeasible)
                 | Err(
                     Error::NumericalFailure { .. }
@@ -105,8 +138,10 @@ fn solve_presolved(
                 ) => {
                     if let Some(stop) = control.stop_reason() {
                         Ok(LpOutcome::Stopped(stop))
+                    } else if let Some(cp) = reduced_cp {
+                        recover_post_presolve(model, &postsolve, &cp, policy, control)
                     } else {
-                        solve_unpresolved(model, policy, control)
+                        solve_unpresolved(model, policy, exec, control)
                     }
                 }
                 other => other,
@@ -119,185 +154,186 @@ fn solve_presolved(
     }
 }
 
-/// Dispatches and certifies a solve directly against the active working bounds in `core`.
-pub(crate) fn solve_core(
-    model: &Model,
-    core: &mut SimplexCore,
+fn solve_reduced(
+    reduced_model: &Model,
+    postsolve: &presolve::Postsolve,
+    original: &Model,
+    policy: SimplexPolicy,
+    exec: &Execution,
     control: &mut RunControl<'_>,
-    context: SolveContext,
+) -> Result<(Result<LpOutcome, Error>, Option<EngineCheckpoint>), Error> {
+    let view = WorkingView::from_model(reduced_model);
+    let scaling = Scaling::compute(&view, policy.scaling());
+    let plan = Dispatcher::select(reduced_model, &policy, exec, None);
+    if matches!(plan, DispatchPlan::Concurrent) {
+        let (solved, cp) = concurrent::solve_concurrent_with_checkpoint(
+            &Arc::new(reduced_model.clone()),
+            None,
+            &Arc::new(scaling),
+            policy,
+            exec,
+            control,
+        )?;
+        let lifted = match solved {
+            Ok(outcome) => lift_outcome(original, postsolve, outcome),
+            Err(err) => Err(err),
+        };
+        return Ok((lifted, cp));
+    }
+    let DispatchPlan::Single(engine) = plan else {
+        return Ok((Ok(LpOutcome::DualInfeasible), None));
+    };
+    let (solved, cp) = run_single_cold_with_checkpoint(view, &scaling, policy, engine, control)?;
+    let lifted = match solved {
+        Ok(outcome) => lift_outcome(original, postsolve, outcome),
+        Err(err) => Err(err),
+    };
+    Ok((lifted, Some(cp)))
+}
+
+fn lift_outcome(
+    original: &Model,
+    postsolve: &presolve::Postsolve,
+    outcome: LpOutcome,
 ) -> Result<LpOutcome, Error> {
-    solve_core_certified(model, core, control, context).map(CertifiedOutcome::into_lp_outcome)
+    match outcome {
+        LpOutcome::Optimal(cert) => postsolve
+            .recover_optimal(original, &cert)
+            .map(LpOutcome::Optimal),
+        LpOutcome::Infeasible(cert) => postsolve
+            .recover_infeasible(original, &cert)
+            .map(LpOutcome::Infeasible),
+        LpOutcome::Unbounded(cert) => postsolve
+            .recover_unbounded(original, &cert)
+            .map(LpOutcome::Unbounded),
+        other @ (LpOutcome::DualInfeasible | LpOutcome::Stopped(_)) => Ok(other),
+    }
 }
 
 fn solve_unpresolved(
     model: &Model,
     policy: SimplexPolicy,
+    exec: &Execution,
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
-    let mut core = SimplexCore::new(model, policy)?;
-    solve_core(model, &mut core, control, SolveContext::Fresh)
+    let view = WorkingView::from_model(model);
+    let scaling = Scaling::compute(&view, policy.scaling());
+    let plan = Dispatcher::select(model, &policy, exec, None);
+    match plan {
+        DispatchPlan::Concurrent => concurrent::solve_concurrent(
+            &Arc::new(model.clone()),
+            None,
+            &Arc::new(scaling),
+            policy,
+            exec,
+            control,
+        ),
+        DispatchPlan::Single(engine) => run_single_cold(view, &scaling, policy, engine, control),
+    }
 }
 
-fn solve_reduced_and_recover(
-    original: &Model,
-    reduced_model: &Model,
-    postsolve: &presolve::Postsolve,
+pub(super) fn run_single_cold_with_checkpoint(
+    view: WorkingView<'_>,
+    scaling: &Scaling,
     policy: SimplexPolicy,
+    engine: EngineKind,
+    control: &mut RunControl<'_>,
+) -> Result<(Result<LpOutcome, Error>, EngineCheckpoint), Error> {
+    let costs = ScaledCosts::from_model(view.model(), scaling)?;
+    let basis = Basis::new_logical(view, policy.numerics())?;
+    let iterate = Iterate::initialize(view, scaling, basis.partition(), &costs)?;
+    let mut workspace = SimplexWorkspace::for_model(view.model())?;
+    let mut cp = EngineCheckpoint {
+        state: EngineState { basis, iterate },
+        costs,
+    };
+    let result = run_engine_with_recovery(
+        engine,
+        WarmContext {
+            view,
+            scaling,
+            policy: &policy,
+        },
+        &mut cp,
+        &mut workspace,
+        control,
+    );
+    Ok((result, cp))
+}
+
+pub(super) fn run_single_cold(
+    view: WorkingView<'_>,
+    scaling: &Scaling,
+    policy: SimplexPolicy,
+    engine: EngineKind,
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
-    let mut core = SimplexCore::new(reduced_model, policy)?;
-    let outcome = solve_core_certified(reduced_model, &mut core, control, SolveContext::Fresh)?;
-    match outcome {
-        CertifiedOutcome::Optimal(cert) => postsolve
-            .recover_optimal(original, &cert)
-            .map(LpOutcome::Optimal),
-        CertifiedOutcome::Infeasible(cert) => postsolve
-            .recover_infeasible(original, &cert)
-            .map(LpOutcome::Infeasible),
-        CertifiedOutcome::Unbounded { cert, base } => postsolve
-            .recover_unbounded(original, &base, &cert)
-            .map(LpOutcome::Unbounded),
-        CertifiedOutcome::DualInfeasible => Ok(LpOutcome::DualInfeasible),
-        CertifiedOutcome::Stopped(stop) => Ok(LpOutcome::Stopped(stop)),
-    }
+    run_single_cold_with_checkpoint(view, scaling, policy, engine, control)?.0
 }
 
-/// Runs primary engine plus fallback ladder under a scoped iteration cap, merging tallies
-/// on both `Ok` and `Err` paths.
-fn solve_core_certified(
-    model: &Model,
-    core: &mut SimplexCore,
+fn run_engine_with_recovery(
+    engine: EngineKind,
+    ctx: WarmContext<'_>,
+    cp: &mut EngineCheckpoint,
+    ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
-    context: SolveContext,
-) -> Result<CertifiedOutcome, Error> {
-    let iter_limit = core.policy().max_iterations();
-    let mut child = control.child_with_iteration_limit(iter_limit);
-    let result = solve_with_fallbacks(model, core, &mut child, context);
-    let tallies = child.finish();
-    control.merge_tallies(&tallies);
-    result
-}
-
-fn solve_with_fallbacks(
-    model: &Model,
-    core: &mut SimplexCore,
-    control: &mut RunControl<'_>,
-    context: SolveContext,
-) -> Result<CertifiedOutcome, Error> {
-    let primary = Dispatcher::choose(model, core, context);
-    let certifier = Certifier::new(model);
-    let mut saw_dual_infeasible = false;
-    let mut saw_breakdown = false;
-
-    let phase = run_method(primary, model, core, control)?;
-    match certify_phase(&certifier, core, phase, control)? {
-        PhaseResolution::Done(outcome) => return Ok(outcome),
-        PhaseResolution::DualInfeasibleUncertified => saw_dual_infeasible = true,
-        PhaseResolution::Retry => saw_breakdown = true,
-    }
-
-    let base_policy = *core.policy();
-    for &attempt in Dispatcher::fallbacks(primary) {
-        if let Some(stop) = control.stop_reason() {
-            return Ok(CertifiedOutcome::Stopped(stop));
+) -> Result<LpOutcome, Error> {
+    let phase = run_engine(engine, ctx, cp, ws, control)?;
+    match certify_phase_outcome(
+        ctx.view,
+        ctx.scaling,
+        &cp.state.basis,
+        &cp.state.iterate,
+        phase,
+        control,
+    )? {
+        PhaseResolution::Done(outcome) => Ok(outcome),
+        PhaseResolution::ExactOverflow => Err(Error::ExactOverflow),
+        PhaseResolution::DualInfeasibleUncertified => {
+            recover_warm(ctx, RecoveryStart::dual_infeasible(engine), cp, ws, control)
         }
-        let Some(policy) = Dispatcher::fallback_policy(&base_policy, attempt)? else {
-            continue;
-        };
-        let mut fallback_core = SimplexCore::new(model, policy)?;
-        let phase = run_method(attempt.method, model, &mut fallback_core, control)?;
-        match certify_phase(&certifier, &fallback_core, phase, control)? {
-            PhaseResolution::Done(outcome) => {
-                if !matches!(outcome, CertifiedOutcome::Stopped(_)) {
-                    core.install_fallback(fallback_core)?;
-                }
-                return Ok(outcome);
-            }
-            PhaseResolution::DualInfeasibleUncertified => saw_dual_infeasible = true,
-            PhaseResolution::Retry => saw_breakdown = true,
+        PhaseResolution::OptimalCertFailed => recover_warm(
+            ctx,
+            RecoveryStart::optimal_cert_failure(engine),
+            cp,
+            ws,
+            control,
+        ),
+        PhaseResolution::Retry => {
+            recover_warm(ctx, RecoveryStart::breakdown(engine), cp, ws, control)
         }
-    }
-
-    if let Some(stop) = control.stop_reason() {
-        Ok(CertifiedOutcome::Stopped(stop))
-    } else if saw_dual_infeasible && !saw_breakdown {
-        Ok(CertifiedOutcome::DualInfeasible)
-    } else {
-        Err(Error::NumericalFailure {
-            stage: "lp_certification",
-        })
     }
 }
 
-enum PhaseResolution {
-    Done(CertifiedOutcome),
-    DualInfeasibleUncertified,
-    Retry,
-}
-
-fn certify_phase(
-    certifier: &Certifier<'_>,
-    core: &SimplexCore,
-    phase: PhaseOutcome,
-    control: &mut RunControl<'_>,
-) -> Result<PhaseResolution, Error> {
-    match phase {
-        PhaseOutcome::Stopped(stop) => Ok(PhaseResolution::Done(CertifiedOutcome::Stopped(stop))),
-        PhaseOutcome::Optimal => match certifier.certify_optimal(core, control)? {
-            CertifyResult::Certified(cert) => {
-                Ok(PhaseResolution::Done(CertifiedOutcome::Optimal(cert)))
-            }
-            CertifyResult::Stopped(stop) => {
-                Ok(PhaseResolution::Done(CertifiedOutcome::Stopped(stop)))
-            }
-            CertifyResult::Failed => Ok(PhaseResolution::Retry),
-        },
-        PhaseOutcome::PrimalInfeasible { farkas } => {
-            match certifier.certify_infeasible(core, &farkas, control)? {
-                CertifyResult::Certified(cert) => {
-                    Ok(PhaseResolution::Done(CertifiedOutcome::Infeasible(cert)))
-                }
-                CertifyResult::Stopped(stop) => {
-                    Ok(PhaseResolution::Done(CertifiedOutcome::Stopped(stop)))
-                }
-                CertifyResult::Failed => Ok(PhaseResolution::Retry),
-            }
-        }
-        PhaseOutcome::DualInfeasible { ray } => {
-            match certifier.certify_unbounded(core, &ray, control)? {
-                CertifyResult::Certified(proof) => {
-                    Ok(PhaseResolution::Done(CertifiedOutcome::Unbounded {
-                        cert: proof.cert,
-                        base: proof.base,
-                    }))
-                }
-                CertifyResult::Stopped(stop) => {
-                    Ok(PhaseResolution::Done(CertifiedOutcome::Stopped(stop)))
-                }
-                CertifyResult::Failed => Ok(PhaseResolution::DualInfeasibleUncertified),
-            }
-        }
-        PhaseOutcome::NumericalLimit => Ok(PhaseResolution::Retry),
-    }
-}
-
-fn run_method(
-    method: Method,
-    model: &Model,
-    core: &mut SimplexCore,
+pub(super) fn run_engine(
+    engine: EngineKind,
+    ctx: WarmContext<'_>,
+    cp: &mut EngineCheckpoint,
+    ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<PhaseOutcome, Error> {
-    match method {
-        Method::Auto | Method::Dual => dual::solve_dual(model, core, control),
-        Method::Primal => primal::solve_primal(model, core, control),
-        Method::Sifting => sifting::solve_sifting(model, core, control),
-        Method::Barrier => match barrier::solve_barrier(model, core.policy(), control)? {
-            BarrierOutcome::Optimal(point) => crossover::crossover(model, &point, core, control),
-            BarrierOutcome::Stopped(stop) => Ok(PhaseOutcome::Stopped(stop)),
-            BarrierOutcome::PrimalInfeasible
-            | BarrierOutcome::DualInfeasible
-            | BarrierOutcome::NumericalLimit => Ok(PhaseOutcome::NumericalLimit),
-        },
+    let env = SolveEnv::new(
+        ctx.view,
+        ctx.scaling,
+        ctx.policy.numerics(),
+        ctx.policy.pricing(),
+        &cp.costs,
+    );
+    match engine {
+        EngineKind::Dual => dual::solve_dual(env, &mut cp.state, ws, control),
+        EngineKind::Primal => primal::solve_primal(env, &mut cp.state, ws, control),
+        EngineKind::Sifting => sifting::solve_sifting(env, &mut cp.state, ws, control),
+        EngineKind::Barrier => {
+            match barrier::solve_barrier(ctx.view, ctx.scaling, ctx.policy.numerics(), control)? {
+                BarrierOutcome::Optimal(point) => {
+                    crossover::crossover(env, &point, &mut cp.state, ws, control)
+                }
+                BarrierOutcome::Stopped(stop) => Ok(PhaseOutcome::Stopped(stop)),
+                BarrierOutcome::PrimalInfeasible
+                | BarrierOutcome::DualInfeasible
+                | BarrierOutcome::NumericalLimit => Ok(PhaseOutcome::NumericalLimit),
+            }
+        }
     }
 }
 

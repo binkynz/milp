@@ -1,0 +1,43 @@
+error: module `integer` (layer 0) must not import from `algebra` (layer 1)
+  --> $DIR/module_layers_exact.rs:6:5
+   |
+LL |     use crate::algebra::Scalar;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)
+   = note: `#[deny(module_layers)]` on by default
+
+error: module `rational` (layer 0) must not import from `linear` (layer 2)
+  --> $DIR/module_layers_exact.rs:23:5
+   |
+LL |     use crate::linear::Solver;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)
+
+error: module `rational` (layer 0) must not reference `elim` (layer 2)
+  --> $DIR/module_layers_exact.rs:24:23
+   |
+LL |     fn inline_bad(_: &crate::elim::Elim) {}
+   |                       ^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)
+
+error: module `algebra` (layer 1) must not import from `elim` (layer 2)
+  --> $DIR/module_layers_exact.rs:33:5
+   |
+LL |     use crate::elim::Elim;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)
+
+error: unclassified module `rogue_exact` in crate `milp_exact` has no entry in `MODULE_LAYERS`
+  --> $DIR/module_layers_exact.rs:45:5
+   |
+LL | mod rogue_exact {}
+   |     ^^^^^^^^^^^
+   |
+   = help: add `rogue_exact` to the layer table: {integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)
+
+error: aborting due to 5 previous errors
+

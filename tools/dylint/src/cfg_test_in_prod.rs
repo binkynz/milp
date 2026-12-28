@@ -2,7 +2,7 @@ use rustc_ast as ast;
 use rustc_ast::visit::{self, Visitor};
 use rustc_lint::{EarlyContext, EarlyLintPass};
 use rustc_lint_defs::{declare_lint, declare_lint_pass};
-use rustc_span::Span;
+use rustc_span::{Span, sym};
 
 use crate::util::{
     ast_has_cfg_attr_dylint_suppression, ast_has_cfg_attr_not_test_suppression, ast_has_cfg_test,
@@ -31,6 +31,45 @@ const NOT_TEST_HELP: &str =
     "fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`";
 const DYLINT_SUPPRESSION_HELP: &str =
     "fix the underlying structural violation instead of suppressing `milp_dylint`";
+const CLIPPY_SUPPRESSION_HELP: &str =
+    "refactor the type or function to satisfy the structural limit instead of suppressing the lint";
+const FORBIDDEN_CLIPPY_SUPPRESSIONS: &[&str] = &[
+    "too_many_arguments",
+    "too_many_lines",
+    "cognitive_complexity",
+    "struct_excessive_bools",
+];
+
+fn collect_forbidden_clippy_suppressions(meta: &ast::MetaItem, out: &mut Vec<&'static str>) {
+    if meta.has_name(sym::expect) || meta.has_name(sym::allow) {
+        if let Some(items) = meta.meta_item_list() {
+            for inner in items {
+                let Some(sub) = inner.meta_item() else {
+                    continue;
+                };
+                if sub.path.segments.len() == 2
+                    && sub.path.segments[0].ident.name.as_str() == "clippy"
+                    && let Some(&lint_name) = FORBIDDEN_CLIPPY_SUPPRESSIONS
+                        .iter()
+                        .find(|&&name| name == sub.path.segments[1].ident.name.as_str())
+                {
+                    out.push(lint_name);
+                }
+            }
+        }
+        return;
+    }
+    if meta.has_name(sym::cfg_attr)
+        && let Some(items) = meta.meta_item_list()
+        && let Some((_cond, targets)) = items.split_first()
+    {
+        for target in targets {
+            if let Some(sub) = target.meta_item() {
+                collect_forbidden_clippy_suppressions(sub, out);
+            }
+        }
+    }
+}
 
 struct CfgTestWalker<'a, 'cx> {
     cx: &'a EarlyContext<'cx>,
@@ -116,17 +155,30 @@ impl<'ast> Visitor<'ast> for CfgTestWalker<'_, '_> {
                     "`#[cfg_attr(dylint_lib = \"milp_dylint\", ...)]` lint suppression is not allowed",
                     Some(DYLINT_SUPPRESSION_HELP.into()),
                 );
-            } else if !self.in_test_mod
-                && !self.in_test_fn
-                && ast_has_cfg_attr_not_test_suppression(attr)
-            {
-                emit_ast_lint(
-                    self.cx,
-                    CFG_TEST_IN_PROD,
-                    attr.span,
-                    "`#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code",
-                    Some(NOT_TEST_HELP.into()),
-                );
+            } else if !self.in_test_mod && !self.in_test_fn {
+                if ast_has_cfg_attr_not_test_suppression(attr) {
+                    emit_ast_lint(
+                        self.cx,
+                        CFG_TEST_IN_PROD,
+                        attr.span,
+                        "`#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code",
+                        Some(NOT_TEST_HELP.into()),
+                    );
+                } else if let Some(meta) = attr.meta() {
+                    let mut hits = Vec::new();
+                    collect_forbidden_clippy_suppressions(&meta, &mut hits);
+                    for lint_name in hits {
+                        emit_ast_lint(
+                            self.cx,
+                            CFG_TEST_IN_PROD,
+                            attr.span,
+                            format!(
+                                "suppressing `clippy::{lint_name}` is not allowed in production code"
+                            ),
+                            Some(CLIPPY_SUPPRESSION_HELP.into()),
+                        );
+                    }
+                }
             }
         }
         visit::walk_attribute(self, attr);

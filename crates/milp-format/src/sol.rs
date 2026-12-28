@@ -95,28 +95,30 @@ impl Status {
     }
 }
 
-/// Parses an integer, fraction, or decimal literal without rounding.
-fn parse_value(text: &str, line: usize) -> Result<Rational, Error> {
-    let reason = match text.parse::<Rational>() {
-        Ok(value) => return Ok(value),
-        Err(rational::Error::ZeroDenominator) => ParseReason::ZeroDenominator,
-        Err(
-            rational::Error::DivisionByZero
-            | rational::Error::NotFinite
-            | rational::Error::InvalidLiteral
-            | rational::Error::NonPositive
-            | _,
-        ) => match text.parse::<Decimal>() {
-            Ok(value) => return Ok(value.to_rational()),
-            Err(decimal::Error::ScaleOutOfRange) => ParseReason::ScaleOutOfRange,
-            Err(decimal::Error::InvalidLiteral | _) => ParseReason::InvalidNumberLiteral,
-        },
-    };
-    Err(Error::InvalidNumber {
-        format: Format::Sol,
-        line,
-        reason,
-    })
+impl Solution {
+    /// Parses an integer, fraction, or decimal literal without rounding.
+    fn parse_value(text: &str, line: usize) -> Result<Rational, Error> {
+        let reason = match text.parse::<Rational>() {
+            Ok(value) => return Ok(value),
+            Err(rational::Error::ZeroDenominator) => ParseReason::ZeroDenominator,
+            Err(
+                rational::Error::DivisionByZero
+                | rational::Error::NotFinite
+                | rational::Error::InvalidLiteral
+                | rational::Error::NonPositive
+                | _,
+            ) => match text.parse::<Decimal>() {
+                Ok(value) => return Ok(value.to_rational()),
+                Err(decimal::Error::ScaleOutOfRange) => ParseReason::ScaleOutOfRange,
+                Err(decimal::Error::InvalidLiteral | _) => ParseReason::InvalidNumberLiteral,
+            },
+        };
+        Err(Error::InvalidNumber {
+            format: Format::Sol,
+            line,
+            reason,
+        })
+    }
 }
 
 /// Reads an exact [`Solution`] from a buffered `.sol` stream.
@@ -177,7 +179,7 @@ pub fn read<R: BufRead>(mut reader: R, options: ReadOptions) -> Result<Solution,
                 reason: ParseReason::ObjectiveAfterVariable,
             });
         }
-        let value = parse_value(value, line)?;
+        let value = Solution::parse_value(value, line)?;
         let (kind, previous) = if name == OBJECTIVE {
             (SymbolKind::Objective, objective.replace(value))
         } else {

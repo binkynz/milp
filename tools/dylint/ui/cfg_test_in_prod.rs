@@ -2,6 +2,12 @@
 
 #[cfg(test)]
 mod allowed_tests {
+    #[allow(clippy::too_many_arguments)]
+    fn ok_clippy_allow_in_test_mod() {}
+
+    #[expect(clippy::too_many_lines)]
+    fn ok_clippy_expect_in_test_mod() {}
+
     struct TestStruct {
         #[cfg(test)]
         field: u32,
@@ -20,6 +26,7 @@ mod allowed_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::cognitive_complexity)]
 fn allowed_test_fn() {
     #[cfg(test)]
     let value = 1u32;
@@ -27,6 +34,7 @@ fn allowed_test_fn() {
 }
 
 #[test]
+#[expect(clippy::struct_excessive_bools)]
 fn allowed_attr_test_fn() {
     #[cfg(test)]
     let value = 1u32;
@@ -124,5 +132,26 @@ fn bad_cfg_attr_stmt() {
     let probe = 1u32;
     let _ = 0u32;
 }
+
+#[allow(clippy::too_many_arguments)]
+fn bad_clippy_too_many_arguments() {}
+
+#[expect(clippy::too_many_lines)]
+fn bad_clippy_too_many_lines() {}
+
+#[allow(clippy::cognitive_complexity)]
+fn bad_clippy_cognitive_complexity() {}
+
+#[expect(clippy::struct_excessive_bools)]
+struct BadClippyStructBools;
+
+#[cfg_attr(unix, allow(clippy::too_many_arguments))]
+fn bad_cfg_attr_clippy_allow() {}
+
+#[cfg_attr(all(), expect(clippy::cognitive_complexity))]
+fn bad_cfg_attr_clippy_expect() {}
+
+#[cfg_attr(unix, cfg_attr(any(unix, windows), allow(clippy::struct_excessive_bools)))]
+struct BadNestedCfgAttrClippy;
 
 fn main() {}

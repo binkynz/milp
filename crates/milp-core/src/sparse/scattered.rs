@@ -125,4 +125,17 @@ impl<K: Key, V: Copy + Default> Scattered<K, V> {
             self.marked.remove(key);
         }
     }
+
+    /// Resizes and clears the workspace to cover keys `0..len` when the current length differs.
+    ///
+    /// Leaves existing entries and touched state unchanged when `self.len() == len`.
+    pub fn ensure_len(&mut self, len: u32) {
+        if self.marked.len() == len {
+            return;
+        }
+        self.touched.clear();
+        self.marked.clear();
+        self.marked.resize(len);
+        self.values.fill(u32_to_usize(len), V::default());
+    }
 }

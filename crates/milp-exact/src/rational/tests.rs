@@ -12,7 +12,7 @@ use num_bigint::BigInt;
 use num_integer::Integer as _;
 use proptest::prelude::*;
 
-use super::{Error, Rational};
+use super::{Error, Rational, lcm_denominators};
 use crate::dyadic::Dyadic;
 
 fn ratio(numerator: i128, denominator: i128) -> Rational {
@@ -431,4 +431,37 @@ proptest! {
             );
         }
     }
+}
+
+#[test]
+fn lcm_denominators_covers_empty_integers_and_wide_values() {
+    use crate::value::Value;
+    use crate::wide::Wide;
+
+    assert_eq!(lcm_denominators(std::iter::empty()), BigInt::from(1));
+    assert_eq!(
+        lcm_denominators(&[Value::ZERO, Value::from_i64(-7), Value::ONE]),
+        BigInt::from(1)
+    );
+
+    let vals = [
+        Value::new(Wide::from_i64(1), Wide::from_i64(4)).unwrap(),
+        Value::new(Wide::from_i64(-5), Wide::from_i64(6)).unwrap(),
+        Value::from_i64(3),
+        Value::new(Wide::from_i64(7), Wide::from_i64(10)).unwrap(),
+    ];
+    assert_eq!(lcm_denominators(&vals), BigInt::from(60));
+
+    let big_d1 = (Wide::ONE.shl(140).unwrap())
+        .checked_mul(&Wide::from_i64(3))
+        .unwrap();
+    let big_d2 = (Wide::ONE.shl(140).unwrap())
+        .checked_mul(&Wide::from_i64(5))
+        .unwrap();
+    let big_vals = [
+        Value::new(Wide::ONE, big_d1).unwrap(),
+        Value::new(Wide::from_i64(2), big_d2).unwrap(),
+    ];
+    let expected = (BigInt::from(1) << 140) * 15;
+    assert_eq!(lcm_denominators(&big_vals), expected);
 }

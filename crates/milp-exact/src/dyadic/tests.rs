@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use super::{Dyadic, mul_pow2};
+use super::{Dyadic, f64_norm_exp, floor_log2_i64, mul_pow2};
 use crate::wide::Wide;
 
 #[test]
@@ -100,4 +100,38 @@ fn mul_pow2_scales_and_saturates_in_constant_time() {
     );
     assert_eq!(mul_pow2(1.0, i32::MIN).total_cmp(&0.0), Ordering::Equal);
     assert_eq!(mul_pow2(-1.0, i32::MIN).total_cmp(&-0.0), Ordering::Equal);
+}
+
+#[test]
+fn floor_log2_i64_covers_zero_signs_and_extremes() {
+    assert_eq!(floor_log2_i64(0), None);
+    assert_eq!(floor_log2_i64(1), Some(0));
+    assert_eq!(floor_log2_i64(-1), Some(0));
+    assert_eq!(floor_log2_i64(2), Some(1));
+    assert_eq!(floor_log2_i64(3), Some(1));
+    assert_eq!(floor_log2_i64(-3), Some(1));
+    assert_eq!(floor_log2_i64(4), Some(2));
+    assert_eq!(floor_log2_i64(-8), Some(3));
+    assert_eq!(floor_log2_i64(i64::MAX), Some(62));
+    assert_eq!(floor_log2_i64(i64::MIN), Some(63));
+}
+
+#[test]
+fn f64_norm_exp_covers_normals_subnormals_and_specials() {
+    assert_eq!(f64_norm_exp(0.0), None);
+    assert_eq!(f64_norm_exp(-0.0), None);
+    assert_eq!(f64_norm_exp(f64::NAN), None);
+    assert_eq!(f64_norm_exp(f64::INFINITY), None);
+    assert_eq!(f64_norm_exp(f64::NEG_INFINITY), None);
+    assert_eq!(f64_norm_exp(1.0), Some(0));
+    assert_eq!(f64_norm_exp(-1.0), Some(0));
+    assert_eq!(f64_norm_exp(1.99), Some(0));
+    assert_eq!(f64_norm_exp(2.0), Some(1));
+    assert_eq!(f64_norm_exp(3.0), Some(1));
+    assert_eq!(f64_norm_exp(-3.0), Some(1));
+    assert_eq!(f64_norm_exp(0.5), Some(-1));
+    assert_eq!(f64_norm_exp(-0.375), Some(-2));
+    assert_eq!(f64_norm_exp(f64::MIN_POSITIVE), Some(-1022));
+    assert_eq!(f64_norm_exp(f64::from_bits(1)), Some(-1074));
+    assert_eq!(f64_norm_exp(f64::MAX), Some(1023));
 }

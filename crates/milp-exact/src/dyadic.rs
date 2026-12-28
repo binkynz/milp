@@ -158,6 +158,25 @@ impl Dyadic {
     }
 }
 
+/// Returns `floor(log2(|value|))` for nonzero `value`, or `None` when `value == 0`.
+#[must_use]
+pub const fn floor_log2_i64(value: i64) -> Option<i32> {
+    let Some(mag) = value.unsigned_abs().checked_ilog2() else {
+        return None;
+    };
+    let [b0, b1, b2, b3] = mag.to_le_bytes();
+    Some(i32::from_le_bytes([b0, b1, b2, b3]))
+}
+
+/// Returns the base-2 exponent `e` such that `|value| * 2^-e` lies in `[1, 2)`,
+/// or `None` when `value` is zero or non-finite.
+#[must_use]
+pub fn f64_norm_exp(value: f64) -> Option<i32> {
+    let dyadic = Dyadic::from_f64(value)?;
+    let bit_pos = floor_log2_i64(dyadic.mantissa())?;
+    dyadic.exponent().checked_add(bit_pos)
+}
+
 /// Constructs an exact normal power of two `2^exp` for `-1022 <= exp <= 1023`.
 #[expect(
     clippy::disallowed_methods,

@@ -1,0 +1,51 @@
+error: module `units` (layer 0) must not import from `util` (layer 1)
+  --> $DIR/module_layers_core.rs:9:5
+   |
+LL |     use crate::util::Helper;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)
+   = note: `#[deny(module_layers)]` on by default
+
+error: module `rng` (layer 0) must not import from `coord` (layer 2)
+  --> $DIR/module_layers_core.rs:13:5
+   |
+LL |     use crate::coord::Col;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)
+
+error: module `util` (layer 1) must not import from `domain` (layer 2)
+  --> $DIR/module_layers_core.rs:21:5
+   |
+LL |     use crate::domain::Endpoint;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)
+
+error: module `util` (layer 1) must not reference `domain` (layer 2)
+  --> $DIR/module_layers_core.rs:22:23
+   |
+LL |     fn inline_bad(_: &crate::domain::Endpoint) {}
+   |                       ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)
+
+error: module `row_origin` (layer 2) must not import from `clock` (layer 3)
+  --> $DIR/module_layers_core.rs:38:5
+   |
+LL |     use crate::clock::Work;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: {invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)
+
+error: unclassified module `unclassified` in crate `milp_core` has no entry in `MODULE_LAYERS`
+  --> $DIR/module_layers_core.rs:76:5
+   |
+LL | mod unclassified {}
+   |     ^^^^^^^^^^^^
+   |
+   = help: add `unclassified` to the layer table: {invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)
+
+error: aborting due to 6 previous errors
+

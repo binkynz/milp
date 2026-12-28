@@ -1,7 +1,7 @@
 use milp_core::InvariantError;
 use milp_core::invariant::Origin;
 
-use super::Error;
+use super::{CertFailure, Error, PolicyField, Stage, TableKind};
 
 #[test]
 fn formats_structured_variants_without_allocating_strings() {
@@ -14,28 +14,35 @@ fn formats_structured_variants_without_allocating_strings() {
         (Error::DuplicateEntry, "duplicate sparse entry"),
         (Error::InvalidBound, "invalid bound interval"),
         (Error::InvalidCoefficient, "invalid coefficient value"),
+        (Error::ExactOverflow, "exact 384-bit arithmetic overflow"),
         (
             Error::CapacityExceeded {
-                kind: "sparse.nnz",
+                kind: TableKind::Nonzeros,
                 count: 10,
                 max: 9,
             },
-            "capacity exceeded for sparse.nnz: 10 > 9",
+            "capacity exceeded for nonzeros: 10 > 9",
         ),
         (
             Error::SingularBasis { rank: 3, dim: 5 },
             "singular basis: rank 3 of dimension 5",
         ),
         (
-            Error::NumericalFailure { stage: "ftran" },
-            "numerical failure in stage ftran",
+            Error::NumericalFailure {
+                stage: Stage::FtranInput,
+            },
+            "numerical failure in stage ftran_input",
         ),
         (
-            Error::InvalidCertificate { reason: "residual" },
-            "invalid certificate: residual",
+            Error::InvalidCertificate {
+                reason: CertFailure::PrimalInfeasible,
+            },
+            "invalid certificate: primal_infeasible",
         ),
         (
-            Error::InvalidPolicy { field: "pivot_tol" },
+            Error::InvalidPolicy {
+                field: PolicyField::PivotTol,
+            },
             "invalid simplex policy field: pivot_tol",
         ),
     ];
@@ -63,7 +70,7 @@ fn converts_from_sparse_error() {
     assert_eq!(
         Error::from(cap),
         Error::CapacityExceeded {
-            kind: "lines",
+            kind: TableKind::Lines,
             count: 99,
             max: u32::MAX,
         }

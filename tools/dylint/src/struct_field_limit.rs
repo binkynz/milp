@@ -2,10 +2,10 @@ use rustc_hir::{Item, ItemKind};
 use rustc_lint::{LateContext, LateLintPass};
 use rustc_lint_defs::{declare_lint, declare_lint_pass};
 
-use crate::util::{emit_hir_lint, is_enforced_crate, is_in_test_code};
+use crate::util::{emit_hir_lint, is_in_test_code};
 
 declare_lint! {
-    /// Rejects structs with more than 8 fields in enforced crates.
+    /// Rejects structs with more than 8 fields.
     pub STRUCT_FIELD_LIMIT,
     Deny,
     "struct has more than 8 fields"
@@ -20,10 +20,7 @@ impl<'tcx> LateLintPass<'tcx> for StructFieldLimit {
         let ItemKind::Struct(ident, _generics, variant_data) = item.kind else {
             return;
         };
-        if !is_enforced_crate(cx)
-            || item.span.from_expansion()
-            || is_in_test_code(cx, item.hir_id())
-        {
+        if item.span.from_expansion() || is_in_test_code(cx, item.hir_id()) {
             return;
         }
         let field_count = variant_data.fields().len();

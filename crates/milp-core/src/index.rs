@@ -6,6 +6,7 @@
 
 mod bitset;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -100,6 +101,11 @@ pub struct DimensionError {
     pub expected: usize,
     /// Length of the source operand.
     pub actual: usize,
+}
+
+fn checked_len(kind: TableKind, count: usize) -> Result<(), CapacityError> {
+    u32::try_from(count).map_err(|_| CapacityError::u32_overflow(kind, count))?;
+    Ok(())
 }
 
 fn checked_next_slot(kind: TableKind, len: usize) -> Result<u32, CapacityError> {
@@ -375,6 +381,39 @@ impl<K: Key, V> IndexVec<K, V> {
     }
 
     /// Replaces the table contents with `count` clones of `value`, reusing capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if `count` exceeds `u32::MAX`.
+    pub fn try_fill(&mut self, count: usize, value: V) -> Result<(), CapacityError>
+    where
+        V: Clone,
+    {
+        checked_len(TableKind::IndexTable, count)?;
+        self.values.clear();
+        self.values.resize(count, value);
+        Ok(())
+    }
+
+    /// Constructs a table holding `count` clones of `value`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if `count` exceeds `u32::MAX`.
+    pub fn try_constant(count: usize, value: V) -> Result<IndexVec<K, V>, CapacityError>
+    where
+        V: Clone,
+    {
+        checked_len(TableKind::IndexTable, count)?;
+        let mut out = IndexVec::with_capacity(count);
+        out.values.resize(count, value);
+        Ok(out)
+    }
+
+    /// Replaces the table contents with `count` clones of `value`, reusing capacity.
+    ///
+    /// Callers with untrusted lengths should prefer [`IndexVec::try_fill`] so counts exceeding
+    /// `u32::MAX` are rejected explicitly.
     pub fn fill(&mut self, count: usize, value: V)
     where
         V: Clone,
@@ -384,6 +423,9 @@ impl<K: Key, V> IndexVec<K, V> {
     }
 
     /// Constructs a table holding `count` clones of `value`.
+    ///
+    /// Callers with untrusted lengths should prefer [`IndexVec::try_constant`] so counts
+    /// exceeding `u32::MAX` are rejected explicitly.
     #[must_use]
     pub fn constant(count: usize, value: V) -> IndexVec<K, V>
     where
@@ -502,5 +544,70 @@ impl<K: Key> IndexVec<K, f64> {
 impl<K: Key, V> Default for IndexVec<K, V> {
     fn default() -> IndexVec<K, V> {
         IndexVec::new()
+    }
+}
+
+/// Deduplicated first-in first-out worklist holding each key in `0..len` at most once.
+#[derive(Clone, Debug)]
+pub struct Worklist<K: Key> {
+    queue: VecDeque<K>,
+    queued: BitSet<K>,
+}
+
+impl<K: Key> Worklist<K> {
+    /// Creates an empty worklist covering keys `0..len`.
+    #[must_use]
+    pub fn new(len: u32) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            queued: BitSet::new(len),
+        }
+    }
+
+    /// Creates an empty worklist covering keys `0..len` with preallocated queue storage for at
+    /// least `queue_capacity` entries.
+    #[must_use]
+    pub fn with_capacity(len: u32, queue_capacity: usize) -> Self {
+        Self {
+            queue: VecDeque::with_capacity(queue_capacity),
+            queued: BitSet::new(len),
+        }
+    }
+
+    /// Enqueues `key` if it is in `0..len` and not already present.
+    ///
+    /// Returns `true` when `key` was newly enqueued.
+    pub fn push(&mut self, key: K) -> bool {
+        if self.queued.insert(key) {
+            self.queue.push_back(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes and returns the oldest queued key, or `None` when empty.
+    pub fn pop(&mut self) -> Option<K> {
+        let key = self.queue.pop_front()?;
+        self.queued.remove(key);
+        Some(key)
+    }
+
+    /// Returns `true` when no keys are currently queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Returns the number of keys currently queued.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Removes all queued keys while keeping allocated capacity.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.queued.clear();
     }
 }

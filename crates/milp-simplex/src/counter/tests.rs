@@ -1,3 +1,6 @@
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use milp_core::clock::{
     BudgetCap, CancelToken, CounterFamily, DetClock, FamilyWeights, Ops, SIMPLEX_PIVOT_OPS, Work,
 };
@@ -28,12 +31,13 @@ fn records_pivots_and_tallies_deterministically() {
     let exact_work = control.record_exact_check(Ops::new(3));
 
     let expected_pivot = FamilyWeights::default().price(CounterFamily::Engine, SIMPLEX_PIVOT_OPS);
+    let expected_exact = FamilyWeights::default().price(CounterFamily::Correction384, Ops::new(3));
     assert_eq!(primal_work, expected_pivot);
     assert_eq!(dual_work, expected_pivot);
+    assert_eq!(exact_work, expected_exact);
     assert!(refact_work > Work::ZERO);
     assert!(update_work > Work::ZERO);
     assert!(res_work > Work::ZERO);
-    assert!(exact_work > Work::ZERO);
     assert_eq!(control.since(mark), control.elapsed());
 
     let tallies = control.finish();
@@ -64,46 +68,85 @@ fn stop_cap_does_not_leak_into_budget_remaining() {
 }
 
 #[test]
-fn budget_cancel_and_iteration_stops_report_distinct_reasons() {
-    let token = CancelToken::new();
-    let mut clock = make_clock(Some(token.clone()));
+fn supports_multiple_cancel_tokens_and_work_ceiling() {
+    let tok1 = CancelToken::new();
+    let tok2 = CancelToken::new();
+    let ceiling = AtomicU64::new(Work::from_units(5).get());
+    let mut clock = make_clock(None);
     let mut control = RunControl::new(&mut clock)
-        .with_budget(BudgetCap::new(Work::from_units(5)))
-        .with_iteration_limit(Some(2));
+        .with_cancel(&tok1)
+        .with_cancel(&tok2)
+        .with_work_ceiling(&ceiling);
 
-    control.record_iteration();
     assert_eq!(control.stop_reason(), None);
-    control.record_iteration();
-    assert_eq!(control.stop_reason(), Some(StopKind::IterationLimit));
-
-    control.reset_tallies();
     control.charge(Work::from_units(5));
-    assert_eq!(control.stop_reason(), Some(StopKind::BudgetLimit));
+    assert_eq!(control.stop_reason(), None);
+    control.charge(Work::from_units(1));
+    assert_eq!(control.stop_reason(), Some(StopKind::WorkLimit));
 
-    token.cancel();
+    ceiling.store(u64::MAX, Ordering::Relaxed);
+    assert_eq!(control.stop_reason(), None);
+    tok1.cancel();
     assert_eq!(control.stop_reason(), Some(StopKind::Cancelled));
-    assert!(control.is_cancelled());
 }
 
 #[test]
-fn child_control_inherits_tighter_deadlines_and_merges_tallies() {
+fn scope_subtracts_iterations_delegates_clock_stack_and_merges_on_err() {
     let mut clock = make_clock(None);
-    let mut parent = RunControl::new(&mut clock).with_budget(BudgetCap::new(Work::from_units(20)));
+    let mut parent = RunControl::new(&mut clock)
+        .with_budget(BudgetCap::new(Work::from_units(20)))
+        .with_iteration_limit(Some(5));
+    parent.record_iteration();
     parent.record_iteration();
 
-    let child_tallies = {
-        let mut child = parent.child(Some(BudgetCap::new(Work::from_units(4))), None);
-        assert_eq!(child.budget_remaining(), Some(Work::from_units(4)));
-        child.record_iteration();
-        child.charge(Work::from_units(4));
-        assert_eq!(child.stop_reason(), Some(StopKind::BudgetLimit));
-        child.finish()
-    };
-
+    let res: Result<(), ()> = parent.scope(
+        Some(BudgetCap::new(Work::from_units(4))),
+        None,
+        NonZeroU64::new(10),
+        |child| {
+            assert_eq!(child.budget_remaining(), Some(Work::from_units(4)));
+            child.record_iteration();
+            child.record_iteration();
+            child.record_iteration();
+            assert_eq!(child.stop_reason(), Some(StopKind::IterationLimit));
+            child.charge(Work::from_units(4));
+            assert_eq!(child.stop_reason(), Some(StopKind::BudgetLimit));
+            Err(())
+        },
+    );
+    assert_eq!(res, Err(()));
     assert_eq!(parent.budget_remaining(), Some(Work::from_units(16)));
-    assert_eq!(parent.stop_reason(), None);
-    let mut merged = *parent.tallies();
-    merged.merge(&child_tallies);
-    assert_eq!(merged.iterations, 2);
+    assert_eq!(parent.tallies().iterations, 5);
+    assert_eq!(parent.stop_reason(), Some(StopKind::IterationLimit));
     assert_eq!(Tallies::ZERO.total_pivots(), 0);
+}
+
+#[test]
+fn run_control_determinism_and_stop_precedence() {
+    let mut clock = make_clock(None);
+    let cancel = CancelToken::new();
+    let mut control = RunControl::new(&mut clock)
+        .with_budget(BudgetCap::new(Work::new(100)))
+        .with_stop(StopCap::new(Work::new(500)))
+        .with_cancel(&cancel)
+        .with_iteration_limit(Some(2));
+
+    assert_eq!(control.stop_reason(), None);
+    control.record_iteration();
+    control.record_iteration();
+    assert_eq!(control.stop_reason(), Some(StopKind::IterationLimit));
+
+    cancel.cancel();
+    assert_eq!(control.stop_reason(), Some(StopKind::Cancelled));
+
+    let mut c1 = make_clock(None);
+    let mut c2 = make_clock(None);
+    let mut r1 = RunControl::new(&mut c1);
+    let mut r2 = RunControl::new(&mut c2);
+    let _ = r1.record_refactorization(Ops::new(12));
+    let _ = r1.record_update(Ops::new(5));
+    let _ = r2.record_refactorization(Ops::new(12));
+    let _ = r2.record_update(Ops::new(5));
+    assert_eq!(r1.elapsed(), r2.elapsed());
+    assert_eq!(r1.finish(), r2.finish());
 }

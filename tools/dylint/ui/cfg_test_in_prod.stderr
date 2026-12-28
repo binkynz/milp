@@ -1,5 +1,5 @@
 error: `#[cfg(test)]` is not allowed on a production struct field
-  --> $DIR/cfg_test_in_prod.rs:50:5
+  --> $DIR/cfg_test_in_prod.rs:58:5
    |
 LL |     #[cfg(test)]
    |     ^^^^^^^^^^^^
@@ -8,7 +8,7 @@ LL |     #[cfg(test)]
    = note: `#[deny(cfg_test_in_prod)]` on by default
 
 error: `#[cfg(test)]` is not allowed on a production struct field
-  --> $DIR/cfg_test_in_prod.rs:52:5
+  --> $DIR/cfg_test_in_prod.rs:60:5
    |
 LL |     #[cfg(all(test, unix))]
    |     ^^^^^^^^^^^^^^^^^^^^^^^
@@ -16,7 +16,7 @@ LL |     #[cfg(all(test, unix))]
    = help: keep production types identical in test and non-test profiles
 
 error: `#[cfg(test)]` is not allowed on a production struct field
-  --> $DIR/cfg_test_in_prod.rs:57:23
+  --> $DIR/cfg_test_in_prod.rs:65:23
    |
 LL | struct BadTupleStruct(#[cfg(test)] u32, u32);
    |                       ^^^^^^^^^^^^
@@ -24,7 +24,7 @@ LL | struct BadTupleStruct(#[cfg(test)] u32, u32);
    = help: keep production types identical in test and non-test profiles
 
 error: `#[cfg(test)]` is not allowed on a production enum variant
-  --> $DIR/cfg_test_in_prod.rs:61:5
+  --> $DIR/cfg_test_in_prod.rs:69:5
    |
 LL |     #[cfg(test)]
    |     ^^^^^^^^^^^^
@@ -32,7 +32,7 @@ LL |     #[cfg(test)]
    = help: keep production types identical in test and non-test profiles
 
 error: `#[cfg(test)]` is not allowed on a production struct field
-  --> $DIR/cfg_test_in_prod.rs:64:9
+  --> $DIR/cfg_test_in_prod.rs:72:9
    |
 LL |         #[cfg(test)]
    |         ^^^^^^^^^^^^
@@ -40,7 +40,7 @@ LL |         #[cfg(test)]
    = help: keep production types identical in test and non-test profiles
 
 error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
-  --> $DIR/cfg_test_in_prod.rs:71:5
+  --> $DIR/cfg_test_in_prod.rs:79:5
    |
 LL |     #[cfg(test)]
    |     ^^^^^^^^^^^^
@@ -48,7 +48,7 @@ LL |     #[cfg(test)]
    = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
 
 error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
-  --> $DIR/cfg_test_in_prod.rs:74:5
+  --> $DIR/cfg_test_in_prod.rs:82:5
    |
 LL |     #[cfg(test)]
    |     ^^^^^^^^^^^^
@@ -56,7 +56,7 @@ LL |     #[cfg(test)]
    = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
 
 error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
-  --> $DIR/cfg_test_in_prod.rs:76:5
+  --> $DIR/cfg_test_in_prod.rs:84:5
    |
 LL |     #[cfg(test)]
    |     ^^^^^^^^^^^^
@@ -64,7 +64,7 @@ LL |     #[cfg(test)]
    = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
 
 error: `#[cfg(test)]` is not allowed on an expression inside a non-test function
-  --> $DIR/cfg_test_in_prod.rs:78:5
+  --> $DIR/cfg_test_in_prod.rs:86:5
    |
 LL |     #[cfg(test)]
    |     ^^^^^^^^^^^^
@@ -72,7 +72,7 @@ LL |     #[cfg(test)]
    = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
 
 error: `#[cfg(test)]` is not allowed on a production struct field
-  --> $DIR/cfg_test_in_prod.rs:102:5
+  --> $DIR/cfg_test_in_prod.rs:110:5
    |
 LL |     #[cfg_attr(test, allow(dead_code))]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -80,7 +80,7 @@ LL |     #[cfg_attr(test, allow(dead_code))]
    = help: keep production types identical in test and non-test profiles
 
 error: `#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code
-  --> $DIR/cfg_test_in_prod.rs:107:1
+  --> $DIR/cfg_test_in_prod.rs:115:1
    |
 LL | #[cfg_attr(not(test), expect(dead_code))]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -88,7 +88,7 @@ LL | #[cfg_attr(not(test), expect(dead_code))]
    = help: fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`
 
 error: `#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code
-  --> $DIR/cfg_test_in_prod.rs:112:5
+  --> $DIR/cfg_test_in_prod.rs:120:5
    |
 LL |     #[cfg_attr(not(test), expect(dead_code))]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -96,7 +96,7 @@ LL |     #[cfg_attr(not(test), expect(dead_code))]
    = help: fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`
 
 error: `#[cfg_attr(dylint_lib = "milp_dylint", ...)]` lint suppression is not allowed
-  --> $DIR/cfg_test_in_prod.rs:116:1
+  --> $DIR/cfg_test_in_prod.rs:124:1
    |
 LL | #[cfg_attr(dylint_lib = "milp_dylint", expect(dead_code))]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -105,7 +105,7 @@ LL | #[cfg_attr(dylint_lib = "milp_dylint", expect(dead_code))]
    = note: `#[deny(forbid_dylint_suppression)]` on by default
 
 error: `#[cfg_attr(dylint_lib = "milp_dylint", ...)]` lint suppression is not allowed
-  --> $DIR/cfg_test_in_prod.rs:119:1
+  --> $DIR/cfg_test_in_prod.rs:127:1
    |
 LL | #[cfg_attr(dylint_lib = "milp_dylint", allow(dead_code))]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -113,12 +113,68 @@ LL | #[cfg_attr(dylint_lib = "milp_dylint", allow(dead_code))]
    = help: fix the underlying structural violation instead of suppressing `milp_dylint`
 
 error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
-  --> $DIR/cfg_test_in_prod.rs:123:5
+  --> $DIR/cfg_test_in_prod.rs:131:5
    |
 LL |     #[cfg_attr(test, allow(unused_variables))]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
 
-error: aborting due to 15 previous errors
+error: suppressing `clippy::too_many_arguments` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:136:1
+   |
+LL | #[allow(clippy::too_many_arguments)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: refactor the type or function to satisfy the structural limit instead of suppressing the lint
+
+error: suppressing `clippy::too_many_lines` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:139:1
+   |
+LL | #[expect(clippy::too_many_lines)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: refactor the type or function to satisfy the structural limit instead of suppressing the lint
+
+error: suppressing `clippy::cognitive_complexity` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:142:1
+   |
+LL | #[allow(clippy::cognitive_complexity)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: refactor the type or function to satisfy the structural limit instead of suppressing the lint
+
+error: suppressing `clippy::struct_excessive_bools` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:145:1
+   |
+LL | #[expect(clippy::struct_excessive_bools)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: refactor the type or function to satisfy the structural limit instead of suppressing the lint
+
+error: suppressing `clippy::too_many_arguments` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:148:1
+   |
+LL | #[cfg_attr(unix, allow(clippy::too_many_arguments))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: refactor the type or function to satisfy the structural limit instead of suppressing the lint
+
+error: suppressing `clippy::cognitive_complexity` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:151:1
+   |
+LL | #[cfg_attr(all(), expect(clippy::cognitive_complexity))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: refactor the type or function to satisfy the structural limit instead of suppressing the lint
+
+error: suppressing `clippy::struct_excessive_bools` is not allowed in production code
+  --> $DIR/cfg_test_in_prod.rs:154:1
+   |
+LL | #[cfg_attr(unix, cfg_attr(any(unix, windows), allow(clippy::struct_excessive_bools)))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: refactor the type or function to satisfy the structural limit instead of suppressing the lint
+
+error: aborting due to 22 previous errors
 

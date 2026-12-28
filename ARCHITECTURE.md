@@ -41,7 +41,7 @@ Boundary rules enforced by `just check-boundaries`:
 
 ## `milp::engine` Downward DAG *(planned — currently module stubs)*
 
-Inside `milp`, dependencies strictly flow downward (enforced by Dylint `ENGINE_MODULE_LAYERS`):
+Inside `milp`, dependencies strictly flow downward (enforced across library crates by Dylint `MODULE_LAYERS`):
 
 ```text
 policy -> lp -> domain -> { presolve, cuts, sym, heur, cert } -> search -> api -> lib.rs
@@ -53,6 +53,16 @@ policy -> lp -> domain -> { presolve, cuts, sym, heur, cert } -> search -> api -
 - `{ presolve, cuts, sym, heur, cert }` — independent sibling subsystems without lateral imports.
 - `search` — branch-and-bound coordinator, node selection, branching rules, and deterministic worker execution.
 - `api` — safe, macro-free public builder and result surface re-exported from `lib.rs`.
+
+## Cross-Crate `MODULE_LAYERS` Tables
+
+Dylint `MODULE_LAYERS` enforces downward module ordering and rejects unclassified non-test top-level modules across all configured library crates:
+
+- `milp_exact` (same-rank allowed within core tier): `{integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)`.
+- `milp_core` (same-rank allowed): `{invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)`.
+- `milp_format` (strictly downward, zero lateral codec coupling): `error(0) <- limit(1) <- {mps, sol, vipr}(2)`.
+- `milp` (strictly downward): `policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)`.
+- `milp_simplex` (strictly downward; `engine` prefix for layers `5..=10, 12..=14`, root modules for `0..=4, 11, 15..=17`): `error(0) <- counter(1) <- slot(2) <- policy(3) <- model(4) <- scale(5) <- bound(6) <- factor(7) <- state(8) <- kernel(9) <- phase(10) <- cert(11) <- presolve(12) <- {primal, dual, barrier}(13) <- {crossover, sifting}(14) <- outcome(15) <- solve(16) <- session(17)`.
 
 ## Deterministic Work Accounting
 

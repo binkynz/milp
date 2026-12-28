@@ -564,7 +564,7 @@ fn repeated_coefficients_add_up() {
     let row = problem.rows.get(OrigRow::new(0)).unwrap();
     assert_eq!(row.terms, [(x, int(1)), (x, int(2))]);
     assert!(problem.objectives.first().unwrap().terms.is_empty());
-    let merged = auto(&mps::write_string(&problem).unwrap()).unwrap();
+    let merged = auto(&mps::Writer::write_string(&problem).unwrap()).unwrap();
     assert_eq!(
         merged.rows.get(OrigRow::new(0)).unwrap().terms,
         [(x, int(3))]
@@ -722,8 +722,8 @@ fn paths_detect_compression() {
     ));
 
     let (plain, packed) = (path("plain.txt"), path("packed.gz"));
-    mps::write_path(&problem, &plain).unwrap();
-    mps::write_path(&problem, &packed).unwrap();
+    mps::Writer::write_path(&problem, &plain).unwrap();
+    mps::Writer::write_path(&problem, &packed).unwrap();
     assert!(std::fs::read(&*plain).unwrap().starts_with(b"NAME"));
     assert!(std::fs::read(&*packed).unwrap().starts_with(&[0x1f, 0x8b]));
     assert_eq!(mps::read_path(&plain, AUTO).unwrap(), problem);
@@ -791,7 +791,7 @@ BOUNDS
  BV BND  b
 ENDATA
 ";
-    assert_eq!(mps::write_string(&problem).unwrap(), expected);
+    assert_eq!(mps::Writer::write_string(&problem).unwrap(), expected);
     assert_eq!(auto(expected).unwrap(), problem);
 }
 
@@ -802,7 +802,7 @@ fn unwritable_models() {
         let mut problem = base.clone();
         change(&mut problem);
         let mut out = Vec::new();
-        let result = mps::write_raw(&problem, &mut out);
+        let result = mps::Writer::write_raw(&problem, &mut out);
         assert!(
             matches!(
                 result,
@@ -866,7 +866,10 @@ fn unwritable_models() {
         lower: int(1),
         upper: int(0),
     };
-    assert!(matches!(mps::write_string(&inverted), Err(Error::Scale(_))));
+    assert!(matches!(
+        mps::Writer::write_string(&inverted),
+        Err(Error::Scale(_))
+    ));
 }
 
 #[test]
@@ -885,7 +888,7 @@ fn unwritable_numbers_say_why() {
     let write = |value: Rational| {
         let mut problem = auto(SMALL).unwrap();
         problem.objectives.first_mut().unwrap().offset = value;
-        mps::write_string(&problem)
+        mps::Writer::write_string(&problem)
     };
     let endless = "number without a finite decimal form";
     let range = "number with a decimal exponent out of range";
@@ -1179,7 +1182,7 @@ fn problem(rng: &mut DeterministicRng) -> RawProblem {
 fn property_written_models_read_back_equal() {
     for_each_case(|rng| {
         let problem = problem(rng);
-        let text = mps::write_string(&problem).unwrap();
+        let text = mps::Writer::write_string(&problem).unwrap();
         assert_eq!(read_str(&text, FREE).unwrap(), problem, "{text}");
         assert_eq!(auto(&text).unwrap(), problem, "{text}");
         let packed = gzip(text.as_bytes());
@@ -1190,7 +1193,9 @@ fn property_written_models_read_back_equal() {
 #[test]
 fn property_mutated_text_never_panics() {
     for_each_case(|rng| {
-        let mut bytes = mps::write_string(&problem(rng)).unwrap().into_bytes();
+        let mut bytes = mps::Writer::write_string(&problem(rng))
+            .unwrap()
+            .into_bytes();
         for _ in 0..=rng.next_index(4) {
             let at = rng.next_index(bytes.len());
             bytes[at] = b" \n*'-.eNx0\xff"[rng.next_index(11)];
@@ -1198,10 +1203,10 @@ fn property_mutated_text_never_panics() {
         for options in [FREE, FIXED, AUTO] {
             // Whatever still parses must also survive a round trip.
             if let Ok(parsed) = mps::read_raw(&bytes[..], options)
-                && let Ok(text) = mps::write_string(&parsed)
+                && let Ok(text) = mps::Writer::write_string(&parsed)
             {
                 let again = read_str(&text, FREE).unwrap();
-                assert_eq!(mps::write_string(&again).unwrap(), text);
+                assert_eq!(mps::Writer::write_string(&again).unwrap(), text);
             }
         }
     });

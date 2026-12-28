@@ -1,0 +1,64 @@
+error: struct `TenFieldsEnforced` has 10 fields (limit is 8)
+  --> $DIR/enforce_simplex_crate.rs:8:1
+   |
+LL | / struct TenFieldsEnforced {
+LL | |     f1: u32,
+LL | |     f2: u32,
+LL | |     f3: u32,
+...  |
+LL | |     f10: u32,
+LL | | }
+   | |_^
+   |
+   = help: group related fields into cohesive sub-structs or algebraic enums
+   = note: `#[deny(struct_field_limit)]` on by default
+
+error: struct `RedundantLenEnforced` stores `len: usize` alongside a collection field
+  --> $DIR/enforce_simplex_crate.rs:22:5
+   |
+LL |     len: usize,
+   |     ^^^^^^^^^^
+   |
+   = help: derive lengths from the owning collection instead of caching a separate counter
+   = note: `#[deny(redundant_len_field)]` on by default
+
+error: struct `MixedScratchEnforced` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/enforce_simplex_crate.rs:26:1
+   |
+LL | / struct MixedScratchEnforced<'a> {
+LL | |     model: &'a Model,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+   = note: `#[deny(mixed_scratch_owner)]` on by default
+
+error: `let Ok(...)` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/enforce_simplex_crate.rs:33:16
+   |
+LL |     let a = if let Ok(v) = u32::try_from(x) { v } else { 0 };
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, match explicitly on `Err`, or use a canonical helper in `milp_core::util`
+   = note: `#[deny(swallowed_conversion_error)]` on by default
+
+error: `let Ok(...)` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/enforce_simplex_crate.rs:34:24
+   |
+LL |     let b = if flag && let Ok(v) = u32::try_from(x) { v } else { 0 };
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, match explicitly on `Err`, or use a canonical helper in `milp_core::util`
+
+error: `.ok().unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/enforce_simplex_crate.rs:35:13
+   |
+LL |     let c = u32::try_from(x).ok().unwrap_or(0);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a canonical helper in `milp_core::util`
+
+error: aborting due to 6 previous errors
+

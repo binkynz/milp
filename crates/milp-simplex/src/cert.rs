@@ -1,41 +1,59 @@
-//! Exact residual verification and certificates over 384-bit [`Value`] rationals.
+//! Exact residual verification and certificates over 384-bit [`Value`] rationals with
+//! seamless arbitrary-precision [`milp_exact::Rational`] escalation under `feature = "bigint"`.
 //!
 //! Every certificate type verifies its proof completely in exact arithmetic during
-//! construction, using the model's exact `i64` coefficients and bounds:
+//! construction, using the active model or working view exact `i64` coefficients and
+//! bounds:
 //!
 //! - [`OptimalityCertificate`]: exact primal feasibility, bound-aware dual feasibility,
 //!   and zero duality gap (`c^T x == d(y)`).
 //! - [`FarkasCertificate`]: exact dual ray `y` with `r = -A^T y` proving a strictly
 //!   positive contradiction margin `0 >= margin > 0`.
-//! - [`UnboundedRayCertificate`]: exact feasible base point plus recession direction
-//!   `d` satisfying all unboundedness conditions and strictly improving objective rate.
+//! - [`UnboundedRayCertificate`]: self-contained exact feasible base point plus recession
+//!   direction `d` satisfying all unboundedness conditions and strictly improving objective
+//!   rate.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
+#[cfg(feature = "bigint")]
+mod bigint;
+mod value;
+mod verify;
 
-use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 use milp_exact::value::Value;
 
-use crate::error::Error;
-use crate::model::Model;
-use crate::slot::{Row, Var};
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "canonical certificate scalar exported at cert::CertValue"
+)]
+pub use self::value::CertValue;
+use self::verify::ExactView;
 
-fn exact_err() -> Error {
-    Error::NumericalFailure {
-        stage: "exact_arithmetic",
-    }
+/// Lifts a dense vector of 384-bit [`Value`] scalars into [`CertValue::Small`].
+pub(crate) fn lift_vec<K: milp_core::index::Key>(
+    values: &IndexVec<K, Value>,
+) -> Result<IndexVec<K, CertValue>, Error> {
+    self::value::lift_vec(values)
 }
 
+/// Lifts sparse `(key, Value)` pairs into `(key, CertValue::Small)`.
+pub(crate) fn lift_pairs<K: Copy>(pairs: &[(K, Value)]) -> Vec<(K, CertValue)> {
+    self::value::lift_pairs(pairs)
+}
+use crate::engine::bound::WorkingView;
+use crate::error::{CertFailure, Error};
+use crate::model::Model;
+pub use crate::model::{exact_objective, exact_primal_activity, exact_reduced_cost};
+use crate::slot::{LpCol, LpRow};
+
 /// Exact primal, dual, and duality-gap residual summary for a `(primal, dual)` pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExactResiduals {
     /// Maximum exact bound violation across all variables and rows (`>= 0`).
-    pub max_primal_violation: Value,
+    pub max_primal_violation: CertValue,
     /// Maximum exact sign violation across dual multipliers and reduced costs (`>= 0`).
-    pub max_dual_violation: Value,
+    pub max_dual_violation: CertValue,
     /// Exact minimization-sense gap `primal_obj_min - dual_obj_min`.
-    pub duality_gap: Value,
+    pub duality_gap: CertValue,
 }
 
 impl ExactResiduals {
@@ -58,204 +76,110 @@ impl ExactResiduals {
     }
 }
 
-/// Exact primal row activity `sum_j A[row, j] * x[j]`.
-///
-/// # Errors
-///
-/// Returns [`Error::DimensionMismatch`] on invalid `row` or vector length, or
-/// [`Error::NumericalFailure`] on 384-bit arithmetic overflow.
-pub fn exact_primal_activity(
-    model: &Model,
-    primal: &IndexVec<Var, Value>,
-    row: Row,
-) -> Result<Value, Error> {
-    if primal.len() != model.var_count() {
-        return Err(Error::DimensionMismatch);
-    }
-    let (vars, coeffs) = model.row(row).ok_or(Error::DimensionMismatch)?;
-    let mut acc = Value::ZERO;
-    for (&var, &coeff) in vars.iter().zip(coeffs) {
-        if coeff == 0 {
-            continue;
-        }
-        let x = primal.get(var).ok_or(Error::DimensionMismatch)?;
-        let term = Value::from_i64(coeff)
-            .checked_mul(x)
-            .ok_or_else(exact_err)?;
-        acc = acc.checked_add(&term).ok_or_else(exact_err)?;
-    }
-    Ok(acc)
-}
-
-/// Exact minimization-sense reduced cost `c_min[var] - sum_i A[i, var] * y[i]`.
-///
-/// # Errors
-///
-/// Returns [`Error::DimensionMismatch`] on invalid `var` or vector length, or
-/// [`Error::NumericalFailure`] on 384-bit arithmetic overflow.
-pub fn exact_reduced_cost(
-    model: &Model,
-    dual: &IndexVec<Row, Value>,
-    var: Var,
-) -> Result<Value, Error> {
-    if dual.len() != model.row_count() {
-        return Err(Error::DimensionMismatch);
-    }
-    let c_min = model.min_obj_coeff(var).ok_or(Error::DimensionMismatch)?;
-    let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
-    let mut acc = Value::from_i64(c_min);
-    for (&row, &coeff) in rows.iter().zip(coeffs) {
-        if coeff == 0 {
-            continue;
-        }
-        let y = dual.get(row).ok_or(Error::DimensionMismatch)?;
-        let term = Value::from_i64(coeff)
-            .checked_mul(y)
-            .ok_or_else(exact_err)?;
-        acc = acc.checked_sub(&term).ok_or_else(exact_err)?;
-    }
-    Ok(acc)
-}
-
-/// Exact objective value `obj_offset + sum_j c[j] * x[j]` in the model's original sense.
+/// Computes exact primal violation, dual violation, and minimization-sense duality gap
+/// against `model`, trying fast 384-bit [`Value`] arithmetic first and escalating to
+/// exact [`milp_exact::Rational`] when enabled and needed.
 ///
 /// # Errors
 ///
 /// Returns [`Error::DimensionMismatch`] on length mismatch, or
-/// [`Error::NumericalFailure`] on 384-bit overflow.
-pub fn exact_objective(model: &Model, primal: &IndexVec<Var, Value>) -> Result<Value, Error> {
-    if primal.len() != model.var_count() {
-        return Err(Error::DimensionMismatch);
-    }
-    let mut acc = Value::from_i64(model.obj_offset());
-    for (var, &coeff) in model.obj().iter() {
-        if coeff == 0 {
-            continue;
-        }
-        let x = primal.get(var).ok_or(Error::DimensionMismatch)?;
-        let term = Value::from_i64(coeff)
-            .checked_mul(x)
-            .ok_or_else(exact_err)?;
-        acc = acc.checked_add(&term).ok_or_else(exact_err)?;
-    }
-    Ok(acc)
-}
-
-/// Computes exact primal violation, dual violation, and minimization-sense duality gap.
-///
-/// Nonzero multipliers on unbounded sides contribute their magnitude to `max_dual_violation`
-/// rather than returning an error.
-///
-/// # Errors
-///
-/// Returns [`Error::DimensionMismatch`] on length mismatch, or
-/// [`Error::NumericalFailure`] on 384-bit arithmetic overflow.
+/// [`Error::ExactOverflow`] on 384-bit overflow when `bigint` is disabled.
 pub fn exact_residuals(
     model: &Model,
-    primal: &IndexVec<Var, Value>,
-    dual: &IndexVec<Row, Value>,
+    primal: &IndexVec<LpCol, Value>,
+    dual: &IndexVec<LpRow, Value>,
 ) -> Result<ExactResiduals, Error> {
-    if primal.len() != model.var_count() || dual.len() != model.row_count() {
-        return Err(Error::DimensionMismatch);
-    }
+    exact_residuals_view(WorkingView::from_model(model), primal, dual)
+}
 
-    let mut max_primal_violation = Value::ZERO;
-    for (var, x) in primal.iter() {
-        let interval = model.var_bounds(var).ok_or(Error::DimensionMismatch)?;
-        let violation = interval_violation(x, interval)?;
-        if violation > max_primal_violation {
-            max_primal_violation = violation;
+/// Computes exact residuals for 384-bit vectors against `view`, escalating to exact
+/// `Rational` under `feature = "bigint"` on overflow.
+pub(crate) fn exact_residuals_view(
+    view: WorkingView<'_>,
+    primal: &IndexVec<LpCol, Value>,
+    dual: &IndexVec<LpRow, Value>,
+) -> Result<ExactResiduals, Error> {
+    match ExactView(view).residuals_value(primal, dual) {
+        Ok(res) => Ok(res),
+        #[cfg(feature = "bigint")]
+        Err(Error::ExactOverflow) => {
+            let p_cert = lift_vec(primal)?;
+            let d_cert = lift_vec(dual)?;
+            bigint::exact_residuals_view(view, &p_cert, &d_cert)
         }
+        Err(err) => Err(err),
     }
-    for (row, interval) in model.row_bounds().iter() {
-        let activity = exact_primal_activity(model, primal, row)?;
-        let violation = interval_violation(&activity, interval)?;
-        if violation > max_primal_violation {
-            max_primal_violation = violation;
-        }
-    }
-
-    let mut max_dual_violation = Value::ZERO;
-    let offset_min = model.min_obj_offset().ok_or(Error::InvalidCoefficient)?;
-    let mut dual_obj_min = Value::from_i64(offset_min);
-
-    for (row, y) in dual.iter() {
-        let interval = model.row_bound(row).ok_or(Error::DimensionMismatch)?;
-        if let Some(term) = dual_interval_term(y, interval)? {
-            dual_obj_min = dual_obj_min.checked_add(&term).ok_or_else(exact_err)?;
-        } else {
-            let viol = y.checked_abs().ok_or_else(exact_err)?;
-            if viol > max_dual_violation {
-                max_dual_violation = viol;
-            }
-        }
-    }
-
-    for (var, interval) in model.bounds().iter() {
-        let rc = exact_reduced_cost(model, dual, var)?;
-        if let Some(term) = dual_interval_term(&rc, interval)? {
-            dual_obj_min = dual_obj_min.checked_add(&term).ok_or_else(exact_err)?;
-        } else {
-            let viol = rc.checked_abs().ok_or_else(exact_err)?;
-            if viol > max_dual_violation {
-                max_dual_violation = viol;
-            }
-        }
-    }
-
-    let primal_obj = exact_objective(model, primal)?;
-    let primal_obj_min = match model.sense() {
-        ObjSense::Minimize => primal_obj,
-        ObjSense::Maximize => primal_obj.checked_neg().ok_or_else(exact_err)?,
-    };
-    let duality_gap = primal_obj_min
-        .checked_sub(&dual_obj_min)
-        .ok_or_else(exact_err)?;
-
-    Ok(ExactResiduals {
-        max_primal_violation,
-        max_dual_violation,
-        duality_gap,
-    })
 }
 
 /// Exact proof of global optimality for an `i64` LP model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptimalityCertificate {
-    primal: IndexVec<Var, Value>,
-    dual: IndexVec<Row, Value>,
-    objective: Value,
+    primal: IndexVec<LpCol, CertValue>,
+    dual: IndexVec<LpRow, CertValue>,
+    objective: CertValue,
 }
 
 impl OptimalityCertificate {
-    /// Verifies exact primal feasibility, dual feasibility, and zero duality gap.
+    /// Verifies exact optimality for 384-bit vectors against `model`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
-    /// [`Error::NumericalFailure`].
+    /// [`Error::ExactOverflow`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "preserves public OptimalityCertificate::verify signature"
+    )]
     pub fn verify(
         model: &Model,
-        primal: IndexVec<Var, Value>,
-        dual: IndexVec<Row, Value>,
+        primal: IndexVec<LpCol, Value>,
+        dual: IndexVec<LpRow, Value>,
     ) -> Result<OptimalityCertificate, Error> {
-        let residuals = exact_residuals(model, &primal, &dual)?;
+        Self::verify_view_exact(
+            WorkingView::from_model(model),
+            lift_vec(&primal)?,
+            lift_vec(&dual)?,
+        )
+    }
+
+    /// Verifies exact optimality for [`CertValue`] vectors against `model`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
+    pub fn verify_exact(
+        model: &Model,
+        primal: IndexVec<LpCol, CertValue>,
+        dual: IndexVec<LpRow, CertValue>,
+    ) -> Result<OptimalityCertificate, Error> {
+        Self::verify_view_exact(WorkingView::from_model(model), primal, dual)
+    }
+
+    /// Verifies optimality against the active working bounds of `view`.
+    pub(crate) fn verify_view_exact(
+        view: WorkingView<'_>,
+        primal: IndexVec<LpCol, CertValue>,
+        dual: IndexVec<LpRow, CertValue>,
+    ) -> Result<OptimalityCertificate, Error> {
+        let exact = ExactView(view);
+        let residuals = exact.residuals_exact(&primal, &dual)?;
         if !residuals.is_primal_feasible() {
             return Err(Error::InvalidCertificate {
-                reason: "primal_infeasible",
+                reason: CertFailure::PrimalInfeasible,
             });
         }
         if !residuals.is_dual_feasible() {
             return Err(Error::InvalidCertificate {
-                reason: "dual_infeasible",
+                reason: CertFailure::DualInfeasible,
             });
         }
         if !residuals.duality_gap.is_zero() {
             return Err(Error::InvalidCertificate {
-                reason: "nonzero_duality_gap",
+                reason: CertFailure::NonzeroDualityGap,
             });
         }
-        let objective = exact_objective(model, &primal)?;
+        let objective = exact.objective_exact(&primal)?;
         Ok(OptimalityCertificate {
             primal,
             dual,
@@ -269,15 +193,21 @@ impl OptimalityCertificate {
     ///
     /// Returns [`Error::InvalidCertificate`] or [`Error::DimensionMismatch`] if invalid.
     pub fn reverify(&self, model: &Model) -> Result<(), Error> {
-        let residuals = exact_residuals(model, &self.primal, &self.dual)?;
+        self.reverify_view(WorkingView::from_model(model))
+    }
+
+    /// Re-verifies this certificate against the active working bounds of `view`.
+    pub(crate) fn reverify_view(&self, view: WorkingView<'_>) -> Result<(), Error> {
+        let exact = ExactView(view);
+        let residuals = exact.residuals_exact(&self.primal, &self.dual)?;
         if !residuals.is_optimal() {
             return Err(Error::InvalidCertificate {
-                reason: "optimality_mismatch",
+                reason: CertFailure::OptimalityMismatch,
             });
         }
-        if exact_objective(model, &self.primal)? != self.objective {
+        if exact.objective_exact(&self.primal)? != self.objective {
             return Err(Error::InvalidCertificate {
-                reason: "objective_mismatch",
+                reason: CertFailure::ObjectiveMismatch,
             });
         }
         Ok(())
@@ -285,20 +215,20 @@ impl OptimalityCertificate {
 
     /// Returns the certified exact primal solution vector.
     #[must_use]
-    pub const fn primal(&self) -> &IndexVec<Var, Value> {
+    pub const fn primal(&self) -> &IndexVec<LpCol, CertValue> {
         &self.primal
     }
 
     /// Returns the certified exact dual multiplier vector.
     #[must_use]
-    pub const fn dual(&self) -> &IndexVec<Row, Value> {
+    pub const fn dual(&self) -> &IndexVec<LpRow, CertValue> {
         &self.dual
     }
 
     /// Returns the certified exact objective value in the model's original sense.
     #[must_use]
-    pub const fn objective(&self) -> Value {
-        self.objective
+    pub fn objective(&self) -> CertValue {
+        self.objective.clone()
     }
 }
 
@@ -308,21 +238,44 @@ impl OptimalityCertificate {
 /// `0 = y^T s + r^T x >= margin`. A strictly positive `margin` proves infeasibility.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FarkasCertificate {
-    multipliers: Vec<(Row, Value)>,
-    margin: Value,
+    multipliers: Vec<(LpRow, CertValue)>,
+    margin: CertValue,
 }
 
 impl FarkasCertificate {
-    /// Verifies that sparse dual multipliers `multipliers` yield a strictly positive margin.
+    /// Verifies that sparse 384-bit dual multipliers `multipliers` yield a positive margin.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::DimensionMismatch`] for invalid row keys,
-    /// [`Error::DuplicateEntry`] for repeated rows,
-    /// [`Error::InvalidCertificate`] if sign conditions or `margin > 0` fail, or
-    /// [`Error::NumericalFailure`] on 384-bit overflow.
-    pub fn verify(model: &Model, multipliers: &[(Row, Value)]) -> Result<FarkasCertificate, Error> {
-        let (canonical, margin) = check_farkas(model, multipliers)?;
+    /// Returns [`Error::DimensionMismatch`], [`Error::DuplicateEntry`],
+    /// [`Error::InvalidCertificate`], or [`Error::ExactOverflow`].
+    pub fn verify(
+        model: &Model,
+        multipliers: &[(LpRow, Value)],
+    ) -> Result<FarkasCertificate, Error> {
+        let lifted = lift_pairs(multipliers);
+        Self::verify_view_exact(WorkingView::from_model(model), &lifted)
+    }
+
+    /// Verifies sparse [`CertValue`] dual multipliers against `model`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::DuplicateEntry`],
+    /// [`Error::InvalidCertificate`], or [`Error::ExactOverflow`].
+    pub fn verify_exact(
+        model: &Model,
+        multipliers: &[(LpRow, CertValue)],
+    ) -> Result<FarkasCertificate, Error> {
+        Self::verify_view_exact(WorkingView::from_model(model), multipliers)
+    }
+
+    /// Verifies Farkas multipliers against the active working bounds of `view`.
+    pub(crate) fn verify_view_exact(
+        view: WorkingView<'_>,
+        multipliers: &[(LpRow, CertValue)],
+    ) -> Result<FarkasCertificate, Error> {
+        let (canonical, margin) = ExactView(view).check_farkas_exact(multipliers)?;
         Ok(FarkasCertificate {
             multipliers: canonical,
             margin,
@@ -335,286 +288,166 @@ impl FarkasCertificate {
     ///
     /// Returns [`Error::InvalidCertificate`] if verification fails.
     pub fn reverify(&self, model: &Model) -> Result<(), Error> {
-        let (_, margin) = check_farkas(model, &self.multipliers)?;
+        self.reverify_view(WorkingView::from_model(model))
+    }
+
+    /// Re-verifies this Farkas certificate against the active working bounds of `view`.
+    pub(crate) fn reverify_view(&self, view: WorkingView<'_>) -> Result<(), Error> {
+        let (_, margin) = ExactView(view).check_farkas_exact(&self.multipliers)?;
         if margin != self.margin {
             return Err(Error::InvalidCertificate {
-                reason: "farkas_margin_mismatch",
+                reason: CertFailure::FarkasMarginMismatch,
             });
         }
         Ok(())
     }
 
+    /// Converts this certificate into [`milp_core::proof::Farkas`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidCertificate`] with [`CertFailure::BridgeConversion`] if
+    /// canonical invariants fail.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    pub fn try_into_core_farkas(&self) -> Result<milp_core::proof::Farkas, Error> {
+        use milp_core::coord::OrigRow;
+
+        let converted = self
+            .multipliers
+            .iter()
+            .map(|(row, val)| (OrigRow::new(row.get()), val.to_rational()))
+            .collect();
+        milp_core::proof::Farkas::new(converted).map_err(|_| Error::InvalidCertificate {
+            reason: CertFailure::BridgeConversion,
+        })
+    }
+
     /// Returns the nonzero multipliers in ascending row order.
     #[must_use]
-    pub fn multipliers(&self) -> &[(Row, Value)] {
+    pub fn multipliers(&self) -> &[(LpRow, CertValue)] {
         &self.multipliers
     }
 
     /// Returns the strictly positive exact contradiction margin.
     #[must_use]
-    pub const fn margin(&self) -> Value {
-        self.margin
+    pub fn margin(&self) -> CertValue {
+        self.margin.clone()
     }
 }
 
-fn check_farkas(
-    model: &Model,
-    multipliers: &[(Row, Value)],
-) -> Result<(Vec<(Row, Value)>, Value), Error> {
-    let mut row_map: BTreeMap<Row, Value> = BTreeMap::new();
-    for &(row, value) in multipliers {
-        if row.index() >= model.row_count() {
-            return Err(Error::DimensionMismatch);
-        }
-        if row_map.insert(row, value).is_some() {
-            return Err(Error::DuplicateEntry);
-        }
-    }
-
-    let mut margin = Value::ZERO;
-    let mut canonical: Vec<(Row, Value)> = Vec::new();
-    let mut neg_at_y: BTreeMap<Var, Value> = BTreeMap::new();
-
-    for (row, y) in row_map {
-        if y.is_zero() {
-            continue;
-        }
-        let interval = model.row_bound(row).ok_or(Error::DimensionMismatch)?;
-        let term = dual_interval_term(&y, interval)?.ok_or(Error::InvalidCertificate {
-            reason: "farkas_row_sign",
-        })?;
-        margin = margin.checked_add(&term).ok_or_else(exact_err)?;
-        canonical.push((row, y));
-
-        let (vars, coeffs) = model.row(row).ok_or(Error::DimensionMismatch)?;
-        for (&var, &coeff) in vars.iter().zip(coeffs) {
-            if coeff == 0 {
-                continue;
-            }
-            let contrib = Value::from_i64(coeff)
-                .checked_mul(&y)
-                .ok_or_else(exact_err)?
-                .checked_neg()
-                .ok_or_else(exact_err)?;
-            let entry = neg_at_y.entry(var).or_insert(Value::ZERO);
-            *entry = entry.checked_add(&contrib).ok_or_else(exact_err)?;
-        }
-    }
-
-    for (var, r_j) in neg_at_y {
-        if r_j.is_zero() {
-            continue;
-        }
-        let interval = model.var_bounds(var).ok_or(Error::DimensionMismatch)?;
-        let term = dual_interval_term(&r_j, interval)?.ok_or(Error::InvalidCertificate {
-            reason: "farkas_var_sign",
-        })?;
-        margin = margin.checked_add(&term).ok_or_else(exact_err)?;
-    }
-
-    if margin <= Value::ZERO {
-        return Err(Error::InvalidCertificate {
-            reason: "farkas_nonpositive_margin",
-        });
-    }
-    Ok((canonical, margin))
-}
-
-/// Exact proof that an `i64` LP model is unbounded in its optimization direction.
+/// Self-contained exact proof that an `i64` LP model is unbounded in its optimization direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnboundedRayCertificate {
-    direction: Vec<(Var, Value)>,
-    obj_rate: Value,
+    base_primal: IndexVec<LpCol, CertValue>,
+    direction: Vec<(LpCol, CertValue)>,
+    obj_rate: CertValue,
 }
 
 impl UnboundedRayCertificate {
-    /// Verifies that `base_primal` is feasible and `direction` is an improving recession ray.
+    /// Verifies that 384-bit `base_primal` is feasible and `direction` is an improving ray.
     ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`], [`Error::DuplicateEntry`],
-    /// [`Error::InvalidCertificate`], or [`Error::NumericalFailure`].
+    /// [`Error::InvalidCertificate`], or [`Error::ExactOverflow`].
     pub fn verify(
         model: &Model,
-        base_primal: &IndexVec<Var, Value>,
-        direction: &[(Var, Value)],
+        base_primal: &IndexVec<LpCol, Value>,
+        direction: &[(LpCol, Value)],
     ) -> Result<UnboundedRayCertificate, Error> {
-        let (canonical, obj_rate) = check_unbounded_ray(model, base_primal, direction)?;
+        let base = lift_vec(base_primal)?;
+        let dir = lift_pairs(direction);
+        Self::verify_view_exact(WorkingView::from_model(model), &base, &dir)
+    }
+
+    /// Verifies [`CertValue`] base point and recession direction against `model`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::DuplicateEntry`],
+    /// [`Error::InvalidCertificate`], or [`Error::ExactOverflow`].
+    pub fn verify_exact(
+        model: &Model,
+        base_primal: &IndexVec<LpCol, CertValue>,
+        direction: &[(LpCol, CertValue)],
+    ) -> Result<UnboundedRayCertificate, Error> {
+        Self::verify_view_exact(WorkingView::from_model(model), base_primal, direction)
+    }
+
+    /// Verifies a feasible base point and improving ray against the active working view.
+    pub(crate) fn verify_view_exact(
+        view: WorkingView<'_>,
+        base_primal: &IndexVec<LpCol, CertValue>,
+        direction: &[(LpCol, CertValue)],
+    ) -> Result<UnboundedRayCertificate, Error> {
+        let (canonical, obj_rate) =
+            ExactView(view).check_unbounded_exact(base_primal, direction)?;
         Ok(UnboundedRayCertificate {
+            base_primal: base_primal.clone(),
             direction: canonical,
             obj_rate,
         })
     }
 
-    /// Re-verifies this ray certificate against `model` and `base_primal`.
+    /// Re-verifies both the stored base point and recession direction against `model`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidCertificate`] if verification fails.
-    pub fn reverify(&self, model: &Model, base_primal: &IndexVec<Var, Value>) -> Result<(), Error> {
-        let (_, obj_rate) = check_unbounded_ray(model, base_primal, &self.direction)?;
+    pub fn reverify(&self, model: &Model) -> Result<(), Error> {
+        self.reverify_view(WorkingView::from_model(model))
+    }
+
+    /// Re-verifies both the stored base point and recession direction against `view`.
+    pub(crate) fn reverify_view(&self, view: WorkingView<'_>) -> Result<(), Error> {
+        let (_, obj_rate) =
+            ExactView(view).check_unbounded_exact(&self.base_primal, &self.direction)?;
         if obj_rate != self.obj_rate {
             return Err(Error::InvalidCertificate {
-                reason: "ray_rate_mismatch",
+                reason: CertFailure::RayRateMismatch,
             });
         }
         Ok(())
     }
 
+    /// Converts the recession direction into [`milp_core::proof::Ray`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidCertificate`] with [`CertFailure::BridgeConversion`] if
+    /// canonical invariants fail.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    pub fn try_into_core_ray(&self) -> Result<milp_core::proof::Ray, Error> {
+        use milp_core::coord::OrigCol;
+
+        let converted = self
+            .direction
+            .iter()
+            .map(|(col, val)| (OrigCol::new(col.get()), val.to_rational()))
+            .collect();
+        milp_core::proof::Ray::new(converted).map_err(|_| Error::InvalidCertificate {
+            reason: CertFailure::BridgeConversion,
+        })
+    }
+
+    /// Returns the stored exact feasible base point.
+    #[must_use]
+    pub const fn base_primal(&self) -> &IndexVec<LpCol, CertValue> {
+        &self.base_primal
+    }
+
     /// Returns the nonzero ray components in ascending variable order.
     #[must_use]
-    pub fn direction(&self) -> &[(Var, Value)] {
+    pub fn direction(&self) -> &[(LpCol, CertValue)] {
         &self.direction
     }
 
     /// Returns the objective slope along the ray in the model's original sense.
     #[must_use]
-    pub const fn obj_rate(&self) -> Value {
-        self.obj_rate
-    }
-}
-
-fn check_unbounded_ray(
-    model: &Model,
-    base_primal: &IndexVec<Var, Value>,
-    direction: &[(Var, Value)],
-) -> Result<(Vec<(Var, Value)>, Value), Error> {
-    if base_primal.len() != model.var_count() {
-        return Err(Error::DimensionMismatch);
-    }
-    for (var, x) in base_primal.iter() {
-        let interval = model.var_bounds(var).ok_or(Error::DimensionMismatch)?;
-        if !interval_violation(x, interval)?.is_zero() {
-            return Err(Error::InvalidCertificate {
-                reason: "ray_base_var_infeasible",
-            });
-        }
-    }
-    for (row, interval) in model.row_bounds().iter() {
-        let activity = exact_primal_activity(model, base_primal, row)?;
-        if !interval_violation(&activity, interval)?.is_zero() {
-            return Err(Error::InvalidCertificate {
-                reason: "ray_base_row_infeasible",
-            });
-        }
-    }
-
-    let mut dir_map: BTreeMap<Var, Value> = BTreeMap::new();
-    for &(var, value) in direction {
-        if var.index() >= model.var_count() {
-            return Err(Error::DimensionMismatch);
-        }
-        if dir_map.insert(var, value).is_some() {
-            return Err(Error::DuplicateEntry);
-        }
-    }
-
-    let mut canonical: Vec<(Var, Value)> = Vec::new();
-    let mut row_dirs: BTreeMap<Row, Value> = BTreeMap::new();
-    let mut obj_rate = Value::ZERO;
-
-    for (var, d) in dir_map {
-        if d.is_zero() {
-            continue;
-        }
-        let interval = model.var_bounds(var).ok_or(Error::DimensionMismatch)?;
-        check_recession_side(&d, interval)?;
-        canonical.push((var, d));
-
-        let raw_c = model.obj_coeff(var).ok_or(Error::DimensionMismatch)?;
-        let term = Value::from_i64(raw_c)
-            .checked_mul(&d)
-            .ok_or_else(exact_err)?;
-        obj_rate = obj_rate.checked_add(&term).ok_or_else(exact_err)?;
-
-        let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
-        for (&row, &coeff) in rows.iter().zip(coeffs) {
-            if coeff == 0 {
-                continue;
-            }
-            let contrib = Value::from_i64(coeff)
-                .checked_mul(&d)
-                .ok_or_else(exact_err)?;
-            let entry = row_dirs.entry(row).or_insert(Value::ZERO);
-            *entry = entry.checked_add(&contrib).ok_or_else(exact_err)?;
-        }
-    }
-
-    if canonical.is_empty() {
-        return Err(Error::InvalidCertificate {
-            reason: "ray_zero_direction",
-        });
-    }
-
-    for (row, ad) in row_dirs {
-        if ad.is_zero() {
-            continue;
-        }
-        let interval = model.row_bound(row).ok_or(Error::DimensionMismatch)?;
-        check_recession_side(&ad, interval)?;
-    }
-
-    let is_improving = match model.sense() {
-        ObjSense::Minimize => obj_rate < Value::ZERO,
-        ObjSense::Maximize => obj_rate > Value::ZERO,
-    };
-    if !is_improving {
-        return Err(Error::InvalidCertificate {
-            reason: "ray_not_improving",
-        });
-    }
-
-    Ok((canonical, obj_rate))
-}
-
-fn check_recession_side(dir: &Value, interval: &Interval<i64>) -> Result<(), Error> {
-    if dir > &Value::ZERO && interval.upper().is_finite() {
-        return Err(Error::InvalidCertificate {
-            reason: "ray_blocked_upper",
-        });
-    }
-    if dir < &Value::ZERO && interval.lower().is_finite() {
-        return Err(Error::InvalidCertificate {
-            reason: "ray_blocked_lower",
-        });
-    }
-    Ok(())
-}
-
-fn interval_violation(value: &Value, interval: &Interval<i64>) -> Result<Value, Error> {
-    if let Endpoint::Finite(lo) = *interval.lower() {
-        let lo_val = Value::from_i64(lo);
-        if value < &lo_val {
-            return lo_val.checked_sub(value).ok_or_else(exact_err);
-        }
-    }
-    if let Endpoint::Finite(hi) = *interval.upper() {
-        let hi_val = Value::from_i64(hi);
-        if value > &hi_val {
-            return value.checked_sub(&hi_val).ok_or_else(exact_err);
-        }
-    }
-    Ok(Value::ZERO)
-}
-
-/// Computes `min_{x in interval} coef * x`, or `None` when the required side is unbounded.
-fn dual_interval_term(coef: &Value, interval: &Interval<i64>) -> Result<Option<Value>, Error> {
-    match coef.cmp(&Value::ZERO) {
-        Ordering::Equal => Ok(Some(Value::ZERO)),
-        Ordering::Greater => match *interval.lower() {
-            Endpoint::Finite(lo) => Ok(Some(
-                coef.checked_mul(&Value::from_i64(lo))
-                    .ok_or_else(exact_err)?,
-            )),
-            Endpoint::Unbounded => Ok(None),
-        },
-        Ordering::Less => match *interval.upper() {
-            Endpoint::Finite(hi) => Ok(Some(
-                coef.checked_mul(&Value::from_i64(hi))
-                    .ok_or_else(exact_err)?,
-            )),
-            Endpoint::Unbounded => Ok(None),
-        },
+    pub fn obj_rate(&self) -> CertValue {
+        self.obj_rate.clone()
     }
 }
 

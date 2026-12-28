@@ -2,11 +2,12 @@ use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
+use proptest::prelude::*;
 
-use super::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
-use crate::error::Error;
+use super::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate, exact_residuals};
+use crate::error::{CertFailure, Error};
 use crate::model::Model;
-use crate::slot::Row;
+use crate::slot::{LpCol, LpRow};
 
 #[test]
 fn dyadic_conversion_is_exact_for_powers_and_halves() {
@@ -22,7 +23,6 @@ fn dyadic_conversion_is_exact_for_powers_and_halves() {
 
 #[test]
 fn optimality_certificate_minimize_and_maximize() {
-    // min x0 + 2 x1 s.t. x0 + x1 >= 3, x0 >= 0, x1 >= 0 -> x* = (3, 0), y* = 1, obj = 3.
     let mut builder = Model::builder().with_sense(ObjSense::Minimize);
     let x0 = builder
         .add_var(
@@ -54,17 +54,15 @@ fn optimality_certificate_minimize_and_maximize() {
     assert_eq!(cert.objective(), Value::from_i64(3));
     cert.reverify(&model).expect("reverify");
 
-    // Wrong dual sign fails certification.
     let mut bad_dual = IndexVec::new();
     bad_dual.push(Value::from_i64(-1)).expect("y0");
     assert_eq!(
         OptimalityCertificate::verify(&model, primal, bad_dual),
         Err(Error::InvalidCertificate {
-            reason: "dual_infeasible"
+            reason: CertFailure::DualInfeasible,
         })
     );
 
-    // Maximize twin: max -x0 - 2 x1 s.t. x0 + x1 >= 3, x >= 0 -> obj = -3.
     let mut max_b = Model::builder().with_sense(ObjSense::Maximize);
     let mx0 = max_b
         .add_var(
@@ -95,7 +93,6 @@ fn optimality_certificate_minimize_and_maximize() {
 
 #[test]
 fn farkas_certificate_proves_infeasibility_and_rejects_bad_rays() {
-    // x0 >= 0, x1 >= 0, x0 + x1 <= 1, x0 + x1 >= 3 (infeasible).
     let mut builder = Model::builder();
     let x0 = builder
         .add_var(
@@ -123,7 +120,6 @@ fn farkas_certificate_proves_infeasibility_and_rejects_bad_rays() {
         .expect("r1");
     let model = builder.build().expect("model");
 
-    // y = (-1, 1) -> margin = (-1)*1 + 1*3 = 2 > 0, r = 0.
     let cert = FarkasCertificate::verify(
         &model,
         &[(r0, Value::from_i64(-1)), (r1, Value::from_i64(1))],
@@ -132,18 +128,22 @@ fn farkas_certificate_proves_infeasibility_and_rejects_bad_rays() {
     assert_eq!(cert.margin(), Value::from_i64(2));
     cert.reverify(&model).expect("reverify");
 
-    // Flipped sign violates row bound finiteness.
     assert_eq!(
-        FarkasCertificate::verify(&model, &[(Row::new(0), Value::from_i64(1))]),
+        FarkasCertificate::verify(&model, &[(LpRow::new(0), Value::from_i64(1))]),
         Err(Error::InvalidCertificate {
-            reason: "farkas_row_sign"
+            reason: CertFailure::FarkasRowSign,
         })
     );
+
+    #[cfg(feature = "bigint")]
+    {
+        let core_farkas = cert.try_into_core_farkas().expect("bridge");
+        assert_eq!(core_farkas.multipliers().len(), 2);
+    }
 }
 
 #[test]
-fn unbounded_ray_certificate_verifies_improving_recession() {
-    // min -x0 + x1 s.t. x0 - x1 >= 0, x0 >= 0, x1 >= 0 -> ray (1, 0), rate = -1.
+fn unbounded_ray_certificate_is_self_contained_and_reverifiable() {
     let mut builder = Model::builder().with_sense(ObjSense::Minimize);
     let x0 = builder
         .add_var(
@@ -171,13 +171,52 @@ fn unbounded_ray_certificate_verifies_improving_recession() {
 
     let cert = UnboundedRayCertificate::verify(&model, &base, &[(x0, Value::ONE)]).expect("ray");
     assert_eq!(cert.obj_rate(), Value::from_i64(-1));
-    cert.reverify(&model, &base).expect("reverify");
+    assert!(
+        cert.base_primal()
+            .iter()
+            .zip(base.iter())
+            .all(|((_, a), (_, b))| a == b)
+    );
+    cert.reverify(&model).expect("reverify");
 
-    // Blocked direction (0, 1) violates row 0 lower bound.
     assert_eq!(
         UnboundedRayCertificate::verify(&model, &base, &[(x1, Value::ONE)]),
         Err(Error::InvalidCertificate {
-            reason: "ray_blocked_lower"
+            reason: CertFailure::RayBlockedLower,
         })
     );
+
+    #[cfg(feature = "bigint")]
+    {
+        let core_ray = cert.try_into_core_ray().expect("bridge");
+        assert_eq!(core_ray.entries().len(), 1);
+    }
+}
+
+proptest! {
+    #[test]
+    fn exact_optimality_cert_holds_for_box_lps(
+        costs in prop::collection::vec(-10_i64..=10, 1..6),
+        los in prop::collection::vec(-5_i64..=5, 6),
+        spans in prop::collection::vec(0_i64..=5, 6),
+    ) {
+        let mut builder = Model::builder().with_sense(ObjSense::Minimize);
+        let mut primal: IndexVec<LpCol, Value> = IndexVec::new();
+        for (idx, &cost) in costs.iter().enumerate() {
+            let lo = los.get(idx).copied().unwrap_or(0);
+            let span = spans.get(idx).copied().unwrap_or(0);
+            let hi = lo + span;
+            let interval =
+                Interval::new(Endpoint::Finite(lo), Endpoint::Finite(hi)).expect("interval");
+            let _ = builder.add_var(interval, cost).expect("var");
+            let opt_x = if cost >= 0 { lo } else { hi };
+            let _ = primal.push(Value::from_i64(opt_x)).expect("x");
+        }
+        let model = builder.build().expect("model");
+        let dual: IndexVec<LpRow, Value> = IndexVec::new();
+        let residuals = exact_residuals(&model, &primal, &dual).expect("residuals");
+        prop_assert!(residuals.is_optimal());
+        let cert = OptimalityCertificate::verify(&model, primal, dual).expect("cert");
+        cert.reverify(&model).expect("reverify");
+    }
 }

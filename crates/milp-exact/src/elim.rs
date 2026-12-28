@@ -188,9 +188,9 @@ pub fn solve_sparse<T: ExactScalar>(
         });
     }
 
-    let mut tableau = Tableau::from_sparse(rows, rhs)?;
+    let mut tableau = Tableau::from_sparse(rows, rhs, &mut on_op)?;
     for _ in 0..dim {
-        match tableau.select_pivot(options.search_limit)? {
+        match tableau.select_pivot(options.search_limit, &mut on_op)? {
             PivotChoice::RowSingleton(row) => {
                 tableau.eliminate_row_singleton(row, &mut on_op)?;
             }
@@ -250,20 +250,12 @@ struct Tableau<T> {
 }
 
 impl<T: ExactScalar> Tableau<T> {
-    fn from_sparse(rows: &[Vec<(ColIdx, T)>], rhs: &[T]) -> Result<Self, Error> {
-        let dim = rows.len();
-        Ok(Self {
-            matrix: PeerMatrix::from_sparse(rows)?,
-            rhs: rhs.to_vec(),
-            pivots: Vec::with_capacity(dim),
-            fill: FillStats::default(),
-            ops: 0,
-            singleton_pivots: 0,
-        })
-    }
-
-    fn charge(&mut self, cost: u64, on_op: &mut impl FnMut(u64) -> bool) -> Result<(), Error> {
-        self.ops = self.ops.saturating_add(cost);
+    fn charge_ops(
+        ops: &mut u64,
+        cost: u64,
+        on_op: &mut impl FnMut(u64) -> bool,
+    ) -> Result<(), Error> {
+        *ops = ops.saturating_add(cost);
         if on_op(cost) {
             Ok(())
         } else {
@@ -271,7 +263,33 @@ impl<T: ExactScalar> Tableau<T> {
         }
     }
 
-    fn select_pivot(&mut self, search_limit: usize) -> Result<PivotChoice, Error> {
+    fn from_sparse(
+        rows: &[Vec<(ColIdx, T)>],
+        rhs: &[T],
+        on_op: &mut impl FnMut(u64) -> bool,
+    ) -> Result<Self, Error> {
+        let dim = rows.len();
+        let mut ops = 0_u64;
+        let matrix = PeerMatrix::from_sparse(rows, |cost| Self::charge_ops(&mut ops, cost, on_op))?;
+        Ok(Self {
+            matrix,
+            rhs: rhs.to_vec(),
+            pivots: Vec::with_capacity(dim),
+            fill: FillStats::default(),
+            ops,
+            singleton_pivots: 0,
+        })
+    }
+
+    fn charge(&mut self, cost: u64, on_op: &mut impl FnMut(u64) -> bool) -> Result<(), Error> {
+        Self::charge_ops(&mut self.ops, cost, on_op)
+    }
+
+    fn select_pivot(
+        &mut self,
+        search_limit: usize,
+        on_op: &mut impl FnMut(u64) -> bool,
+    ) -> Result<PivotChoice, Error> {
         let (min_row_deg, min_row) = self.matrix.row_buckets.peek_min().ok_or(Error::Singular)?;
         let (min_col_deg, min_col) = self.matrix.col_buckets.peek_min().ok_or(Error::Singular)?;
         if min_row_deg == 0 || min_col_deg == 0 {
@@ -294,6 +312,7 @@ impl<T: ExactScalar> Tableau<T> {
             let row = RowIdx::new(r_raw);
             let entries = self.matrix.rows.get(r_raw).ok_or(Error::Singular)?;
             for entry in entries {
+                Self::charge_ops(&mut self.ops, 1, on_op)?;
                 let c_deg = self
                     .matrix
                     .col_buckets
@@ -319,6 +338,7 @@ impl<T: ExactScalar> Tableau<T> {
             let col = ColIdx::new(c_raw);
             let entries = self.matrix.cols.get(c_raw).ok_or(Error::Singular)?;
             for entry in entries {
+                Self::charge_ops(&mut self.ops, 1, on_op)?;
                 let r_deg = self
                     .matrix
                     .row_buckets
@@ -366,6 +386,8 @@ impl<T: ExactScalar> Tableau<T> {
         self.matrix.col_buckets.remove(col.get());
         let dependents = mem::take(self.matrix.cols.get_mut(col.get()).ok_or(Error::Singular)?);
         let base_words = inv.word_count().saturating_add(rhs_pivot.word_count());
+        // Charge isolated row singletons even when no off-diagonal dependent rows exist.
+        self.charge(base_words, on_op)?;
 
         for dep in dependents {
             if dep.row == row {

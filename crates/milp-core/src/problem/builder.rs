@@ -44,7 +44,7 @@ impl Builder {
     pub fn add_col(&mut self, column: Column) -> Result<OrigCol, Error> {
         let (lower, upper) = (column.bounds.lower(), column.bounds.upper());
         for value in [lower, upper].into_iter().filter_map(Endpoint::as_finite) {
-            check_bound(&column.name, *value)?;
+            Self::check_bound(&column.name, *value)?;
         }
         if column.kind == VarKind::Binary
             && !(lower.as_finite().is_some_and(|&lower| lower >= 0)
@@ -68,11 +68,11 @@ impl Builder {
     pub fn add_row(&mut self, mut row: Constraint) -> Result<OrigRow, Error> {
         match row.kind {
             ConstraintKind::Le(rhs) | ConstraintKind::Eq(rhs) | ConstraintKind::Ge(rhs) => {
-                check_bound(&row.name, rhs)?;
+                Self::check_bound(&row.name, rhs)?;
             }
             ConstraintKind::Range { lower, upper } => {
-                check_bound(&row.name, lower)?;
-                check_bound(&row.name, upper)?;
+                Self::check_bound(&row.name, lower)?;
+                Self::check_bound(&row.name, upper)?;
                 if lower > upper {
                     return Err(Error::InvertedRange {
                         name: row.name,
@@ -172,14 +172,13 @@ impl Builder {
             })
             .collect()
     }
-}
-
-fn check_bound(name: &str, value: i64) -> Result<(), Error> {
-    if value.unsigned_abs() > BOUND_LIMIT.unsigned_abs() {
-        return Err(Error::BoundLimit {
-            name: name.to_owned(),
-            value,
-        });
+    fn check_bound(name: &str, value: i64) -> Result<(), Error> {
+        if value.unsigned_abs() > BOUND_LIMIT.unsigned_abs() {
+            return Err(Error::BoundLimit {
+                name: name.to_owned(),
+                value,
+            });
+        }
+        Ok(())
     }
-    Ok(())
 }

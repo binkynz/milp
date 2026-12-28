@@ -1,5 +1,5 @@
 error: struct `BadModelBorrow` mixes 2 scratch fields with domain/model state or borrows
-  --> $DIR/mixed_scratch_owner.rs:17:1
+  --> $DIR/mixed_scratch_owner.rs:46:1
    |
 LL | / struct BadModelBorrow<'a> {
 LL | |     model: &'a Model,
@@ -12,7 +12,7 @@ LL | | }
    = note: `#[deny(mixed_scratch_owner)]` on by default
 
 error: struct `BadCoreMutBorrow` mixes 2 scratch fields with domain/model state or borrows
-  --> $DIR/mixed_scratch_owner.rs:23:1
+  --> $DIR/mixed_scratch_owner.rs:52:1
    |
 LL | / struct BadCoreMutBorrow<'a> {
 LL | |     core: &'a mut SimplexCore,
@@ -23,8 +23,56 @@ LL | | }
    |
    = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
 
+error: struct `BadWorkingViewBorrow` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:58:1
+   |
+LL | / struct BadWorkingViewBorrow<'a> {
+LL | |     view: &'a WorkingView,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadScaledLpBorrow` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:64:1
+   |
+LL | / struct BadScaledLpBorrow<'a> {
+LL | |     lp: &'a ScaledLp,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadScalingBorrow` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:70:1
+   |
+LL | / struct BadScalingBorrow<'a> {
+LL | |     scaling: &'a Scaling,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadStandardFormBorrow` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:76:1
+   |
+LL | / struct BadStandardFormBorrow<'a> {
+LL | |     form: &'a StandardForm,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
 error: struct `BadOwnedState` mixes 2 scratch fields with domain/model state or borrows
-  --> $DIR/mixed_scratch_owner.rs:29:1
+  --> $DIR/mixed_scratch_owner.rs:82:1
    |
 LL | / struct BadOwnedState {
 LL | |     fact: Factorization,
@@ -36,7 +84,7 @@ LL | | }
    = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
 
 error: struct `BadWithState` mixes 2 scratch fields with domain/model state or borrows
-  --> $DIR/mixed_scratch_owner.rs:35:1
+  --> $DIR/mixed_scratch_owner.rs:88:1
    |
 LL | / struct BadWithState {
 LL | |     state: State,
@@ -48,7 +96,7 @@ LL | | }
    = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
 
 error: struct `BadWithNormalFactor` mixes 2 scratch fields with domain/model state or borrows
-  --> $DIR/mixed_scratch_owner.rs:41:1
+  --> $DIR/mixed_scratch_owner.rs:94:1
    |
 LL | / struct BadWithNormalFactor {
 LL | |     normal: NormalFactor,
@@ -59,5 +107,87 @@ LL | | }
    |
    = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
 
-error: aborting due to 5 previous errors
+error: struct `BadWithBasis` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:100:1
+   |
+LL | / struct BadWithBasis {
+LL | |     basis: Basis,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadWithIterate` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:106:1
+   |
+LL | / struct BadWithIterate {
+LL | |     iterate: Iterate,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadWithPartition` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:112:1
+   |
+LL | / struct BadWithPartition {
+LL | |     partition: Partition,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadCtxWrapper` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:118:1
+   |
+LL | / struct BadCtxWrapper<'a> {
+LL | |     scaling: &'a Scaling,
+LL | |     ctx: DualCtx,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadOptionBoxCtx` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:123:1
+   |
+LL | / struct BadOptionBoxCtx {
+LL | |     basis: Basis,
+LL | |     ctx: Option<Box<DualCtx>>,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadCombinedCtx` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:128:1
+   |
+LL | / struct BadCombinedCtx<'a> {
+LL | |     view: &'a WorkingView,
+LL | |     ctx: OneScratchCtx,
+LL | |     extra: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: struct `BadInnerOwner` mixes 2 scratch fields with domain/model state or borrows
+  --> $DIR/mixed_scratch_owner.rs:134:1
+   |
+LL | / struct BadInnerOwner<'a> {
+LL | |     owner: InnerOwner<'a>,
+LL | |     a: Scattered,
+LL | |     b: BitSet,
+LL | | }
+   | |_^
+   |
+   = help: move reusable scratch buffers into a dedicated scratch struct separate from model or solver state
+
+error: aborting due to 16 previous errors
 

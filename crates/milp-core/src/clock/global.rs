@@ -227,6 +227,12 @@ impl DetClock {
         self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 
+    /// Returns the cooperative [`CancelToken`] attached to this clock, if any.
+    #[must_use]
+    pub fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel.as_ref()
+    }
+
     /// Drains pending work into a [`ClockDelta`] for merging into [`GlobalClock`].
     pub fn take_delta(&mut self) -> ClockDelta {
         self.stack.take_delta(self.worker)

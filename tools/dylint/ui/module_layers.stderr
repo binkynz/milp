@@ -1,0 +1,243 @@
+error: module `policy` (layer 0) must not import from `lp` (layer 1)
+  --> $DIR/module_layers.rs:8:9
+   |
+LL |         use crate::engine::lp::Lp;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+   = note: `#[deny(module_layers)]` on by default
+
+error: module `policy` (layer 0) must not import from `domain` (layer 2)
+  --> $DIR/module_layers.rs:9:9
+   |
+LL |         use crate::engine::domain::Domain;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `policy` (layer 0) must not import from `cuts` (layer 3)
+  --> $DIR/module_layers.rs:10:9
+   |
+LL |         use crate::engine::cuts::Cut;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `policy` (layer 0) must not import from `search` (layer 4)
+  --> $DIR/module_layers.rs:11:9
+   |
+LL |         use crate::engine::search::Search;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `policy` (layer 0) must not import from `api` (layer 5)
+  --> $DIR/module_layers.rs:12:9
+   |
+LL |         use crate::api::Api;
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `lp` (layer 1) must not import from `domain` (layer 2)
+  --> $DIR/module_layers.rs:19:9
+   |
+LL |         use crate::engine::domain::Domain;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `lp` (layer 1) must not import from `presolve` (layer 3)
+  --> $DIR/module_layers.rs:20:9
+   |
+LL |         use crate::engine::presolve::Presolve;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `lp` (layer 1) must not import from `search` (layer 4)
+  --> $DIR/module_layers.rs:21:9
+   |
+LL |         use crate::engine::search::Search;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `lp` (layer 1) must not import from `api` (layer 5)
+  --> $DIR/module_layers.rs:22:9
+   |
+LL |         use crate::api::Api;
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `domain` (layer 2) must not import from `cuts` (layer 3)
+  --> $DIR/module_layers.rs:30:9
+   |
+LL |         use crate::engine::cuts::Cut;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `domain` (layer 2) must not import from `search` (layer 4)
+  --> $DIR/module_layers.rs:31:9
+   |
+LL |         use crate::engine::search::Search;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `domain` (layer 2) must not import from `api` (layer 5)
+  --> $DIR/module_layers.rs:32:9
+   |
+LL |         use crate::api::Api;
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `presolve` (layer 3) must not import from `cuts` (layer 3)
+  --> $DIR/module_layers.rs:45:9
+   |
+LL |         use crate::engine::cuts::Cut;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `presolve` (layer 3) must not import from `heur` (layer 3)
+  --> $DIR/module_layers.rs:46:9
+   |
+LL |         use super::heur::Heur;
+   |         ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `presolve` (layer 3) must not import from `sym` (layer 3)
+  --> $DIR/module_layers.rs:47:9
+   |
+LL |         use crate::engine::{lp::Lp as LpAlias, sym::Sym};
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `presolve` (layer 3) must not import from `cert` (layer 3)
+  --> $DIR/module_layers.rs:48:9
+   |
+LL |         use crate::engine::cert::Cert;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `presolve` (layer 3) must not import from `search` (layer 4)
+  --> $DIR/module_layers.rs:49:9
+   |
+LL |         use crate::engine::search::Search;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `presolve` (layer 3) must not import from `api` (layer 5)
+  --> $DIR/module_layers.rs:50:9
+   |
+LL |         use crate::api::Api;
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `cuts` (layer 3) must not import from `presolve` (layer 3)
+  --> $DIR/module_layers.rs:69:9
+   |
+LL |         use crate::engine::presolve::Presolve;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `cuts` (layer 3) must not import from `heur` (layer 3)
+  --> $DIR/module_layers.rs:70:9
+   |
+LL |         use crate::engine::heur::Heur;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `heur` (layer 3) must not reference `cuts` (layer 3)
+  --> $DIR/module_layers.rs:81:18
+   |
+LL |             cut: crate::engine::cuts::Cut,
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `heur` (layer 3) must not reference `cuts` (layer 3)
+  --> $DIR/module_layers.rs:84:14
+   |
+LL |         impl crate::engine::cuts::Separate for Heur {}
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `heur` (layer 3) must not reference `cuts` (layer 3)
+  --> $DIR/module_layers.rs:87:13
+   |
+LL |             crate::engine::cuts::run();
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `heur` (layer 3) must not reference `cuts` (layer 3)
+  --> $DIR/module_layers.rs:88:13
+   |
+LL |             super::cuts::run();
+   |             ^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `heur` (layer 3) must not reference `cuts` (layer 3)
+  --> $DIR/module_layers.rs:92:44
+   |
+LL |             let crate::engine::cuts::Cut = crate::engine::cuts::Cut::new();
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `heur` (layer 3) must not reference `cuts` (layer 3)
+  --> $DIR/module_layers.rs:92:17
+   |
+LL |             let crate::engine::cuts::Cut = crate::engine::cuts::Cut::new();
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `heur` (layer 3) must not reference `api` (layer 5)
+  --> $DIR/module_layers.rs:95:30
+   |
+LL |         fn inline_upward(_: &crate::api::Api) {}
+   |                              ^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: module `search` (layer 4) must not import from `api` (layer 5)
+  --> $DIR/module_layers.rs:127:9
+   |
+LL |         use crate::api::Api;
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: unclassified module `rogue_engine` in crate `milp` has no entry in `MODULE_LAYERS`
+  --> $DIR/module_layers.rs:130:13
+   |
+LL |     pub mod rogue_engine {}
+   |             ^^^^^^^^^^^^
+   |
+   = help: add `rogue_engine` to the layer table: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: unclassified module `rogue_root` in crate `milp` has no entry in `MODULE_LAYERS`
+  --> $DIR/module_layers.rs:147:5
+   |
+LL | mod rogue_root {}
+   |     ^^^^^^^^^^
+   |
+   = help: add `rogue_root` to the layer table: policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)
+
+error: aborting due to 30 previous errors
+

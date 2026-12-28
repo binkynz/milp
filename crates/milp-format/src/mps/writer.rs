@@ -82,15 +82,16 @@ impl Matrix {
     }
 }
 
-/// Text produced so far.
-pub(super) struct Writer {
+/// Canonical free-format MPS writer.
+#[derive(Debug)]
+pub struct Writer {
     out: Vec<u8>,
 }
 
 impl Writer {
     /// Renders a whole model, so an unsupported one produces no partial output.
     pub(super) fn render(problem: &RawProblem) -> Result<Vec<u8>, Error> {
-        check_model(problem)?;
+        Self::check_model(problem)?;
         let objective = problem.objectives.first();
         let lines: Vec<Line<'_>> = objective
             .map(Line::objective)
@@ -153,7 +154,7 @@ impl Writer {
             let mut empty = true;
             for (&row, value) in matrix.0.get(col).into_iter().flatten() {
                 if let (Some(line), false) = (lines.get(row), value.is_zero()) {
-                    let value = decimal(value)?;
+                    let value = Self::decimal(value)?;
                     self.line(format_args!("    {}  {}  {value}", column.name, line.name))?;
                     empty = false;
                 }
@@ -161,7 +162,7 @@ impl Writer {
             if empty {
                 let line = lines
                     .first()
-                    .ok_or_else(|| unsupported("columns without a row or objective"))?;
+                    .ok_or_else(|| Self::unsupported("columns without a row or objective"))?;
                 self.line(format_args!("    {}  {}  0", column.name, line.name))?;
             }
         }
@@ -181,7 +182,7 @@ impl Writer {
         self.line(format_args!("{section}"))?;
         for line in lines {
             if let Some(value) = value(line) {
-                let value = decimal(value)?;
+                let value = Self::decimal(value)?;
                 self.line(format_args!("    {set}  {}  {value}", line.name))?;
             }
         }
@@ -196,7 +197,7 @@ impl Writer {
         }
         match (column.bounds.lower(), column.bounds.upper()) {
             (Endpoint::Finite(lower), Endpoint::Finite(upper)) if lower == upper => {
-                let value = decimal(lower)?;
+                let value = Self::decimal(lower)?;
                 return self.line(format_args!(" FX BND  {name}  {value}"));
             }
             (Endpoint::Unbounded, Endpoint::Unbounded) => {
@@ -208,14 +209,14 @@ impl Writer {
             Endpoint::Unbounded => self.line(format_args!(" MI BND  {name}"))?,
             Endpoint::Finite(lower) if lower.is_zero() => {}
             Endpoint::Finite(lower) => {
-                let value = decimal(lower)?;
+                let value = Self::decimal(lower)?;
                 self.line(format_args!(" LO BND  {name}  {value}"))?;
             }
         }
         match column.bounds.upper() {
             Endpoint::Finite(upper) if binary && *upper == Rational::ONE => {}
             Endpoint::Finite(upper) => {
-                let value = decimal(upper)?;
+                let value = Self::decimal(upper)?;
                 self.line(format_args!(" UP BND  {name}  {value}"))?;
             }
             Endpoint::Unbounded if column.kind == VarKind::Integer => {
@@ -225,65 +226,69 @@ impl Writer {
         }
         Ok(())
     }
-}
+    /// Rejects models that the format cannot represent.
+    fn check_model(problem: &RawProblem) -> Result<(), Error> {
+        if problem.objectives.len() > 1 {
+            return Err(Self::unsupported("multiple objectives"));
+        }
+        if !problem.levels.is_empty() {
+            return Err(Self::unsupported("priority levels"));
+        }
+        problem.validate()?;
+        let free = |constraint: &RawConstraint| matches!(constraint, RawConstraint::Free);
+        if problem.objectives.is_empty()
+            && problem.rows.iter().any(|(_, row)| free(&row.constraint))
+        {
+            // The first free row would read back as the objective.
+            return Err(Self::unsupported("free rows without an objective"));
+        }
+        if problem.name.trim() != problem.name || problem.name.contains(char::is_control) {
+            return Err(Self::unsupported(
+                "model name with outer whitespace or controls",
+            ));
+        }
+        let rows = problem.rows.iter().map(|(_, row)| row.name.as_str());
+        let objectives = problem.objectives.iter().map(|obj| obj.name.as_str());
+        Self::check_names(objectives.chain(rows))?;
+        Self::check_names(problem.cols.iter().map(|(_, col)| col.name.as_str()))
+    }
 
-/// Rejects models that the format cannot represent.
-fn check_model(problem: &RawProblem) -> Result<(), Error> {
-    if problem.objectives.len() > 1 {
-        return Err(unsupported("multiple objectives"));
+    /// Rejects names of one namespace that would not read back as one distinct field.
+    fn check_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Error> {
+        let mut seen = BTreeSet::new();
+        for name in names {
+            if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err(Self::unsupported("empty names or names with whitespace"));
+            }
+            if name == MARKER {
+                return Err(Self::unsupported("names equal to the marker keyword"));
+            }
+            if !seen.insert(name) {
+                return Err(Self::unsupported("duplicate names"));
+            }
+        }
+        Ok(())
     }
-    if !problem.levels.is_empty() {
-        return Err(unsupported("priority levels"));
-    }
-    problem.validate()?;
-    let free = |constraint: &RawConstraint| matches!(constraint, RawConstraint::Free);
-    if problem.objectives.is_empty() && problem.rows.iter().any(|(_, row)| free(&row.constraint)) {
-        // The first free row would read back as the objective.
-        return Err(unsupported("free rows without an objective"));
-    }
-    if problem.name.trim() != problem.name || problem.name.contains(char::is_control) {
-        return Err(unsupported("model name with outer whitespace or controls"));
-    }
-    let rows = problem.rows.iter().map(|(_, row)| row.name.as_str());
-    let objectives = problem.objectives.iter().map(|obj| obj.name.as_str());
-    check_names(objectives.chain(rows))?;
-    check_names(problem.cols.iter().map(|(_, col)| col.name.as_str()))
-}
 
-/// Rejects names of one namespace that would not read back as one distinct field.
-fn check_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Error> {
-    let mut seen = BTreeSet::new();
-    for name in names {
-        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
-            return Err(unsupported("empty names or names with whitespace"));
-        }
-        if name == MARKER {
-            return Err(unsupported("names equal to the marker keyword"));
-        }
-        if !seen.insert(name) {
-            return Err(unsupported("duplicate names"));
-        }
+    /// Converts to a terminating decimal, which exists when the denominator is `2^a * 5^b`.
+    fn decimal(value: &Rational) -> Result<Decimal, Error> {
+        Decimal::try_from_rational(value).map_err(|err| match err {
+            milp_exact::decimal::Error::NonTerminating
+            | milp_exact::decimal::Error::InvalidLiteral => {
+                Self::unsupported("number without a finite decimal form")
+            }
+            milp_exact::decimal::Error::ScaleOutOfRange => {
+                Self::unsupported("number with a decimal exponent out of range")
+            }
+            _ => Self::unsupported("decimal conversion failed"),
+        })
     }
-    Ok(())
-}
 
-/// Converts to a terminating decimal, which exists when the denominator is `2^a * 5^b`.
-fn decimal(value: &Rational) -> Result<Decimal, Error> {
-    Decimal::try_from_rational(value).map_err(|err| match err {
-        milp_exact::decimal::Error::NonTerminating | milp_exact::decimal::Error::InvalidLiteral => {
-            unsupported("number without a finite decimal form")
+    const fn unsupported(feature: &'static str) -> Error {
+        Error::Unsupported {
+            format: Format::Mps,
+            feature,
+            line: None,
         }
-        milp_exact::decimal::Error::ScaleOutOfRange => {
-            unsupported("number with a decimal exponent out of range")
-        }
-        _ => unsupported("decimal conversion failed"),
-    })
-}
-
-const fn unsupported(feature: &'static str) -> Error {
-    Error::Unsupported {
-        format: Format::Mps,
-        feature,
-        line: None,
     }
 }
