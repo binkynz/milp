@@ -156,4 +156,61 @@ fn simplex_core_lifecycle_and_pivot() {
     assert_eq!(control.tallies().refactorizations, 1);
     assert_eq!(control.tallies().updates, 1);
     assert!((core.state().dual().get(Row::new(0)).copied().unwrap_or(0.0) - (-1.5)).abs() < 1e-12);
+    assert_eq!(core.recompute_count(), 4);
+
+    // Sparse column extraction matches dense extraction.
+    let dim_u32 = crate::slot::checked_len("basis.rows", model.row_count()).expect("dim");
+    let mut sparse_col = milp_core::sparse::Scattered::new(dim_u32);
+    core.extract_col_sparse(
+        &model,
+        structural_col(crate::slot::Var::new(0)),
+        &mut sparse_col,
+    )
+    .expect("extract sparse");
+    let dense_col = core
+        .extract_col(&model, structural_col(crate::slot::Var::new(0)))
+        .expect("extract dense");
+    for (row, &val) in dense_col.iter() {
+        assert!((sparse_col.get(row).expect("row") - val).abs() < 1e-12);
+    }
+
+    // reset_to_logical restores logical basis, clears stale factor, and refactorizes.
+    core.reset_to_logical(&model, &mut control)
+        .expect("reset logical");
+    assert_eq!(
+        core.factor().map(crate::factor::Factorization::eta_count),
+        Some(0)
+    );
+    assert!(core.state().partition().verify().is_ok());
+}
+
+#[test]
+fn status_helpers_cover_all_bounds_and_signs() {
+    let fixed = Interval::point(7);
+    assert_eq!(Status::default_nonbasic(fixed), (Status::Fixed, 7));
+
+    let bounded = Interval::new(Endpoint::Finite(2), Endpoint::Finite(9)).expect("iv");
+    assert_eq!(Status::default_nonbasic(bounded), (Status::AtLower, 2));
+
+    let upper_only = Interval::new(Endpoint::Unbounded, Endpoint::Finite(-3)).expect("iv");
+    assert_eq!(Status::default_nonbasic(upper_only), (Status::AtUpper, -3));
+
+    assert_eq!(
+        Status::default_nonbasic(Interval::unbounded()),
+        (Status::SuperBasic, 0)
+    );
+
+    assert!((Status::AtLower.dual_violation(-0.5, 1e-7) - 0.5).abs() < 1e-15);
+    assert!(Status::AtLower.dual_violation(0.5, 1e-7).abs() < 1e-15);
+    assert_eq!(Status::AtLower.entering_sign(-0.5, 1e-7), Some(1.0));
+    assert_eq!(Status::AtLower.entering_sign(0.5, 1e-7), None);
+
+    assert!((Status::AtUpper.dual_violation(0.25, 1e-7) - 0.25).abs() < 1e-15);
+    assert_eq!(Status::AtUpper.entering_sign(0.25, 1e-7), Some(-1.0));
+    assert_eq!(Status::AtUpper.entering_sign(-0.25, 1e-7), None);
+
+    assert!((Status::SuperBasic.dual_violation(-0.2, 1e-7) - 0.2).abs() < 1e-15);
+    assert_eq!(Status::SuperBasic.entering_sign(-0.2, 1e-7), Some(1.0));
+    assert_eq!(Status::SuperBasic.entering_sign(0.2, 1e-7), Some(-1.0));
+    assert_eq!(Status::Fixed.entering_sign(-10.0, 1e-7), None);
 }

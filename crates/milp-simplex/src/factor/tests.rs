@@ -264,3 +264,39 @@ fn failed_eta_update_leaves_factor_unchanged() {
             .is_eq()
     );
 }
+
+#[test]
+fn lower_rows_matches_lower_cols_transpose_and_is_sorted() {
+    let entries = vec![
+        (Row::new(0), Position::new(0), 2.0),
+        (Row::new(1), Position::new(0), 4.0),
+        (Row::new(2), Position::new(0), 6.0),
+        (Row::new(1), Position::new(1), 3.0),
+        (Row::new(2), Position::new(1), 5.0),
+        (Row::new(2), Position::new(2), 1.0),
+    ];
+    let fact = Factorization::from_triplets(3, &entries, &SimplexPolicy::default()).expect("lu");
+    let mut from_cols: Vec<(Position, Position, f64)> = Vec::new();
+    for (col, col_entries) in fact.lower_cols().iter() {
+        for &(row, val) in col_entries {
+            from_cols.push((row, col, val));
+        }
+    }
+    from_cols.sort_by_key(|&(row, col, _)| (row, col));
+    let mut from_rows: Vec<(Position, Position, f64)> = Vec::new();
+    for (row, row_entries) in fact.lower_rows().iter() {
+        assert!(
+            row_entries
+                .windows(2)
+                .all(|w| matches!(w, [(a, _), (b, _)] if a < b))
+        );
+        for &(col, val) in row_entries {
+            from_rows.push((row, col, val));
+        }
+    }
+    assert_eq!(from_cols.len(), from_rows.len());
+    for ((r1, c1, v1), (r2, c2, v2)) in from_cols.iter().zip(&from_rows) {
+        assert_eq!((r1, c1), (r2, c2));
+        assert!((v1 - v2).abs() < 1e-15);
+    }
+}

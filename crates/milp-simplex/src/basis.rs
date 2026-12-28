@@ -6,9 +6,9 @@ mod weights;
 
 use milp_core::clock::Ops;
 use milp_core::index::IndexVec;
-use milp_core::sparse::Lines;
+use milp_core::sparse::{Lines, Scattered};
 use milp_core::units::FiniteF64;
-use milp_core::util::{i64_to_f64, usize_to_u64};
+use milp_core::util::{i64_to_f64, u32_to_usize, usize_to_u64};
 
 pub use self::trigger::{RefactorReason, RefactorTrigger};
 pub use self::weights::{DEFAULT_DEVEX_RESET_PERIOD, PricingWeights};
@@ -19,7 +19,7 @@ use crate::model::Model;
 use crate::policy::SimplexPolicy;
 use crate::scale::Scaling;
 use crate::slot::{self, Col, Position, Row};
-use crate::state::{self, ColumnKind, State, Status};
+use crate::state::{self, ColumnKind, Partition, State, Status};
 
 /// Default residual drift multiplier above `primal_tol` / `dual_tol` triggering refactorization.
 const DRIFT_FACTOR: f64 = 100.0;
@@ -34,6 +34,7 @@ pub struct SimplexCore {
     factor: Option<Factorization>,
     weights: PricingWeights,
     trigger: RefactorTrigger,
+    recompute_count: u64,
 }
 
 impl SimplexCore {
@@ -61,6 +62,7 @@ impl SimplexCore {
             factor: None,
             weights,
             trigger,
+            recompute_count: 0,
         })
     }
 
@@ -110,6 +112,126 @@ impl SimplexCore {
     #[must_use]
     pub const fn trigger(&self) -> &RefactorTrigger {
         &self.trigger
+    }
+
+    /// Returns the total number of full dual or primal recomputations executed so far.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
+    #[must_use]
+    pub(crate) const fn recompute_count(&self) -> u64 {
+        self.recompute_count
+    }
+
+    /// Clears the cached LU factorization so subsequent solves cannot reuse a stale basis.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
+    pub(crate) fn invalidate_factor(&mut self) {
+        self.factor = None;
+    }
+
+    /// Resets the partition to the all-logical basis, resets edge weights, zeroes
+    /// superbasic primals while syncing bound primals, invalidates any stale factor,
+    /// and refactorizes the fresh logical basis.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from partition construction, primal sync, or refactorization.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
+    pub(crate) fn reset_to_logical(
+        &mut self,
+        model: &Model,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        let row_count = model.row_count();
+        let row_count_u32 = slot::checked_len("basis.rows", row_count)?;
+        let logical = Partition::new_logical(self.state.bounds(), row_count)?;
+        *self.state.partition_mut() = logical;
+        self.weights.reset(row_count_u32);
+        self.state.sync_all_nonbasic_primals(&self.scaling)?;
+        self.invalidate_factor();
+        self.refactorize(model, control)
+    }
+
+    /// Synchronizes a single nonbasic column primal using the internal scaling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] when `col` is out of bounds.
+    #[expect(dead_code, reason = "consumed by LP engine modules")]
+    pub(crate) fn sync_nonbasic_primal(&mut self, col: Col) -> Result<(), Error> {
+        self.state.sync_nonbasic_primal(col, &self.scaling)
+    }
+
+    /// Solves `B x = rhs` into `out` via hyper-sparse reach-based FTRAN.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NumericalFailure`] if no factorization exists yet, or
+    /// propagates errors from [`Factorization::ftran_sparse`].
+    #[expect(dead_code, reason = "consumed by LP engine modules")]
+    pub(crate) fn solve_ftran_sparse(
+        &self,
+        rhs: &Scattered<Row>,
+        out: &mut Scattered<Position>,
+        work: &mut IndexVec<Position, f64>,
+    ) -> Result<(), Error> {
+        let factor = self.factor.as_ref().ok_or(Error::NumericalFailure {
+            stage: "missing_factor",
+        })?;
+        factor.ftran_sparse(rhs, out, work, self.policy.zero_tol().get())
+    }
+
+    /// Solves `B^T y = rhs` into `out` via hyper-sparse reach-based BTRAN.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NumericalFailure`] if no factorization exists yet, or
+    /// propagates errors from [`Factorization::btran_sparse`].
+    #[expect(dead_code, reason = "consumed by LP engine modules")]
+    pub(crate) fn solve_btran_sparse(
+        &self,
+        rhs: &Scattered<Position>,
+        out: &mut Scattered<Row>,
+        work: &mut IndexVec<Position, f64>,
+    ) -> Result<(), Error> {
+        let factor = self.factor.as_ref().ok_or(Error::NumericalFailure {
+            stage: "missing_factor",
+        })?;
+        factor.btran_sparse(rhs, out, work, self.policy.zero_tol().get())
+    }
+
+    /// Extracts the scaled column vector of `col` into reusable sparse buffer `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] when `col` is out of bounds or `out` has
+    /// mismatched dimension.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
+    pub(crate) fn extract_col_sparse(
+        &self,
+        model: &Model,
+        col: Col,
+        out: &mut Scattered<Row>,
+    ) -> Result<(), Error> {
+        let dim = model.row_count();
+        if u32_to_usize(out.len()) != dim {
+            return Err(Error::DimensionMismatch);
+        }
+        out.clear();
+        match state::classify_col(model.var_count(), dim, col)? {
+            ColumnKind::Structural(var) => {
+                let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
+                for (&row, &coeff) in rows.iter().zip(coeffs) {
+                    if coeff == 0 {
+                        continue;
+                    }
+                    let val = self.scaling.scale_coeff(row, var, i64_to_f64(coeff));
+                    out.accumulate(row, val, |acc, delta| acc + delta)?;
+                }
+            }
+            ColumnKind::Logical(row) => {
+                out.set(row, -1.0)?;
+            }
+        }
+        Ok(())
     }
 
     /// Rebuilds the basis LU factorization from the active partition in `self.state`.
@@ -229,6 +351,7 @@ impl SimplexCore {
             let _ = c_basic.push(cost)?;
         }
         let dual = self.solve_btran(&c_basic)?;
+        self.recompute_count = self.recompute_count.saturating_add(1);
         let ops = Ops::new(usize_to_u64(model.nnz().max(dim)));
         let _ = control.record_residual_check(ops);
 
@@ -315,6 +438,7 @@ impl SimplexCore {
         }
 
         let x_basic = self.solve_ftran(&rhs)?;
+        self.recompute_count = self.recompute_count.saturating_add(1);
         let ops = Ops::new(usize_to_u64(model.nnz().max(dim)));
         let _ = control.record_residual_check(ops);
 

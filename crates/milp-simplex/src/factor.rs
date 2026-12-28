@@ -9,6 +9,7 @@
 //! - `col_perm`: pivot step [`Position`] -> basis column [`Position`].
 //! - `inv_col_perm`: basis column [`Position`] -> pivot step [`Position`].
 //! - `lower_cols`: strictly lower unit-triangular multipliers `L[i, k]` (`i > k`).
+//! - `lower_rows`: row-wise transpose view of `L[i, k]` sorted ascending by `k`.
 //! - `upper_rows`: strictly upper entries `U[k, j]` (`rank[j] > rank[k]`).
 //! - `upper_cols`: strictly upper entries `U[i, k]` (`rank[i] < rank[k]`).
 //! - `upper_diag`: diagonal entries `U[k, k]`.
@@ -40,6 +41,11 @@ pub struct Factorization {
     col_perm: IndexVec<Position, Position>,
     inv_col_perm: IndexVec<Position, Position>,
     lower_cols: IndexVec<Position, Vec<(Position, f64)>>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "consumed by reach-based BTRAN in factor/solve.rs")
+    )]
+    lower_rows: IndexVec<Position, Vec<(Position, f64)>>,
     upper_rows: IndexVec<Position, Vec<(Position, f64)>>,
     upper_cols: IndexVec<Position, Vec<(Position, f64)>>,
     upper_diag: IndexVec<Position, f64>,
@@ -191,6 +197,16 @@ impl Factorization {
     #[must_use]
     pub const fn lower_cols(&self) -> &IndexVec<Position, Vec<(Position, f64)>> {
         &self.lower_cols
+    }
+
+    /// Returns the strictly lower factor rows `L[i, k]` sorted ascending by `k`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "consumed by reach-based BTRAN in factor/solve.rs")
+    )]
+    #[must_use]
+    pub(super) const fn lower_rows(&self) -> &IndexVec<Position, Vec<(Position, f64)>> {
+        &self.lower_rows
     }
 
     /// Returns the strictly upper factor rows `U[k, j]`.

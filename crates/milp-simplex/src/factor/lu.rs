@@ -234,6 +234,8 @@ impl Factors {
     }
 
     fn finalize_permutations(mut self, dim: usize) -> Result<Factorization, Error> {
+        let mut lower_rows: IndexVec<Position, Vec<(Position, f64)>> = IndexVec::with_capacity(dim);
+        lower_rows.fill(dim, Vec::new());
         let mut lower_nnz = 0_usize;
         for (step_pos, raw_col_slot) in self.raw_lower.iter_mut() {
             let raw_col = std::mem::take(raw_col_slot);
@@ -247,6 +249,11 @@ impl Factors {
                 mapped.push((row_step, val));
             }
             mapped.sort_by_key(|&(pos, _)| pos);
+            for &(row_step, val) in &mapped {
+                if let Some(l_row) = lower_rows.get_mut(row_step) {
+                    l_row.push((step_pos, val));
+                }
+            }
             lower_nnz = lower_nnz.saturating_add(mapped.len());
             if let Some(slot_col) = self.lower_cols.get_mut(step_pos) {
                 *slot_col = mapped;
@@ -294,6 +301,7 @@ impl Factors {
             col_perm: self.col_perm,
             inv_col_perm: self.inv_col_perm,
             lower_cols: self.lower_cols,
+            lower_rows,
             upper_rows: self.upper_rows,
             upper_cols: self.upper_cols,
             upper_diag: self.upper_diag,

@@ -76,6 +76,61 @@ impl Status {
             Status::AtLower | Status::AtUpper | Status::SuperBasic | Status::Fixed => None,
         }
     }
+
+    /// Selects the canonical nonbasic status and resting `i64` value for `interval`.
+    #[must_use]
+    pub(crate) const fn default_nonbasic(interval: Interval<i64>) -> (Status, i64) {
+        match (*interval.lower(), *interval.upper()) {
+            (Endpoint::Finite(lo), Endpoint::Finite(hi)) if lo == hi => (Status::Fixed, lo),
+            (Endpoint::Finite(lo), _) => (Status::AtLower, lo),
+            (Endpoint::Unbounded, Endpoint::Finite(hi)) => (Status::AtUpper, hi),
+            (Endpoint::Unbounded, Endpoint::Unbounded) => (Status::SuperBasic, 0),
+        }
+    }
+
+    /// Returns the magnitude by which finite `rc` violates dual feasibility past `tol`,
+    /// or `0.0` when feasible or non-applicable.
+    ///
+    /// Callers must verify `rc.is_finite()` before treating `0.0` as dual feasible.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
+    #[must_use]
+    pub(crate) fn dual_violation(self, rc: f64, tol: f64) -> f64 {
+        match self {
+            Status::AtLower if (-rc).total_cmp(&tol).is_gt() => -rc,
+            Status::AtUpper if rc.total_cmp(&tol).is_gt() => rc,
+            Status::SuperBasic if rc.abs().total_cmp(&tol).is_gt() => rc.abs(),
+            Status::AtLower
+            | Status::AtUpper
+            | Status::SuperBasic
+            | Status::Basic { .. }
+            | Status::Fixed => 0.0,
+        }
+    }
+
+    /// Returns the improving step direction (`+1.0` or `-1.0`) when finite `rc`
+    /// violates dual feasibility past `tol`.
+    ///
+    /// Callers must verify `rc.is_finite()` before treating `None` as dual feasible.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
+    #[must_use]
+    pub(crate) fn entering_sign(self, rc: f64, tol: f64) -> Option<f64> {
+        match self {
+            Status::AtLower if (-rc).total_cmp(&tol).is_gt() => Some(1.0),
+            Status::AtUpper if rc.total_cmp(&tol).is_gt() => Some(-1.0),
+            Status::SuperBasic if rc.abs().total_cmp(&tol).is_gt() => {
+                Some(if rc.total_cmp(&0.0).is_lt() {
+                    1.0
+                } else {
+                    -1.0
+                })
+            }
+            Status::AtLower
+            | Status::AtUpper
+            | Status::SuperBasic
+            | Status::Basic { .. }
+            | Status::Fixed => None,
+        }
+    }
 }
 
 /// Converts a structural [`Var`] into its extended [`Col`] index.
@@ -163,7 +218,7 @@ impl Partition {
         let mut col_status: IndexVec<Col, Status> = IndexVec::with_capacity(col_count);
 
         for (_, interval) in bounds.iter() {
-            let status = default_nonbasic_status(*interval);
+            let status = Status::default_nonbasic(*interval).0;
             let _ = col_status.push(status)?;
         }
 
@@ -742,6 +797,34 @@ impl State {
         Ok(())
     }
 
+    /// Synchronizes every nonbasic column primal to its active bound, setting
+    /// [`Status::SuperBasic`] columns explicitly to `0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] on inconsistent state dimensions.
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
+    pub(crate) fn sync_all_nonbasic_primals(&mut self, scaling: &Scaling) -> Result<(), Error> {
+        for col_idx in 0..self.col_count() {
+            let col = slot::key_from_usize::<Col>("state.cols", col_idx)?;
+            let status = self.partition.status(col).ok_or(Error::DimensionMismatch)?;
+            let target = match status {
+                Status::AtLower | Status::Fixed => {
+                    self.scaled_col_bound(col, BoundSide::Lower, scaling)?
+                }
+                Status::AtUpper => self.scaled_col_bound(col, BoundSide::Upper, scaling)?,
+                Status::SuperBasic => Some(0.0),
+                Status::Basic { .. } => None,
+            };
+            if let Some(value) = target
+                && let Some(slot_x) = self.primal.get_mut(col)
+            {
+                *slot_x = value;
+            }
+        }
+        Ok(())
+    }
+
     /// Ensures `x_j` for a structural variable satisfies its exact `Endpoint` mapping.
     #[must_use]
     pub fn var_bound_endpoint(&self, var: Var, side: BoundSide) -> Option<Endpoint<i64>> {
@@ -766,18 +849,6 @@ impl State {
             return Err(Error::DimensionMismatch);
         }
         self.partition.verify()
-    }
-}
-
-fn default_nonbasic_status(interval: Interval<i64>) -> Status {
-    if interval.is_fixed() {
-        Status::Fixed
-    } else if interval.lower().is_finite() {
-        Status::AtLower
-    } else if interval.upper().is_finite() {
-        Status::AtUpper
-    } else {
-        Status::SuperBasic
     }
 }
 
