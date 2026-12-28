@@ -165,7 +165,7 @@ fn u64_to_f64(value: u64) -> f64 {
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
 }
 
-/// Bit-exact saturating truncation of `f64` to `u64` (`<= 0` or `-0.0` -> `0`, NaN/`>= 2^64` -> `u64::MAX`).
+/// Bit-exact saturating truncation of `f64` to `u64` (`<= 0`, `-0.0`, or `NaN` -> `0`; `>= 2^64` or `+inf` -> `u64::MAX`).
 fn f64_to_u64_saturating(value: f64) -> u64 {
     let bits = value.to_bits();
     let sign = bits >> 63;
