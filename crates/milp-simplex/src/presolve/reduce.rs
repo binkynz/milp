@@ -15,7 +15,7 @@ use milp_core::util::usize_to_u64;
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 
-use super::recovery::{Costs, Postsolve, Step, lift_farkas};
+use super::recovery::{Costs, Postsolve, Step, Tightened, lift_farkas};
 use super::{Outcome, Reduced};
 use crate::bound;
 use crate::cert::{OptimalityCertificate, UnboundedRayCertificate};
@@ -40,14 +40,21 @@ struct Worklist<K> {
 }
 
 impl<K: Key> Worklist<K> {
-    fn new(kind: &'static str, count: usize) -> Result<Worklist<K>, Error> {
+    /// Creates a worklist over `count` possible keys, holding `keys` in order.
+    fn new(
+        kind: &'static str,
+        count: usize,
+        keys: impl Iterator<Item = K>,
+    ) -> Result<Worklist<K>, Error> {
         let len = slot::checked_len(kind, count)?;
-        let mut queued = BitSet::new(len);
-        queued.fill_all();
-        Ok(Worklist {
-            queue: (0..len).map(K::from_index).collect(),
-            queued,
-        })
+        let mut list = Worklist {
+            queue: VecDeque::with_capacity(count),
+            queued: BitSet::new(len),
+        };
+        for key in keys {
+            list.push(key);
+        }
+        Ok(list)
     }
 
     fn push(&mut self, key: K) {
@@ -102,12 +109,15 @@ impl<'m> Reducer<'m> {
     pub(super) fn new(model: &'m Model) -> Result<Reducer<'m>, Error> {
         let mut active = BitSet::new(slot::checked_len("model.rows", model.row_count())?);
         active.fill_all();
+        let rows = model.row_bounds().keys();
+        let open = model.bounds().iter().filter(|(_, iv)| !iv.is_fixed());
+        let vars = open.map(|(var, _)| var);
         Ok(Reducer {
             model,
             bounds: model.bounds().clone(),
             active,
-            row_work: Worklist::new("model.rows", model.row_count())?,
-            var_work: Worklist::new("model.vars", model.var_count())?,
+            row_work: Worklist::new("model.rows", model.row_count(), rows)?,
+            var_work: Worklist::new("model.vars", model.var_count(), vars)?,
             steps: Vec::new(),
             effort: 0,
         })
@@ -116,7 +126,7 @@ impl<'m> Reducer<'m> {
     /// Reduces to a fixpoint and builds the resulting [`Outcome`].
     pub(super) fn run(mut self, control: &mut RunControl<'_>) -> Result<Outcome, Error> {
         let mut verdict = self.reduce(control)?;
-        if matches!(verdict, Verdict::Settled) && self.is_closed() {
+        if matches!(verdict, Verdict::Settled) && !self.is_fixpoint() && self.is_closed() {
             verdict = self.close(control)?;
         }
         let resolved = match verdict {
@@ -129,7 +139,7 @@ impl<'m> Reducer<'m> {
                 self.charge_check(control);
                 self.resolve()
             }
-            Verdict::Settled => return self.finish().map(Outcome::Reduced),
+            Verdict::Settled => return self.finish(control),
         };
         match resolved {
             // The certificate left the exact range, so hand the model over untouched.
@@ -148,12 +158,13 @@ impl<'m> Reducer<'m> {
             .saturating_add(self.model.var_count())
             .saturating_add(self.model.row_count());
         let limit = usize_to_u64(size).saturating_mul(EFFORT_FACTOR);
-        while !(self.row_work.is_empty() && self.var_work.is_empty()) {
+        while !self.is_fixpoint() {
             while let Some(row) = self.row_work.pop() {
                 if let Some(stop) = control.stop_reason() {
                     return Ok(Verdict::Stopped(stop));
                 }
                 if self.effort > limit {
+                    self.row_work.push(row);
                     return Ok(Verdict::Settled);
                 }
                 if let Some(y) = self.visit_row(row, control)? {
@@ -165,6 +176,7 @@ impl<'m> Reducer<'m> {
                     return Ok(Verdict::Stopped(stop));
                 }
                 if self.effort > limit {
+                    self.var_work.push(var);
                     return Ok(Verdict::Settled);
                 }
                 self.visit_var(var, control)?;
@@ -175,6 +187,11 @@ impl<'m> Reducer<'m> {
             .map_or(Verdict::Settled, Verdict::Stopped))
     }
 
+    /// Returns `true` when no visit is pending, so no reduction applies.
+    fn is_fixpoint(&self) -> bool {
+        self.row_work.is_empty() && self.var_work.is_empty()
+    }
+
     /// Returns `true` when no rows remain or every variable is fixed.
     fn is_closed(&self) -> bool {
         self.active.count_ones() == 0 || self.bounds.iter().all(|(_, iv)| iv.is_fixed())
@@ -183,11 +200,17 @@ impl<'m> Reducer<'m> {
     /// Finishes a closed model regardless of the effort limit, in one pass over it.
     fn close(&mut self, control: &mut RunControl<'_>) -> Result<Verdict, Error> {
         for row in self.model.row_bounds().keys() {
+            if let Some(stop) = control.stop_reason() {
+                return Ok(Verdict::Stopped(stop));
+            }
             if let Some(y) = self.visit_row(row, control)? {
                 return Ok(Verdict::Contradiction(row, y));
             }
         }
         for var in self.model.bounds().keys() {
+            if let Some(stop) = control.stop_reason() {
+                return Ok(Verdict::Stopped(stop));
+            }
             self.visit_var(var, control)?;
         }
         Ok(control
@@ -216,7 +239,9 @@ impl<'m> Reducer<'m> {
     /// Replaces the working bounds of `var` and requeues what depends on them.
     fn set_bound(&mut self, var: Var, interval: Interval<i64>) -> Result<(), Error> {
         *self.bounds.get_mut(var).ok_or(Error::DimensionMismatch)? = interval;
-        self.var_work.push(var);
+        if !interval.is_fixed() {
+            self.var_work.push(var);
+        }
         let (rows, _) = self.model.col(var).ok_or(Error::DimensionMismatch)?;
         for &row in rows {
             if self.active.contains(row) {
@@ -230,7 +255,9 @@ impl<'m> Reducer<'m> {
         let _ = self.active.remove(row);
         let (vars, _) = self.model.row(row).ok_or(Error::DimensionMismatch)?;
         for &var in vars {
-            self.var_work.push(var);
+            if !self.bound(var)?.is_fixed() {
+                self.var_work.push(var);
+            }
         }
         Ok(())
     }
@@ -363,13 +390,17 @@ impl<'m> Reducer<'m> {
                 }
             }
         }
-        let [lower, upper] = tightened;
+        let tightened = match tightened {
+            [true, true] => Tightened::Both,
+            [true, false] => Tightened::Lower,
+            [false, true] => Tightened::Upper,
+            [false, false] => return self.drop_row(row),
+        };
         self.steps.push(Step::Singleton {
             row,
             var,
             coeff,
-            lower,
-            upper,
+            tightened,
         });
         self.set_bound(var, next)?;
         self.drop_row(row)
@@ -453,7 +484,7 @@ impl<'m> Reducer<'m> {
     }
 
     /// Builds the reduced model from the active rows and unsubstituted variables.
-    fn finish(self) -> Result<Reduced, Error> {
+    fn finish(mut self, control: &mut RunControl<'_>) -> Result<Outcome, Error> {
         let model = self.model;
         let mut shifted = Shifted {
             row_bounds: model.row_bounds().clone(),
@@ -462,7 +493,13 @@ impl<'m> Reducer<'m> {
         let mut builder = Model::builder().with_sense(model.sense());
         let mut fixed: Vec<(Var, i64)> = Vec::new();
         let mut vars: IndexVec<Var, Var> = IndexVec::new();
-        for (var, interval) in self.bounds.iter() {
+        for var in model.bounds().keys() {
+            if let Some(stop) = control.stop_reason() {
+                return Ok(Outcome::Stopped(stop));
+            }
+            let (col_rows, _) = model.col(var).ok_or(Error::DimensionMismatch)?;
+            self.charge(col_rows.len(), control);
+            let interval = self.bound(var)?;
             if let (true, Endpoint::Finite(value)) = (interval.is_fixed(), *interval.lower())
                 && shifted.substitute(model, &self.active, var, value)?
             {
@@ -470,7 +507,7 @@ impl<'m> Reducer<'m> {
                 continue;
             }
             let obj = model.obj_coeff(var).ok_or(Error::DimensionMismatch)?;
-            let _ = builder.add_var(*interval, obj)?;
+            let _ = builder.add_var(interval, obj)?;
             let _ = vars.push(var)?;
         }
         builder.set_obj_offset(shifted.obj_offset)?;
@@ -479,6 +516,10 @@ impl<'m> Reducer<'m> {
         new_rows.fill(model.row_count(), None);
         let mut rows: IndexVec<Row, Row> = IndexVec::new();
         for row in self.active.iter() {
+            if let Some(stop) = control.stop_reason() {
+                return Ok(Outcome::Stopped(stop));
+            }
+            let _ = control.record(CounterFamily::Scan, Ops::new(1));
             let interval = shifted
                 .row_bounds
                 .get(row)
@@ -488,17 +529,21 @@ impl<'m> Reducer<'m> {
             let _ = rows.push(row)?;
         }
         for (new_var, &var) in vars.iter() {
+            if let Some(stop) = control.stop_reason() {
+                return Ok(Outcome::Stopped(stop));
+            }
             let (col_rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
+            self.charge(col_rows.len(), control);
             for (&row, &coeff) in col_rows.iter().zip(coeffs) {
                 if let Some(new_row) = new_rows.get(row).copied().flatten() {
                     builder.add_entry(new_row, new_var, coeff)?;
                 }
             }
         }
-        Ok(Reduced {
+        Ok(Outcome::Reduced(Reduced {
             model: Box::new(builder.build()?),
             postsolve: Postsolve::new(model, vars, rows, fixed, self.steps),
-        })
+        }))
     }
 }
 

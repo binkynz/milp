@@ -1,11 +1,21 @@
 //! Integration and property tests for hyper-sparse triangular solves and exact LP presolve.
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers outside `#[test]` functions fail loudly"
+)]
+
+use milp_core::index::Key;
+
+fn key<K: Key>(index: usize) -> K {
+    K::try_from_usize(index).expect("small index")
+}
 
 /// Sparse triangular solves checked against the dense ones.
-#[cfg(test)]
 mod hypersparse {
     use std::collections::BTreeMap;
 
-    use milp_core::index::{IndexVec, Key};
+    use milp_core::index::IndexVec;
     use milp_core::sparse::Scattered;
     use milp_simplex::Error;
     use milp_simplex::factor::Factorization;
@@ -13,11 +23,9 @@ mod hypersparse {
     use milp_simplex::slot::{Position, Row};
     use proptest::prelude::*;
 
-    const ZERO_TOL: f64 = 1e-14;
+    use super::key;
 
-    fn key<K: Key>(index: usize) -> K {
-        K::try_from_usize(index).expect("small index")
-    }
+    const ZERO_TOL: f64 = 1e-14;
 
     /// Asserts both sparse solves match the dense ones on `support`, with clean and stale scratch.
     ///
@@ -27,7 +35,9 @@ mod hypersparse {
         support: &[(usize, f64)],
     ) -> (usize, usize) {
         let clean = assert_sparse_with_scratch(factor, support, 0.0);
-        assert_eq!(clean, assert_sparse_with_scratch(factor, support, 7.5));
+        for stale in [7.5, f64::NAN] {
+            assert_eq!(clean, assert_sparse_with_scratch(factor, support, stale));
+        }
         clean
     }
 
@@ -230,6 +240,52 @@ mod hypersparse {
         assert!(work.iter().all(|(_, &v)| v == 0.0));
     }
 
+    #[test]
+    fn btran_sparse_errors_leave_buffers_clean() {
+        // Column 0 meets rows 1 to 9, so those rows overflow row 0 of the transposed solve.
+        // The ten seeds exceed the density limit at dimension 40 but not at 200.
+        let off: Vec<(usize, usize, i8)> = (1..10).map(|row| (row, 0, 1)).collect();
+        for dim in [40_u32, 200] {
+            let len = usize::try_from(dim).expect("dim");
+            let factor = dominant_factor(len, &off, 0);
+            let mut infinite: Scattered<Position> = Scattered::new(dim);
+            infinite.set(Position::new(3), f64::INFINITY).expect("set");
+            let mut overflowing: Scattered<Position> = Scattered::new(dim);
+            for idx in 0..10 {
+                let val = if idx == 0 { f64::MAX } else { -f64::MAX };
+                overflowing.set(Position::new(idx), val).expect("set");
+            }
+            for (rhs, expected) in [(infinite, "btran_input"), (overflowing, "btran_output")] {
+                let mut work: IndexVec<Position, f64> = IndexVec::new();
+                work.fill(len, f64::NAN);
+                let mut out: Scattered<Row> = Scattered::new(dim);
+                out.set(Row::new(5), 3.0).expect("stale entry");
+                let err = factor
+                    .btran_sparse(&rhs, &mut out, &mut work, ZERO_TOL)
+                    .expect_err("non-finite solve");
+                assert_eq!(err, Error::NumericalFailure { stage: expected });
+                assert_eq!(out.touched_count(), 0);
+                assert!(work.iter().all(|(_, &v)| v == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn btran_sparse_resumes_densely_when_the_reach_fills_mid_pass() {
+        // A tridiagonal matrix has no singleton to peel, so `L` keeps a chain. Seeds near its
+        // end reach little of `U^T` and then fill `L^T` in one step at a time.
+        let dim = 200;
+        let off: Vec<(usize, usize, i8)> = (1..dim)
+            .flat_map(|idx| [(idx - 1, idx, 3), (idx, idx - 1, -3)])
+            .collect();
+        for rotate in [0, 31] {
+            let factor = dominant_factor(dim, &off, rotate);
+            for idx in 0..dim {
+                let _ = assert_sparse_matches_dense(&factor, &[(idx, 1.0)]);
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn sparse_solves_match_dense_solves(
@@ -258,7 +314,6 @@ mod hypersparse {
 }
 
 /// Small exact simplex solver producing certified reference answers.
-#[cfg(test)]
 mod reference {
     use milp_core::domain::Endpoint;
     use milp_core::index::IndexVec;
@@ -458,17 +513,17 @@ mod reference {
 
     /// Solves `model` exactly and certifies the answer on it.
     pub(super) fn solve_exact(model: &Model) -> Solved {
-        let std = Standard::new(model);
-        let count = std.lines.len();
-        let usable = std.width + count;
+        let standard = Standard::new(model);
+        let count = standard.lines.len();
+        let usable = standard.width + count;
         let mut flips = Vec::new();
         let mut rows = Vec::new();
         let mut cost = vec![Value::ZERO; usable + count + 1];
-        for (idx, line) in std.lines.iter().enumerate() {
+        for (idx, line) in standard.lines.iter().enumerate() {
             let flip = if line.rhs.is_negative() { -1 } else { 1 };
             let mut cells = line.coeffs.clone();
             cells.resize(usable + count, Value::ZERO);
-            *cells.get_mut(std.width + idx).expect("slack") = int(line.slack);
+            *cells.get_mut(standard.width + idx).expect("slack") = int(line.slack);
             cells.push(line.rhs);
             for cell in &mut cells {
                 *cell = mul(*cell, int(flip));
@@ -489,7 +544,7 @@ mod reference {
             let mut dual: IndexVec<Row, Value> = IndexVec::new();
             dual.fill(model.row_count(), Value::ZERO);
             let reduced = tableau.cost.iter().skip(usable);
-            for ((line, &flip), &d) in std.lines.iter().zip(&flips).zip(reduced) {
+            for ((line, &flip), &d) in standard.lines.iter().zip(&flips).zip(reduced) {
                 if let Some(row) = line.source {
                     let slot = dual.get_mut(row).expect("row");
                     *slot = add(*slot, mul(int(flip), add(artificial_cost, neg(d))));
@@ -516,7 +571,7 @@ mod reference {
         }
 
         let mut cost = vec![Value::ZERO; usable + count + 1];
-        for (var, parts) in model.bounds().keys().zip(&std.parts) {
+        for (var, parts) in model.bounds().keys().zip(&standard.parts) {
             for &(col, sign) in parts {
                 *cost.get_mut(col).expect("col") =
                     int(sign * model.min_obj_coeff(var).expect("cost"));
@@ -531,7 +586,7 @@ mod reference {
         }
         tableau.cost = cost;
         let ray_col = tableau.minimize(usable);
-        let primal = std.map(&tableau.values(usable), true);
+        let primal = standard.map(&tableau.values(usable), true);
         let Some(col) = ray_col else {
             let dual = duals(&tableau, Value::ZERO);
             return Solved::Optimal(
@@ -545,20 +600,21 @@ mod reference {
                 *slot = neg(*line.get(col).expect("col"));
             }
         }
-        let direction: Vec<(Var, Value)> =
-            std.map(&ray, false).iter().map(|(v, &d)| (v, d)).collect();
+        let direction: Vec<(Var, Value)> = standard
+            .map(&ray, false)
+            .iter()
+            .map(|(v, &d)| (v, d))
+            .collect();
         let cert = UnboundedRayCertificate::verify(model, &primal, &direction).expect("ray");
         Solved::Unbounded(primal, cert)
     }
 }
 
 /// Presolve reductions and recovery checked against the reference solver.
-#[cfg(test)]
 mod reductions {
-    use milp_core::clock::{BudgetCap, DetClock, FamilyWeights, Work};
+    use milp_core::clock::{BudgetCap, CounterFamily, DetClock, FamilyWeights, Ops, Work};
     use milp_core::coord::WorkerId;
     use milp_core::domain::{Endpoint, Interval, ObjSense};
-    use milp_core::index::Key;
     use milp_exact::value::Value;
     use milp_simplex::Error;
     use milp_simplex::cert::OptimalityCertificate;
@@ -568,11 +624,8 @@ mod reductions {
     use milp_simplex::slot::{Row, Var};
     use proptest::prelude::*;
 
+    use super::key;
     use super::reference::{Solved, int, solve_exact};
-
-    fn key<K: Key>(index: usize) -> K {
-        K::try_from_usize(index).expect("small index")
-    }
 
     /// `None` is an unbounded endpoint.
     type Bounds = (Option<i64>, Option<i64>);
@@ -892,6 +945,34 @@ mod reductions {
                 RunControl::new(&mut clock).with_budget(BudgetCap::new(Work::new(cap)));
             let outcome = presolve::run(&lp, &mut control).expect("presolve");
             assert!(matches!(outcome, Outcome::Stopped(StopKind::BudgetLimit)));
+        }
+    }
+
+    #[test]
+    fn every_budget_stops_within_one_scan_or_completes() {
+        // Nothing reduces, so most of the charged work is building the output model.
+        let lp = model(MIN, 0, &[(FREE, 1), (FREE, 1), (NONNEG, -1)], &CORE);
+        let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+        // The widest row or column has two entries, so one scan charges at most three ops.
+        let step = clock.record(CounterFamily::Scan, Ops::new(3)).get();
+        let run_with = |cap: u64| {
+            let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+            let mut control =
+                RunControl::new(&mut clock).with_budget(BudgetCap::new(Work::new(cap)));
+            let outcome = presolve::run(&lp, &mut control).expect("presolve");
+            (outcome, control.elapsed().get())
+        };
+        let (full, total) = run_with(u64::MAX);
+        assert_eq!(reduced_shape(&full), (3, 2));
+        for cap in 0..=total {
+            let (outcome, spent) = run_with(cap);
+            assert!(spent <= cap + step, "cap {cap} spent {spent}");
+            if matches!(outcome, Outcome::Stopped(StopKind::BudgetLimit)) {
+                assert!(cap <= spent);
+            } else {
+                assert_eq!(spent, total);
+                assert_eq!(format!("{outcome:?}"), format!("{full:?}"));
+            }
         }
     }
 

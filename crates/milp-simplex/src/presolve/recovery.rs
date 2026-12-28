@@ -11,7 +11,9 @@ use milp_core::domain::BoundSide;
 use milp_core::index::IndexVec;
 use milp_exact::value::Value;
 
-use crate::cert::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
+use crate::cert::{
+    FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate, exact_reduced_cost,
+};
 use crate::error::Error;
 use crate::model::Model;
 use crate::slot::{Row, Var};
@@ -20,6 +22,14 @@ fn overflow() -> Error {
     Error::NumericalFailure {
         stage: "presolve_recovery",
     }
+}
+
+/// Bounds of the open variable that a singleton row replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tightened {
+    Lower,
+    Upper,
+    Both,
 }
 
 /// Removed row whose multiplier must be rebuilt during recovery.
@@ -33,10 +43,7 @@ pub(super) enum Step {
         row: Row,
         var: Var,
         coeff: i64,
-        /// The row supplied the variable's lower bound.
-        lower: bool,
-        /// The row supplied the variable's upper bound.
-        upper: bool,
+        tightened: Tightened,
     },
     /// Row whose extreme activity met its bound on `side`, moving `vars` to bounds.
     Forcing {
@@ -58,24 +65,24 @@ pub(super) enum Costs {
 impl Costs {
     /// Minimization-sense `cost[var] - A[:, var]^T dual`.
     fn reduced(self, model: &Model, dual: &IndexVec<Row, Value>, var: Var) -> Result<Value, Error> {
-        let mut acc = match self {
-            Costs::Objective => {
-                Value::from_i64(model.min_obj_coeff(var).ok_or(Error::DimensionMismatch)?)
+        match self {
+            Costs::Objective => exact_reduced_cost(model, dual, var),
+            Costs::Zero => {
+                let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
+                let mut acc = Value::ZERO;
+                for (&row, &coeff) in rows.iter().zip(coeffs) {
+                    let y = dual.get(row).ok_or(Error::DimensionMismatch)?;
+                    if y.is_zero() {
+                        continue;
+                    }
+                    acc = Value::from_i64(coeff)
+                        .checked_mul(y)
+                        .and_then(|term| acc.checked_sub(&term))
+                        .ok_or_else(overflow)?;
+                }
+                Ok(acc)
             }
-            Costs::Zero => Value::ZERO,
-        };
-        let (rows, coeffs) = model.col(var).ok_or(Error::DimensionMismatch)?;
-        for (&row, &coeff) in rows.iter().zip(coeffs) {
-            let y = dual.get(row).ok_or(Error::DimensionMismatch)?;
-            if y.is_zero() {
-                continue;
-            }
-            acc = Value::from_i64(coeff)
-                .checked_mul(y)
-                .and_then(|term| acc.checked_sub(&term))
-                .ok_or_else(overflow)?;
         }
-        Ok(acc)
     }
 }
 
@@ -92,11 +99,14 @@ impl Step {
                 row,
                 var,
                 coeff,
-                lower,
-                upper,
+                tightened,
             } => {
                 let rc = costs.reduced(model, dual, *var)?;
-                let from_row = if rc.is_negative() { *upper } else { *lower };
+                let from_row = match tightened {
+                    Tightened::Lower => !rc.is_negative(),
+                    Tightened::Upper => rc.is_negative(),
+                    Tightened::Both => true,
+                };
                 if rc.is_zero() || !from_row {
                     return Ok((*row, Value::ZERO));
                 }

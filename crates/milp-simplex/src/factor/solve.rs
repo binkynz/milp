@@ -1,9 +1,11 @@
 //! Hyper-sparse FTRAN (`B x = b`) and BTRAN (`B^T y = c`) triangular solves.
 //!
-//! The sparse entry points follow Gilbert and Peierls: an iterative depth-first search
-//! finds the steps a triangular solve can reach from the right-hand side, and
-//! arithmetic then runs over those steps in topological order. When the reach exceeds
-//! `dim / DENSE_REACH_DIVISOR`, the remaining stages run as dense sweeps instead.
+//! Solves with `L`, `U`, and `U^T` follow Gilbert and Peierls: an iterative depth-first
+//! search finds the steps a triangular solve can reach from the right-hand side, and
+//! arithmetic then runs over those steps in topological order. `L` has no row-wise copy
+//! to search, so [`Reach::lower_transpose`] scans the column headers of `L` instead: its
+//! arithmetic is sparse, but the scan is linear in the highest marked step. When the
+//! reach exceeds `dim / DENSE_REACH_DIVISOR`, the remaining work runs as dense sweeps.
 //!
 //! # References
 //!
@@ -23,6 +25,15 @@ const DENSE_REACH_DIVISOR: usize = 10;
 
 /// Off-diagonal entries of one triangular factor, doubling as its dependency graph.
 type Edges = IndexVec<Position, Vec<(Position, f64)>>;
+
+/// Reusable buffers of the depth-first search in [`Reach::search`].
+#[derive(Default)]
+struct Search<'e> {
+    /// Reached steps, in topological order once a search completes.
+    order: Vec<Position>,
+    /// Open steps with their unvisited children.
+    stack: Vec<(Position, std::slice::Iter<'e, (Position, f64)>)>,
+}
 
 /// Steps touched by a sparse solve, with their values held in `work`.
 ///
@@ -61,18 +72,20 @@ impl<'a, K: Key> Reach<'a, K> {
 
     /// Marks every step reachable from `seeds` along `edges` and loads the seed values.
     ///
-    /// Returns the reach in topological order, or `None` once it exceeds the density limit.
-    fn search(
+    /// Leaves the reach in `search.order`, or returns `false` once it exceeds the density limit.
+    fn search<'e>(
         &mut self,
         seeds: &[(Position, f64)],
-        edges: &Edges,
-    ) -> Result<Option<Vec<Position>>, Error> {
+        edges: &'e Edges,
+        search: &mut Search<'e>,
+    ) -> Result<bool, Error> {
+        let Search { order, stack } = search;
+        order.clear();
+        stack.clear();
         self.marks.clear();
         if seeds.len() > self.limit {
-            return Ok(None);
+            return Ok(false);
         }
-        let mut order: Vec<Position> = Vec::with_capacity(seeds.len());
-        let mut stack: Vec<(Position, std::slice::Iter<'_, (Position, f64)>)> = Vec::new();
         for &(seed, _) in seeds {
             if !self.enter(seed)? {
                 continue;
@@ -87,7 +100,7 @@ impl<'a, K: Key> Reach<'a, K> {
                 };
                 if self.enter(child)? {
                     if self.is_dense() {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     let next = edges.get(child).ok_or(Error::DimensionMismatch)?;
                     stack.push((child, next.iter()));
@@ -98,7 +111,7 @@ impl<'a, K: Key> Reach<'a, K> {
         for &(seed, val) in seeds {
             *self.work.get_mut(seed).ok_or(Error::DimensionMismatch)? = val;
         }
-        Ok(Some(order))
+        Ok(true)
     }
 
     /// Substitutes along `order`, scaling by `diag_inv` unless the diagonal is unit.
@@ -147,14 +160,23 @@ impl<'a, K: Key> Reach<'a, K> {
 
     /// Solves with `L^T`, extending the reach as steps fill in.
     ///
-    /// `L` is stored by column only, so predecessors are found by walking column spans
-    /// below the highest marked step; columns whose span misses the reach cost `O(1)`.
-    fn lower_transpose(&mut self, lower_cols: &Edges) -> Result<(), Error> {
+    /// This is a scan rather than a reach search: `L` is stored by column only, so every
+    /// header in `lower_cols` below the highest marked step is visited, in descending
+    /// order. Each column must be sorted ascending by [`Position`], as factorization
+    /// leaves it, so that its first and last entries bound its span. A column whose span
+    /// misses the reach costs `O(1)`; any other costs its entry count.
+    ///
+    /// Returns `Some(end)` if the reach is or becomes dense. Columns `end..` are then
+    /// solved already, and only the columns below `end` remain for a dense sweep.
+    fn lower_transpose(&mut self, lower_cols: &Edges) -> Result<Option<usize>, Error> {
+        if self.is_dense() {
+            return Ok(Some(lower_cols.len()));
+        }
         let marked = self.marks.touched().iter().map(|key| key.index());
         let Some((mut low, high)) = marked.fold(None, |span: Option<(usize, usize)>, idx| {
             Some(span.map_or((idx, idx), |(lo, hi)| (lo.min(idx), hi.max(idx))))
         }) else {
-            return Ok(());
+            return Ok(None);
         };
         let candidates = lower_cols.as_slice().get(..high).unwrap_or(&[]);
         for (idx, entries) in candidates.iter().enumerate().rev() {
@@ -168,10 +190,13 @@ impl<'a, K: Key> Reach<'a, K> {
             if delta != 0.0 {
                 let step = slot::key_from_usize::<Position>("factor.steps", idx)?;
                 self.subtract(step, delta)?;
+                if self.is_dense() {
+                    return Ok(Some(idx));
+                }
                 low = low.min(idx);
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn marked_dot(&self, entries: &[(Position, f64)]) -> f64 {
@@ -231,11 +256,11 @@ impl<'a, K: Key> Reach<'a, K> {
         for step in steps {
             let slot_val = self.work.get_mut(step).ok_or(Error::DimensionMismatch)?;
             let val = std::mem::take(slot_val);
-            if val.abs().total_cmp(&zero_tol).is_le() {
-                continue;
-            }
             if !val.is_finite() {
                 return Err(Error::NumericalFailure { stage });
+            }
+            if val.abs().total_cmp(&zero_tol).is_le() {
+                continue;
             }
             let key = perm.get(step).copied().ok_or(Error::DimensionMismatch)?;
             self.marks.set(key, val)?;
@@ -320,7 +345,7 @@ pub(super) fn btran(
     for eta in factor.etas.iter().rev() {
         eta.apply_transpose(&mut work);
     }
-    apply_lower_transpose_backward(factor, &mut work);
+    apply_lower_transpose_backward(factor, &mut work, factor.dim);
     unpermute_rows(factor, &work)
 }
 
@@ -356,7 +381,8 @@ fn ftran_reach(
 ) -> Result<(), Error> {
     let stage = "ftran_output";
     let seeds = permuted_seeds(rhs, &factor.inv_row_perm, "ftran_input")?;
-    let Some(order) = reach.search(&seeds, &factor.lower_cols)? else {
+    let mut search = Search::default();
+    if !reach.search(&seeds, &factor.lower_cols, &mut search)? {
         reach.densify(&seeds)?;
         apply_lower_forward(factor, reach.work);
         for eta in &factor.etas {
@@ -364,20 +390,21 @@ fn ftran_reach(
         }
         apply_upper_backward(factor, reach.work);
         return reach.emit(factor.col_perm.keys(), &factor.col_perm, zero_tol, stage);
-    };
-    reach.eliminate(&order, &factor.lower_cols, None)?;
+    }
+    reach.eliminate(&search.order, &factor.lower_cols, None)?;
     for eta in &factor.etas {
         reach.eta_forward(eta)?;
     }
 
     let seeds = reach.nonzeros();
-    let Some(order) = reach.search(&seeds, &factor.upper_cols)? else {
+    if !reach.search(&seeds, &factor.upper_cols, &mut search)? {
         reach.densify(&seeds)?;
         apply_upper_backward(factor, reach.work);
         return reach.emit(factor.col_perm.keys(), &factor.col_perm, zero_tol, stage);
-    };
-    reach.eliminate(&order, &factor.upper_cols, Some(&factor.upper_diag_inv))?;
-    reach.emit(order.into_iter(), &factor.col_perm, zero_tol, stage)
+    }
+    let diag_inv = Some(&factor.upper_diag_inv);
+    reach.eliminate(&search.order, &factor.upper_cols, diag_inv)?;
+    reach.emit(search.order.into_iter(), &factor.col_perm, zero_tol, stage)
 }
 
 /// Sparse BTRAN into `out`, using `work` as scratch.
@@ -412,27 +439,28 @@ fn btran_reach(
 ) -> Result<(), Error> {
     let stage = "btran_output";
     let seeds = permuted_seeds(rhs, &factor.inv_col_perm, "btran_input")?;
-    let Some(order) = reach.search(&seeds, &factor.upper_rows)? else {
+    let mut search = Search::default();
+    if !reach.search(&seeds, &factor.upper_rows, &mut search)? {
         reach.densify(&seeds)?;
         apply_upper_transpose_forward(factor, reach.work);
         for eta in factor.etas.iter().rev() {
             eta.apply_transpose(reach.work);
         }
-        apply_lower_transpose_backward(factor, reach.work);
+        apply_lower_transpose_backward(factor, reach.work, factor.dim);
         return reach.emit(factor.row_perm.keys(), &factor.row_perm, zero_tol, stage);
-    };
-    reach.eliminate(&order, &factor.upper_rows, Some(&factor.upper_diag_inv))?;
+    }
+    let diag_inv = Some(&factor.upper_diag_inv);
+    reach.eliminate(&search.order, &factor.upper_rows, diag_inv)?;
     for eta in factor.etas.iter().rev() {
         reach.eta_transpose(eta)?;
     }
 
-    if reach.is_dense() {
-        let seeds = reach.nonzeros();
-        reach.densify(&seeds)?;
-        apply_lower_transpose_backward(factor, reach.work);
+    if let Some(end) = reach.lower_transpose(&factor.lower_cols)? {
+        let partial = reach.nonzeros();
+        reach.densify(&partial)?;
+        apply_lower_transpose_backward(factor, reach.work, end);
         return reach.emit(factor.row_perm.keys(), &factor.row_perm, zero_tol, stage);
     }
-    reach.lower_transpose(&factor.lower_cols)?;
     let touched = reach.marks.touched().iter();
     let steps: Vec<Position> = touched.map(|key| Position::new(key.get())).collect();
     reach.emit(steps.into_iter(), &factor.row_perm, zero_tol, stage)
@@ -494,8 +522,13 @@ fn apply_upper_transpose_forward(factor: &Factorization, work: &mut IndexVec<Pos
     }
 }
 
-fn apply_lower_transpose_backward(factor: &Factorization, work: &mut IndexVec<Position, f64>) {
-    for idx in (0..factor.dim).rev() {
+/// Solves with `L^T` over the columns below `end`, given that columns `end..` are solved.
+fn apply_lower_transpose_backward(
+    factor: &Factorization,
+    work: &mut IndexVec<Position, f64>,
+    end: usize,
+) {
+    for idx in (0..end).rev() {
         let Ok(step) = slot::key_from_usize::<Position>("factor.steps", idx) else {
             break;
         };
