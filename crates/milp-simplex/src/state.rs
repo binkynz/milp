@@ -92,7 +92,6 @@ impl Status {
     /// or `0.0` when feasible or non-applicable.
     ///
     /// Callers must verify `rc.is_finite()` before treating `0.0` as dual feasible.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
     #[must_use]
     pub(crate) fn dual_violation(self, rc: f64, tol: f64) -> f64 {
         match self {
@@ -111,7 +110,6 @@ impl Status {
     /// violates dual feasibility past `tol`.
     ///
     /// Callers must verify `rc.is_finite()` before treating `None` as dual feasible.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
     #[must_use]
     pub(crate) fn entering_sign(self, rc: f64, tol: f64) -> Option<f64> {
         match self {
@@ -817,7 +815,6 @@ impl State {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] on inconsistent state dimensions.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
     pub(crate) fn sync_all_nonbasic_primals(&mut self, scaling: &Scaling) -> Result<(), Error> {
         for col_idx in 0..self.col_count() {
             let col = slot::key_from_usize::<Col>("state.cols", col_idx)?;

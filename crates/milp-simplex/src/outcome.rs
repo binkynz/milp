@@ -36,9 +36,9 @@ pub enum LpOutcome {
 /// Vectors returned in [`PhaseOutcome::PrimalInfeasible`] and [`PhaseOutcome::DualInfeasible`]
 /// are always in **unscaled** original model coordinates so certification can run directly
 /// against `model`.
-#[expect(
-    dead_code,
-    reason = "contract variants constructed by algorithm modules"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "ray fields read by certifier in solve.rs")
 )]
 #[derive(Clone, Debug)]
 pub(crate) enum PhaseOutcome {

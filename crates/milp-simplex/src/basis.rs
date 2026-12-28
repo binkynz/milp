@@ -122,7 +122,6 @@ impl SimplexCore {
     }
 
     /// Clears the cached LU factorization so subsequent solves cannot reuse a stale basis.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
     pub(crate) fn invalidate_factor(&mut self) {
         self.factor = None;
     }
@@ -134,7 +133,6 @@ impl SimplexCore {
     /// # Errors
     ///
     /// Propagates errors from partition construction, primal sync, or refactorization.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
     pub(crate) fn reset_to_logical(
         &mut self,
         model: &Model,
@@ -155,7 +153,6 @@ impl SimplexCore {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] when `col` is out of bounds.
-    #[expect(dead_code, reason = "consumed by LP engine modules")]
     pub(crate) fn sync_nonbasic_primal(&mut self, col: Col) -> Result<(), Error> {
         self.state.sync_nonbasic_primal(col, &self.scaling)
     }
@@ -166,7 +163,6 @@ impl SimplexCore {
     ///
     /// Returns [`Error::NumericalFailure`] if no factorization exists yet, or
     /// propagates errors from [`Factorization::ftran_sparse`].
-    #[expect(dead_code, reason = "consumed by LP engine modules")]
     pub(crate) fn solve_ftran_sparse(
         &self,
         rhs: &Scattered<Row>,
@@ -185,7 +181,6 @@ impl SimplexCore {
     ///
     /// Returns [`Error::NumericalFailure`] if no factorization exists yet, or
     /// propagates errors from [`Factorization::btran_sparse`].
-    #[expect(dead_code, reason = "consumed by LP engine modules")]
     pub(crate) fn solve_btran_sparse(
         &self,
         rhs: &Scattered<Position>,
@@ -204,7 +199,6 @@ impl SimplexCore {
     ///
     /// Returns [`Error::DimensionMismatch`] when `col` is out of bounds or `out` has
     /// mismatched dimension.
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by LP engine modules"))]
     pub(crate) fn extract_col_sparse(
         &self,
         model: &Model,
