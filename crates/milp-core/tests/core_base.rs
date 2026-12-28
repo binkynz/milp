@@ -243,17 +243,17 @@ fn pacing_enforces_roi_regime_and_cap_clamping() {
     let cap = Work::new(2_097_152);
     let res = RuleAllowance::compute(RuleAllowanceInput {
         root_credit: Work::ZERO,
-        cum_lp_work: Work::new(20_000_000),
+        total_lp_work: Work::new(20_000_000),
         nodes_processed: 0,
         successes: 0,
         calls: 1,
         spent: cap,
         prior_cost: Work::new(100_000),
         relative_gap: None,
-        gap_closed: false,
+        is_gap_closed: false,
         min_useful_floor: Work::ZERO,
         per_call_cap: Some(cap),
-        floor_min_useful: true,
+        use_min_useful_floor: true,
         lp_work_share: DEFAULT_LP_WORK_SHARE,
         call_slice_share: DEFAULT_CALL_SLICE_SHARE,
     });
@@ -263,17 +263,17 @@ fn pacing_enforces_roi_regime_and_cap_clamping() {
 
     let closed = RuleAllowance::compute(RuleAllowanceInput {
         root_credit: Work::from_units(100),
-        cum_lp_work: Work::from_units(1_000),
+        total_lp_work: Work::from_units(1_000),
         nodes_processed: 0,
         successes: 5,
         calls: 5,
         spent: Work::ZERO,
         prior_cost: Work::ZERO,
         relative_gap: None,
-        gap_closed: true,
+        is_gap_closed: true,
         min_useful_floor: Work::ZERO,
         per_call_cap: None,
-        floor_min_useful: false,
+        use_min_useful_floor: false,
         lp_work_share: DEFAULT_LP_WORK_SHARE,
         call_slice_share: DEFAULT_CALL_SLICE_SHARE,
     });

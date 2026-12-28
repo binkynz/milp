@@ -55,11 +55,11 @@ impl Integer for BigInt {
     }
 
     fn trailing_zeros(&self) -> Option<u32> {
-        Self::trailing_zeros(self).map(|zeros| u32::try_from(zeros).unwrap_or(u32::MAX))
+        Self::trailing_zeros(self).map(saturating_u32)
     }
 
     fn bit_length(&self) -> u32 {
-        u32::try_from(self.bits()).unwrap_or(u32::MAX)
+        saturating_u32(self.bits())
     }
 
     fn low_u64(&self) -> u64 {
@@ -109,6 +109,14 @@ impl Integer for BigInt {
             residue
         }
     }
+}
+
+const fn saturating_u32(value: u64) -> u32 {
+    if value > u32::MAX as u64 {
+        return u32::MAX;
+    }
+    let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
 }
 
 #[cfg(test)]

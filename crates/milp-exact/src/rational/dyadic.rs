@@ -162,7 +162,14 @@ fn exact_f64(value: i128) -> Option<f64> {
 
 /// Nearest `f64` to a quotient of positive integers, with ties to even.
 fn nearest(numerator: &BigUint, denominator: &BigUint) -> f64 {
-    let bits = |value: &BigUint| i64::try_from(value.bits()).unwrap_or(i64::MAX);
+    let bits = |value: &BigUint| {
+        let raw = value.bits();
+        if raw > i64::MAX.unsigned_abs() {
+            i64::MAX
+        } else {
+            i64::from_le_bytes(raw.to_le_bytes())
+        }
+    };
     // The quotient lies strictly between `2^(gap - 1)` and `2^(gap + 1)`.
     let gap = bits(numerator) - bits(denominator);
     if gap > 1024 {
@@ -202,6 +209,10 @@ fn nearest(numerator: &BigUint, denominator: &BigUint) -> f64 {
     let round_up = tail > half || (tail == half && mantissa & 1 == 1);
     // The implicit leading bit of a normal mantissa adds one to the exponent field, and a mantissa
     // that rounds up to the next power of two carries into it correctly.
-    let field = u64::try_from(leading + 1022).unwrap_or(0);
+    let field = if leading < -1022 {
+        0
+    } else {
+        (leading + 1022).unsigned_abs()
+    };
     f64::from_bits((field << FRACTION_BITS) + mantissa + u64::from(round_up))
 }

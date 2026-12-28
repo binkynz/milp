@@ -195,6 +195,13 @@ check-hygiene:
         echo "HYGIENE VIOLATION: banned test or assertion pattern found."
         fail=1
     fi
+
+    # Ban silent try_from(...).unwrap_or* fallbacks in production src/.
+    try_from_re='\b(usize|isize|u8|u16|u32|u64|u128|i8|i16|i32|i64|i128)::try_from\([^)]*\)\.unwrap_or'
+    if rg -n --glob 'crates/*/src/**/*.rs' -e "$try_from_re" . ; then
+        echo "HYGIENE VIOLATION: silent try_from(...).unwrap_or* fallback in src/ (use milp_core::util or return Result)."
+        fail=1
+    fi
     exit "$fail"
 
 # Internal helper: run workspace or single-crate tests under a nextest profile (`fast` or `ci`).

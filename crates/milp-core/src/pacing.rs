@@ -16,7 +16,15 @@ pub const WIDE_GAP_THRESHOLD: FiniteF64 = match FiniteF64::new(0.20) {
 };
 
 /// Node-count denominator scale controlling smooth decay of root credit.
-pub const ROOT_CREDIT_NODE_SCALE: f64 = 1_000.0;
+pub const ROOT_CREDIT_NODE_SCALE: FiniteF64 = match FiniteF64::new(1_000.0) {
+    Ok(value) => value,
+    Err(_) => FiniteF64::ONE,
+};
+
+const TWO_SCALE: FiniteF64 = match FiniteF64::new(2.0) {
+    Ok(value) => value,
+    Err(_) => FiniteF64::ONE,
+};
 
 /// Default share of cumulative LP work credited per unit of ROI factor (`50/1000 = 5%`).
 pub const DEFAULT_LP_WORK_SHARE: PerMille = PerMille::new(50);
@@ -30,7 +38,7 @@ pub struct RuleAllowanceInput {
     /// Initial root credit granted before cumulative LP work dominates.
     pub root_credit: Work,
     /// Cumulative committed LP work.
-    pub cum_lp_work: Work,
+    pub total_lp_work: Work,
     /// Committed processed search node count.
     pub nodes_processed: u64,
     /// Empirical improving outcomes (`s`).
@@ -44,13 +52,13 @@ pub struct RuleAllowanceInput {
     /// Relative primal-dual gap (`None` when no finite incumbent or dual bound exists).
     pub relative_gap: Option<FiniteF64>,
     /// Whether the active primal-dual gap is closed (forces regime multiplier `0.0`).
-    pub gap_closed: bool,
+    pub is_gap_closed: bool,
     /// Lower bound on `min_useful` (still clamped by `per_call_cap` when present).
     pub min_useful_floor: Work,
     /// Optional hard cap on a single call slice.
     pub per_call_cap: Option<Work>,
     /// When `true` and funded, floors the damped call slice at `min(min_useful, remaining)`.
-    pub floor_min_useful: bool,
+    pub use_min_useful_floor: bool,
     /// Share of cumulative LP work credited per unit of ROI factor.
     pub lp_work_share: PerMille,
     /// Damping share applied to cumulative LP work and remaining allowance for one slice.
@@ -89,11 +97,11 @@ pub fn roi_factor(successes: u64, calls: u64) -> FiniteF64 {
 /// Returns the gap regime multiplier: `0.0` when closed, `2.0` when open or wide (`> 0.20`),
 /// and `1.0` for moderate/closing gaps (`<= 0.20`).
 #[must_use]
-pub fn regime_multiplier(relative_gap: Option<FiniteF64>, gap_closed: bool) -> FiniteF64 {
-    if gap_closed || relative_gap.is_some_and(|g| g <= FiniteF64::ZERO) {
+pub fn regime_multiplier(relative_gap: Option<FiniteF64>, is_gap_closed: bool) -> FiniteF64 {
+    if is_gap_closed || relative_gap.is_some_and(|g| g <= FiniteF64::ZERO) {
         FiniteF64::ZERO
     } else if relative_gap.is_none_or(|g| g > WIDE_GAP_THRESHOLD) {
-        FiniteF64::new(2.0).unwrap_or(FiniteF64::ONE)
+        TWO_SCALE
     } else {
         FiniteF64::ONE
     }
@@ -104,14 +112,14 @@ impl RuleAllowance {
     #[must_use]
     pub fn compute(input: RuleAllowanceInput) -> RuleAllowance {
         let roi = roi_factor(input.successes, input.calls);
-        let regime = regime_multiplier(input.relative_gap, input.gap_closed);
+        let regime = regime_multiplier(input.relative_gap, input.is_gap_closed);
 
         let allowance = if regime == FiniteF64::ZERO {
             Work::ZERO
         } else {
-            let decay = 1.0 + u64_to_f64(input.nodes_processed) / ROOT_CREDIT_NODE_SCALE;
+            let decay = 1.0 + u64_to_f64(input.nodes_processed) / ROOT_CREDIT_NODE_SCALE.get();
             let root_term = u64_to_f64(input.root_credit.get()) / decay;
-            let lp_credit = input.cum_lp_work.scale(input.lp_work_share);
+            let lp_credit = input.total_lp_work.scale(input.lp_work_share);
             let lp_term = u64_to_f64(lp_credit.get()) * roi.get();
             Work::new(f64_to_u64_saturating((root_term + lp_term) * regime.get()))
         };
@@ -129,10 +137,10 @@ impl RuleAllowance {
             min_useful = min_useful.min(cap);
         }
 
-        let lp_damped = input.cum_lp_work.scale(input.call_slice_share);
+        let lp_damped = input.total_lp_work.scale(input.call_slice_share);
         let rem_damped = remaining.scale(input.call_slice_share);
         let damped = lp_damped.min(rem_damped);
-        let mut slice = if input.floor_min_useful {
+        let mut slice = if input.use_min_useful_floor {
             damped.max(min_useful.min(remaining))
         } else {
             damped
