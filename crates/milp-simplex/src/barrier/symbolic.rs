@@ -4,7 +4,8 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::usize_to_u64;
 
-use super::ordering::{Adjacency, DenseSplit, Ordering, compute_amd_ordering};
+use super::ordering::{Adjacency, DenseSplit, Ordering};
+use super::ordering_cost::select_best_ordering;
 use super::standard::StandardForm;
 use crate::types::{Error, RunControl};
 
@@ -56,8 +57,8 @@ pub(super) fn walk_row_pattern(
 }
 
 impl SymbolicFactor {
-    /// Builds the dense-column split, AMD ordering, elimination tree, and static CSC `L` pattern
-    /// for `std_lp`.
+    /// Builds the dense-column split, deterministic ordering tournament (AMD, AMF, and level-set
+    /// Nested Dissection), elimination tree, and static CSC `L` pattern for `std_lp`.
     ///
     /// # Errors
     ///
@@ -83,7 +84,7 @@ impl SymbolicFactor {
         control: &mut RunControl<'_>,
     ) -> Result<Self, Error> {
         let adj = build_adjacency_graph(std_lp, &dense, control)?;
-        let ordering = compute_amd_ordering(&adj, control)?;
+        let ordering = select_best_ordering(&adj, control)?;
         Self::from_ordering(std_lp, ordering, dense, control)
     }
 
@@ -169,7 +170,7 @@ impl SymbolicFactor {
 
             if new_k.trailing_zeros() >= 4 || ops > 64 {
                 let charge = usize_to_u64(ops.saturating_add(stack.len()).max(1));
-                if !control.charge_ops(CounterFamily::Detection, Ops::new(charge)) {
+                if !control.charge_ops(CounterFamily::Factorisation, Ops::new(charge)) {
                     return Err(Error::LimitReached);
                 }
             }
@@ -226,9 +227,10 @@ fn build_adjacency_graph(
 ) -> Result<Adjacency, Error> {
     let dim = std_lp.row_count;
     let mut ptr = Vec::with_capacity(dim.saturating_add(1));
-    let mut idx = Vec::new();
+    let mut idx = Vec::with_capacity(std_lp.by_col.nnz().min(dim.saturating_mul(16)));
     let mut mark = vec![0_usize; dim];
     let mut stamp = 0_usize;
+    let mut ops_acc = 0_u64;
     ptr.push(0);
 
     for old_k in 0..dim {
@@ -242,12 +244,17 @@ fn build_adjacency_graph(
             Ok(())
         })?;
         ptr.push(idx.len());
-        if old_k.trailing_zeros() >= 4 || visited > 64 {
-            let charge = usize_to_u64(visited.max(1));
-            if !control.charge_ops(CounterFamily::Detection, Ops::new(charge)) {
+        ops_acc = ops_acc.saturating_add(usize_to_u64(visited.max(1)));
+        if ops_acc >= 512 || (old_k & 31) == 31 {
+            let charge = ops_acc;
+            ops_acc = 0;
+            if !control.charge_ops(CounterFamily::Factorisation, Ops::new(charge)) {
                 return Err(Error::LimitReached);
             }
         }
+    }
+    if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
+        return Err(Error::LimitReached);
     }
     Adjacency::new(ptr, idx)
 }

@@ -1,16 +1,60 @@
-//! Deterministic approximate minimum-degree (AMD) fill-reducing ordering and dense-column
-//! splitting (`DenseSplit`) for the barrier normal equations `A D A^T`.
+//! Deterministic approximate minimum-degree (AMD) fill-reducing ordering, shared priority
+//! queue, and dense-column splitting (`DenseSplit`) for the barrier normal equations `A D A^T`.
+
+use core::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::BitSet;
 use milp_core::util::usize_to_u64;
 
+use super::ordering_graph::{QuotientGraph, QuotientScratch};
 use super::standard::{StandardForm, StdCol};
-use crate::types::{Error, LpRow, RunControl};
+use crate::types::{Error, RunControl};
 
 const DEFAULT_MIN_ROWS_FOR_SPLIT: usize = 32;
+const DEFAULT_MIN_COL_NNZ_FLOOR: usize = 20;
+const DEFAULT_MIN_COL_NNZ_CAP: usize = 128;
 const DEFAULT_MAX_DENSE_COLS: usize = 64;
-const MAX_CLIQUE_DEGREE: usize = 96;
+
+/// Deterministic dense-hub postponement threshold shared by quotient-graph AMD/AMF and Nested
+/// Dissection (`max(64, 6 * floor(sqrt(dim)))`).
+#[must_use]
+pub(super) const fn dense_hub_threshold(dim: usize) -> usize {
+    let scaled = dim.isqrt().saturating_mul(6);
+    if scaled > 64 { scaled } else { 64 }
+}
+
+/// Advances a reusable generation stamp, clearing `mark` only on wrap-around.
+pub(super) fn next_stamp(mark: &mut [usize], stamp: &mut usize) -> usize {
+    *stamp = stamp.wrapping_add(1);
+    if *stamp == 0 {
+        mark.fill(0);
+        *stamp = 1;
+    }
+    *stamp
+}
+
+/// Charges accumulated `ops_acc` to `control` under `family` once it reaches `threshold`.
+///
+/// # Errors
+///
+/// Returns [`Error::LimitReached`] when `control` stops.
+pub(super) fn charge_if_large(
+    ops_acc: &mut u64,
+    threshold: u64,
+    family: CounterFamily,
+    control: &mut RunControl<'_>,
+) -> Result<(), Error> {
+    if *ops_acc >= threshold {
+        let charge = *ops_acc;
+        *ops_acc = 0;
+        if !control.charge_ops(family, Ops::new(charge)) {
+            return Err(Error::LimitReached);
+        }
+    }
+    Ok(())
+}
 
 /// Permutation pair mapping between original row indices and elimination order.
 ///
@@ -113,14 +157,6 @@ impl Adjacency {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "caller pre-validates idx < dim <= u32::MAX once at entry"
-)]
-const fn row_key(idx: usize) -> LpRow {
-    LpRow::new(idx as u32)
-}
-
 /// Partition separating dense columns from the sparse normal-equations graph so dense columns
 /// are handled via Sherman-Morrison-Woodbury instead of blowing up Cholesky fill-in.
 #[derive(Clone, Debug)]
@@ -152,13 +188,15 @@ impl DenseSplit {
         u32::try_from(idx).is_ok_and(|raw| self.mask.contains(StdCol::new(raw)))
     }
 
-    /// Detects dense columns using default heuristics calibrated for sparse LP normal equations.
+    /// Detects dense columns using capped thresholds calibrated so medium-dense linking columns
+    /// in large sparse LPs are routed through SMW rather than inducing dense Cholesky fill-in.
     ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] if column counts overflow `u32`.
     pub(super) fn detect(std_lp: &StandardForm) -> Result<Self, Error> {
-        let min_nnz = (std_lp.row_count / 10).max(20);
+        let min_nnz =
+            (std_lp.row_count / 10).clamp(DEFAULT_MIN_COL_NNZ_FLOOR, DEFAULT_MIN_COL_NNZ_CAP);
         let max_cols = DEFAULT_MAX_DENSE_COLS.min(std_lp.row_count / 4);
         Self::detect_with_threshold(std_lp, DEFAULT_MIN_ROWS_FOR_SPLIT, min_nnz, max_cols)
     }
@@ -201,11 +239,158 @@ impl DenseSplit {
     }
 }
 
-/// Computes a deterministic approximate minimum-degree ordering for the symmetric off-diagonal
-/// adjacency lists `adj` (length `dim`), breaking ties by lowest original index.
+/// Deterministic min-priority queue over `(score, node)` with lazy invalidation and bounded
+/// compaction, breaking score ties by lowest original vertex index in `O(log n)`.
+pub(super) struct ScoreQueue {
+    scores: Vec<Option<u64>>,
+    heap: BinaryHeap<Reverse<(u64, usize)>>,
+}
+
+impl ScoreQueue {
+    fn new(dim: usize) -> Self {
+        Self {
+            scores: vec![None; dim],
+            heap: BinaryHeap::with_capacity(dim),
+        }
+    }
+
+    fn push_initial(&mut self, node: usize, score: u64) -> Result<(), Error> {
+        *self.scores.get_mut(node).ok_or(Error::DimensionMismatch)? = Some(score);
+        self.heap.push(Reverse((score, node)));
+        Ok(())
+    }
+
+    /// Updates `node`'s priority score, compacting stale entries when bloat exceeds 4x alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `node` is out of bounds or [`Error::LimitReached`]
+    /// when `control` stops during compaction.
+    pub(super) fn update(
+        &mut self,
+        node: usize,
+        score: u64,
+        alive_count: usize,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        let slot = self.scores.get_mut(node).ok_or(Error::DimensionMismatch)?;
+        if *slot == Some(score) {
+            return Ok(());
+        }
+        *slot = Some(score);
+        self.heap.push(Reverse((score, node)));
+        if self.heap.len() > alive_count.saturating_mul(4).saturating_add(1024) {
+            self.compact(control)?;
+        }
+        Ok(())
+    }
+
+    fn pop_min(&mut self) -> Result<Option<usize>, Error> {
+        while let Some(Reverse((score, node))) = self.heap.pop() {
+            let cur = self
+                .scores
+                .get(node)
+                .copied()
+                .ok_or(Error::DimensionMismatch)?;
+            if cur == Some(score) {
+                *self.scores.get_mut(node).ok_or(Error::DimensionMismatch)? = None;
+                return Ok(Some(node));
+            }
+        }
+        Ok(None)
+    }
+
+    fn compact(&mut self, control: &mut RunControl<'_>) -> Result<(), Error> {
+        self.heap.clear();
+        let mut ops_acc = 0_u64;
+        for (node, &score) in self.scores.iter().enumerate() {
+            ops_acc = ops_acc.saturating_add(1);
+            if let Some(s) = score {
+                self.heap.push(Reverse((s, node)));
+            }
+            charge_if_large(&mut ops_acc, 4096, CounterFamily::Factorisation, control)?;
+        }
+        if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
+            return Err(Error::LimitReached);
+        }
+        Ok(())
+    }
+}
+
+/// External adjacency summary passed to quotient-graph scoring functions (AMD / AMF).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ElemStats {
+    /// Size of the newly formed clique excluding the vertex being scored.
+    pub(super) lp_ext: usize,
+    /// Number of surviving direct variable neighbors outside the new clique.
+    pub(super) vlen_ext: usize,
+    /// Sum of external cardinalities across surviving older elements.
+    pub(super) sum_elem_ext: usize,
+    /// Cross-pair fill edges between the new clique and surviving older elements.
+    pub(super) cross_fill: u64,
+    /// Total cardinality accumulated across the new clique and surviving older elements.
+    pub(super) seen_fill: u64,
+}
+
+/// Runs the shared flat-arena quotient-graph ordering driver with caller-supplied initial and
+/// dynamic pivot scoring functions.
 ///
-/// Dense hubs exceeding `MAX_CLIQUE_DEGREE` are postponed to the end of the elimination order
-/// so clique updates stay bounded in both time and memory.
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] on malformed adjacency indices or [`Error::LimitReached`]
+/// when `control` stops.
+pub(super) fn run_quotient_ordering(
+    adj: &Adjacency,
+    init_score: impl Fn(usize) -> u64,
+    score_fn: impl Fn(&ElemStats, usize) -> u64,
+    control: &mut RunControl<'_>,
+) -> Result<Ordering, Error> {
+    let dim = adj.dim();
+    if dim <= 2 {
+        return Ok(Ordering::identity(dim));
+    }
+    let mut scratch = QuotientScratch::new(dim);
+    let (mut graph, postponed) =
+        QuotientGraph::from_adjacency(adj, dense_hub_threshold(dim), &mut scratch, control)?;
+    let mut queue = ScoreQueue::new(dim);
+    for u in 0..dim {
+        if graph.is_alive(u)? {
+            queue.push_initial(u, init_score(graph.degree(u)?))?;
+        }
+    }
+
+    let mut perm = Vec::with_capacity(dim);
+    let mut inv_perm = vec![0_usize; dim];
+    let mut ops_acc = 0_u64;
+    let mut step = 0_usize;
+
+    while let Some(pivot) = queue.pop_min()? {
+        *inv_perm.get_mut(pivot).ok_or(Error::DimensionMismatch)? = perm.len();
+        perm.push(pivot);
+        let ops = graph.eliminate_pivot(pivot, &mut scratch, &mut queue, &score_fn, control)?;
+        ops_acc = ops_acc.saturating_add(ops);
+        step = step.saturating_add(1);
+        if ops_acc >= 512 || step.trailing_zeros() >= 5 {
+            let charge = ops_acc.max(1);
+            ops_acc = 0;
+            if !control.charge_ops(CounterFamily::Factorisation, Ops::new(charge)) {
+                return Err(Error::LimitReached);
+            }
+        }
+    }
+    for &(_, hub) in &postponed {
+        *inv_perm.get_mut(hub).ok_or(Error::DimensionMismatch)? = perm.len();
+        perm.push(hub);
+    }
+    if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
+        return Err(Error::LimitReached);
+    }
+
+    Ordering::new(perm, inv_perm)
+}
+
+/// Computes a deterministic approximate minimum-degree ordering on a flat-arena quotient graph,
+/// breaking ties by lowest original vertex index.
 ///
 /// # Errors
 ///
@@ -215,229 +400,17 @@ pub(super) fn compute_amd_ordering(
     adj: &Adjacency,
     control: &mut RunControl<'_>,
 ) -> Result<Ordering, Error> {
-    let dim = adj.dim();
-    if dim <= 2 {
-        return Ok(Ordering::identity(dim));
-    }
-    let dim_u32 = u32::try_from(dim).map_err(|_| Error::DimensionMismatch)?;
-    let mut alive = BitSet::new(dim_u32);
-    let mut work_adj: Vec<Vec<usize>> = Vec::with_capacity(dim);
-    let mut degree = Vec::with_capacity(dim);
-    let mut postponed: Vec<usize> = Vec::new();
-    let mut post_mark = BitSet::new(dim_u32);
-
-    // Bucketed doubly-linked degree lists: push/remove are O(1); min-degree pick advances past
-    // empty buckets and scans the active bucket linearly for lowest-index deterministic tie-breaks.
-    let mut head = vec![usize::MAX; dim];
-    let mut next = vec![usize::MAX; dim];
-    let mut prev = vec![usize::MAX; dim];
-
-    for u in 0..dim {
-        let nbrs = adj.neighbors(u)?;
-        work_adj.push(nbrs.to_vec());
-        let u_id = row_key(u);
-        let _ = alive.insert(u_id);
-        let deg = nbrs.len().min(dim.saturating_sub(1));
-        degree.push(deg);
-        if deg > MAX_CLIQUE_DEGREE {
-            postponed.push(u);
-            let _ = post_mark.insert(u_id);
-        } else {
-            bucket_push(&mut head, &mut next, &mut prev, u, deg)?;
-        }
-    }
-
-    let mut perm = Vec::with_capacity(dim);
-    let mut inv_perm = vec![0_usize; dim];
-    let mut mark = vec![0_usize; dim];
-    let mut stamp = 0_usize;
-    let mut min_deg = 0_usize;
-    let mut neighbors = Vec::new();
-    let mut filtered = Vec::new();
-
-    for step in 0..dim {
-        if step.trailing_zeros() >= 5 && !control.charge_ops(CounterFamily::Detection, Ops::new(32))
-        {
-            return Err(Error::LimitReached);
-        }
-
-        let Some(pivot) = pop_min_degree(&mut head, &mut next, &mut prev, &mut min_deg)? else {
-            break;
-        };
-        let p_id = row_key(pivot);
-        if !alive.contains(p_id) {
-            continue;
-        }
-        alive.remove(p_id);
-        *inv_perm.get_mut(pivot).ok_or(Error::DimensionMismatch)? = perm.len();
-        perm.push(pivot);
-
-        // Collect currently alive, non-postponed neighbors.
-        neighbors.clear();
-        let raw_nbrs = std::mem::take(work_adj.get_mut(pivot).ok_or(Error::DimensionMismatch)?);
-        for v in raw_nbrs {
-            if v >= dim {
-                return Err(Error::DimensionMismatch);
-            }
-            let v_id = row_key(v);
-            if alive.contains(v_id) && !post_mark.contains(v_id) {
-                neighbors.push(v);
-            }
-        }
-        if neighbors.len() > MAX_CLIQUE_DEGREE {
-            continue;
-        }
-
-        // Remove pivot from neighbors and form bounded clique among active neighbors.
-        let mut ops = neighbors.len();
-        for &u in &neighbors {
-            stamp = stamp.wrapping_add(1);
-            if stamp == 0 {
-                mark.fill(0);
-                stamp = 1;
-            }
-            let u_id = row_key(u);
-            let old_deg = *degree.get(u).ok_or(Error::DimensionMismatch)?;
-            bucket_remove(&mut head, &mut next, &mut prev, u, old_deg)?;
-
-            let list = work_adj.get_mut(u).ok_or(Error::DimensionMismatch)?;
-            filtered.clear();
-            for &w in list.iter() {
-                if w >= dim {
-                    return Err(Error::DimensionMismatch);
-                }
-                if w == pivot || !alive.contains(row_key(w)) {
-                    continue;
-                }
-                *mark.get_mut(w).ok_or(Error::DimensionMismatch)? = stamp;
-                filtered.push(w);
-            }
-            for &w in &neighbors {
-                if w != u {
-                    let m = mark.get_mut(w).ok_or(Error::DimensionMismatch)?;
-                    if *m != stamp {
-                        *m = stamp;
-                        filtered.push(w);
-                        ops = ops.saturating_add(1);
-                    }
-                }
-            }
-            std::mem::swap(list, &mut filtered);
-            let new_deg = list.len().min(dim.saturating_sub(1));
-            *degree.get_mut(u).ok_or(Error::DimensionMismatch)? = new_deg;
-            if new_deg > MAX_CLIQUE_DEGREE {
-                postponed.push(u);
-                let _ = post_mark.insert(u_id);
-            } else {
-                bucket_push(&mut head, &mut next, &mut prev, u, new_deg)?;
-                if new_deg < min_deg {
-                    min_deg = new_deg;
-                }
-            }
-        }
-        if ops > 64 && !control.charge_ops(CounterFamily::Detection, Ops::new(usize_to_u64(ops))) {
-            return Err(Error::LimitReached);
-        }
-    }
-
-    // Append postponed dense rows deterministically by (ascending degree, ascending index).
-    postponed.sort_unstable();
-    postponed.dedup();
-    let mut postponed_ranked: Vec<(usize, usize)> = postponed
-        .into_iter()
-        .map(|u| {
-            let d = degree.get(u).copied().ok_or(Error::DimensionMismatch)?;
-            Ok((d, u))
-        })
-        .collect::<Result<_, Error>>()?;
-    postponed_ranked.sort_unstable();
-    for (_, u) in postponed_ranked {
-        let u_id = row_key(u);
-        if alive.contains(u_id) {
-            alive.remove(u_id);
-            *inv_perm.get_mut(u).ok_or(Error::DimensionMismatch)? = perm.len();
-            perm.push(u);
-        }
-    }
-    // Safety sweep for any remaining node not yet placed.
-    for u in 0..dim {
-        let u_id = row_key(u);
-        if alive.contains(u_id) {
-            alive.remove(u_id);
-            *inv_perm.get_mut(u).ok_or(Error::DimensionMismatch)? = perm.len();
-            perm.push(u);
-        }
-    }
-
-    Ordering::new(perm, inv_perm)
-}
-
-fn bucket_push(
-    head: &mut [usize],
-    next: &mut [usize],
-    prev: &mut [usize],
-    node: usize,
-    deg: usize,
-) -> Result<(), Error> {
-    let h = head.get_mut(deg).ok_or(Error::DimensionMismatch)?;
-    let old = *h;
-    *h = node;
-    *prev.get_mut(node).ok_or(Error::DimensionMismatch)? = usize::MAX;
-    *next.get_mut(node).ok_or(Error::DimensionMismatch)? = old;
-    if old != usize::MAX {
-        *prev.get_mut(old).ok_or(Error::DimensionMismatch)? = node;
-    }
-    Ok(())
-}
-
-fn bucket_remove(
-    head: &mut [usize],
-    next: &mut [usize],
-    prev: &mut [usize],
-    node: usize,
-    deg: usize,
-) -> Result<(), Error> {
-    let p = *prev.get(node).ok_or(Error::DimensionMismatch)?;
-    let n = *next.get(node).ok_or(Error::DimensionMismatch)?;
-    if p == usize::MAX {
-        let h = head.get_mut(deg).ok_or(Error::DimensionMismatch)?;
-        if *h == node {
-            *h = n;
-        }
-    } else {
-        *next.get_mut(p).ok_or(Error::DimensionMismatch)? = n;
-    }
-    if n != usize::MAX {
-        *prev.get_mut(n).ok_or(Error::DimensionMismatch)? = p;
-    }
-    *prev.get_mut(node).ok_or(Error::DimensionMismatch)? = usize::MAX;
-    *next.get_mut(node).ok_or(Error::DimensionMismatch)? = usize::MAX;
-    Ok(())
-}
-
-fn pop_min_degree(
-    head: &mut [usize],
-    next: &mut [usize],
-    prev: &mut [usize],
-    min_deg: &mut usize,
-) -> Result<Option<usize>, Error> {
-    let limit = head.len();
-    while *min_deg < limit {
-        let cur = *head.get(*min_deg).ok_or(Error::DimensionMismatch)?;
-        if cur != usize::MAX {
-            // Pick deterministically the lowest-index node in the minimum-degree bucket.
-            let mut best = cur;
-            let mut scan = *next.get(cur).ok_or(Error::DimensionMismatch)?;
-            while scan != usize::MAX {
-                if scan < best {
-                    best = scan;
-                }
-                scan = *next.get(scan).ok_or(Error::DimensionMismatch)?;
-            }
-            bucket_remove(head, next, prev, best, *min_deg)?;
-            return Ok(Some(best));
-        }
-        *min_deg = min_deg.saturating_add(1);
-    }
-    Ok(None)
+    run_quotient_ordering(
+        adj,
+        usize_to_u64,
+        |s, max_deg| {
+            let deg = s
+                .lp_ext
+                .saturating_add(s.vlen_ext)
+                .saturating_add(s.sum_elem_ext)
+                .min(max_deg);
+            usize_to_u64(deg)
+        },
+        control,
+    )
 }

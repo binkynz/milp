@@ -1,7 +1,8 @@
 //! Deterministic multi-worker LP race over [`milp_core::exec::Execution`] and
 //! [`Session::fork`], sharing immutable `Arc<SharedLpCore>` with zero matrix cloning.
 //!
-//! Roster: `W >= 3` executes `(Dual, Primal, Barrier)` and `W == 2` executes `(Dual, Primal)`.
+//! Roster: `W >= 3` executes `(Dual, Primal, Barrier)`; `W == 2` executes `(Dual, Barrier)` on
+//! large/wide or large/dense structural profiles and `(Dual, Primal)` otherwise.
 //! Workers share an `Arc<AtomicU64>` ceiling
 //! lowered by every certified terminal outcome. After the synchronous epoch drains, the
 //! certified winner with minimum `(finish_work, WorkerId)` is selected, worker [`ClockDelta`]s
@@ -18,7 +19,7 @@ use milp_core::coord::WorkerId;
 use milp_core::exec::{Execution, WorkerCount};
 
 use super::barrier_run::solve_with_barrier;
-use super::dispatch::{EngineChoice, SimplexEngine};
+use super::dispatch::{EngineChoice, LpProfile, SimplexEngine};
 use super::{LpOutcome, Session};
 use crate::simplex::{EdgeWeightEngine, EngineState};
 use crate::types::{Col, Error, Position, RunControl, RunLimits, Stage, StopKind, Tallies};
@@ -46,9 +47,9 @@ struct WorkerReport {
     warm: Option<WorkerWarmState>,
 }
 
-/// Returns the deterministic concurrent engine roster for `workers`.
+/// Returns the deterministic, profile-aware concurrent engine roster for `workers`.
 #[must_use]
-pub(super) fn worker_roster(workers: WorkerCount) -> Vec<EngineChoice> {
+pub(super) fn worker_roster(workers: WorkerCount, profile: LpProfile) -> Vec<EngineChoice> {
     if workers.get() >= 3 {
         vec![
             EngineChoice::Dual,
@@ -56,7 +57,11 @@ pub(super) fn worker_roster(workers: WorkerCount) -> Vec<EngineChoice> {
             EngineChoice::Barrier,
         ]
     } else if workers.get() >= 2 {
-        vec![EngineChoice::Dual, EngineChoice::Primal]
+        if profile.prefers_barrier_pair() {
+            vec![EngineChoice::Dual, EngineChoice::Barrier]
+        } else {
+            vec![EngineChoice::Dual, EngineChoice::Primal]
+        }
     } else {
         vec![EngineChoice::Dual]
     }
@@ -78,7 +83,7 @@ pub(super) fn solve_concurrent(
             primal: None,
         });
     }
-    let roster = worker_roster(exec.workers());
+    let roster = worker_roster(exec.workers(), session.profile());
     if roster.len() <= 1 {
         let Some(&choice) = roster.first() else {
             return Err(Error::DimensionMismatch);

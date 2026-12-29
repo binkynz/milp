@@ -5,6 +5,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use super::cholesky::{CholeskyWork, FactorStatus};
+use super::ordering::charge_if_large;
 use super::standard::StandardForm;
 use super::symbolic::SymbolicFactor;
 use crate::types::{Error, RunControl};
@@ -80,9 +81,11 @@ impl DenseSmw {
 
         // Assemble symmetric complement C = D_d^{-1} + A_d^T W in lower triangle of l_dense.
         self.l_dense.fill(0.0);
+        let mut ops_acc = 0_u64;
         for (a, &col_a) in symbolic.dense.cols().iter().enumerate() {
             let da = *diag_d.get(col_a).ok_or(Error::DimensionMismatch)?;
             let (rows_a, vals_a) = std_lp.col(col_a)?;
+            let row_ops = usize_to_u64(rows_a.len().max(1));
             for b in 0..=a {
                 let start_b = b.saturating_mul(dim);
                 let w_b = self
@@ -97,6 +100,8 @@ impl DenseSmw {
                     .l_dense
                     .get_mut(a.saturating_mul(kd).saturating_add(b))
                     .ok_or(Error::DimensionMismatch)? = acc;
+                ops_acc = ops_acc.saturating_add(row_ops);
+                charge_if_large(&mut ops_acc, 2048, CounterFamily::Factorisation, control)?;
             }
         }
 
@@ -122,6 +127,8 @@ impl DenseSmw {
                 }
                 sum -= (l_jk * l_jk) / inv_dk;
             }
+            ops_acc = ops_acc.saturating_add(usize_to_u64(j.max(1)));
+            charge_if_large(&mut ops_acc, 2048, CounterFamily::Factorisation, control)?;
             if !sum.is_finite() {
                 return Ok(FactorStatus::Singular);
             }
@@ -141,6 +148,7 @@ impl DenseSmw {
             *self.d_inv.get_mut(j).ok_or(Error::DimensionMismatch)? = inv_sum;
             min_diag = f64_min(min_diag, sum);
             max_diag = f64_max(max_diag, sum);
+            let col_ops = usize_to_u64(j.max(1));
             for i in j.saturating_add(1)..kd {
                 let mut acc = *self
                     .l_dense
@@ -166,7 +174,12 @@ impl DenseSmw {
                     .l_dense
                     .get_mut(i.saturating_mul(kd).saturating_add(j))
                     .ok_or(Error::DimensionMismatch)? = l_ij;
+                ops_acc = ops_acc.saturating_add(col_ops);
+                charge_if_large(&mut ops_acc, 2048, CounterFamily::Factorisation, control)?;
             }
+        }
+        if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
+            return Err(Error::LimitReached);
         }
         Ok(FactorStatus::Ok {
             num_shifts,

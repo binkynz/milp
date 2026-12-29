@@ -730,7 +730,14 @@ fn three_worker_concurrent_race_includes_barrier_and_is_deterministic() {
     let model = small_lp();
     let w3 = WorkerCount::new(3).expect("w3");
     let exec3 = Execution::Dedicated(w3);
-    assert_eq!(super::concurrent::worker_roster(w3).len(), 3);
+    let normal = LpProfile {
+        rows: AUTO_CONCURRENT_DIM,
+        cols: AUTO_CONCURRENT_DIM,
+        nnz: 10_000,
+        warm_primal_feasible: None,
+        has_cuts: false,
+    };
+    assert_eq!(super::concurrent::worker_roster(w3, normal).len(), 3);
     let auto_pol = Policy::new()
         .with_strategy(SolveStrategy::Auto)
         .with_engine(EngineKind::Auto);
@@ -746,6 +753,184 @@ fn three_worker_concurrent_race_includes_barrier_and_is_deterministic() {
     assert_eq!(r1, r2);
     assert_eq!(t1, t2);
     assert!(matches!(r1, LpOutcome::Optimal(_)));
+}
+
+#[test]
+fn worker_roster_selects_barrier_pair_for_wide_or_dense_profiles() {
+    use super::dispatch::EngineChoice;
+
+    let w1 = WorkerCount::ONE;
+    let w2 = WorkerCount::new(2).expect("w2");
+    let w3 = WorkerCount::new(3).expect("w3");
+
+    let normal = LpProfile {
+        rows: 5_000,
+        cols: 8_000,
+        nnz: 40_000,
+        warm_primal_feasible: None,
+        has_cuts: false,
+    };
+    let wide_large = LpProfile {
+        rows: 10_000,
+        cols: 200_000,
+        nnz: 1_000_000,
+        warm_primal_feasible: None,
+        has_cuts: false,
+    };
+    let wide_threshold = LpProfile {
+        rows: 1_000,
+        cols: 4_000,
+        nnz: 100_000,
+        warm_primal_feasible: None,
+        has_cuts: false,
+    };
+    let dense_large = LpProfile {
+        rows: 2_500,
+        cols: 5_000,
+        nnz: 260_000,
+        warm_primal_feasible: None,
+        has_cuts: false,
+    };
+
+    assert_eq!(
+        super::concurrent::worker_roster(w1, wide_large),
+        vec![EngineChoice::Dual]
+    );
+    assert_eq!(
+        super::concurrent::worker_roster(w2, normal),
+        vec![EngineChoice::Dual, EngineChoice::Primal]
+    );
+    assert_eq!(
+        super::concurrent::worker_roster(w2, wide_large),
+        vec![EngineChoice::Dual, EngineChoice::Barrier]
+    );
+    assert_eq!(
+        super::concurrent::worker_roster(w2, wide_threshold),
+        vec![EngineChoice::Dual, EngineChoice::Barrier]
+    );
+    assert_eq!(
+        super::concurrent::worker_roster(w2, dense_large),
+        vec![EngineChoice::Dual, EngineChoice::Barrier]
+    );
+    assert_eq!(
+        super::concurrent::worker_roster(w3, normal),
+        vec![
+            EngineChoice::Dual,
+            EngineChoice::Primal,
+            EngineChoice::Barrier,
+        ]
+    );
+    assert_eq!(
+        super::concurrent::worker_roster(w3, wide_large),
+        vec![
+            EngineChoice::Dual,
+            EngineChoice::Primal,
+            EngineChoice::Barrier,
+        ]
+    );
+}
+
+#[test]
+fn prefers_barrier_pair_boundary_values() {
+    let make = |rows, cols, nnz| LpProfile {
+        rows,
+        cols,
+        nnz,
+        warm_primal_feasible: None,
+        has_cuts: false,
+    };
+    // Just below each threshold -> false.
+    assert!(!make(1_000, 3_999, 100_000).prefers_barrier_pair());
+    assert!(!make(1_000, 4_000, 99_999).prefers_barrier_pair());
+    assert!(!make(2_000, 2_000, 249_999).prefers_barrier_pair());
+    assert!(!make(1_999, 2_000, 250_000).prefers_barrier_pair());
+    // Exact boundary hits -> true.
+    assert!(make(1_000, 4_000, 100_000).prefers_barrier_pair());
+    assert!(make(2_000, 2_000, 250_000).prefers_barrier_pair());
+}
+
+#[test]
+fn barrier_crossover_certifies_grid_and_dense_column_lps() {
+    let barrier_pol = Policy::new()
+        .with_strategy(SolveStrategy::Barrier)
+        .with_engine(EngineKind::Auto);
+    let exec = Execution::Inline;
+
+    // 1. Medium sparse grid LP (10x10 nodes, 180 edge constraints):
+    //    min -sum x_u  s.t. x_u + x_v <= 2 on edges, 0 <= x_u <= 2 -> exact opt = -100.
+    let side = 10;
+    let dim = side * side;
+    let mut g = Model::builder().with_sense(ObjSense::Minimize);
+    let xs: Vec<_> = (0..dim)
+        .map(|_| g.add_var(iv(Some(0), Some(2)), -1).expect("x"))
+        .collect();
+    for r in 0..side {
+        for c in 0..side {
+            let u = r * side + c;
+            if c + 1 < side {
+                let _ = g
+                    .add_row_with_entries(
+                        iv(None, Some(2)),
+                        &[(*xs.get(u).expect("u"), 1), (*xs.get(u + 1).expect("r"), 1)],
+                    )
+                    .expect("h");
+            }
+            if r + 1 < side {
+                let _ = g
+                    .add_row_with_entries(
+                        iv(None, Some(2)),
+                        &[
+                            (*xs.get(u).expect("u"), 1),
+                            (*xs.get(u + side).expect("d"), 1),
+                        ],
+                    )
+                    .expect("v");
+            }
+        }
+    }
+    let grid = g.build().expect("grid");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let LpOutcome::Optimal(grid_cert) =
+        solve(&grid, &barrier_pol, &exec, &mut ctrl).expect("grid barrier+crossover")
+    else {
+        panic!("expected Optimal certificate on grid LP");
+    };
+    grid_cert
+        .verify_against(WorkingView::from_model(&grid))
+        .expect("grid cert verify");
+    assert_eq!(grid_cert.objective(), &CertValue::from_i64(-100));
+
+    // 2. Dense-column LP (80 rows, 1 full dense linking column -> triggers DenseSplit + SMW):
+    //    min -sum x_i - 2*d  s.t. x_i + x_{i-1} + d <= 5, 0 <= x_i, d <= 10 -> exact opt = -200.
+    let rows = 80;
+    let mut d = Model::builder().with_sense(ObjSense::Minimize);
+    let mut vars = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        vars.push(d.add_var(iv(Some(0), Some(10)), -1).expect("x"));
+    }
+    let dense = d.add_var(iv(Some(0), Some(10)), -2).expect("dense");
+    for (i, &xi) in vars.iter().enumerate() {
+        let mut entries = vec![(xi, 1), (dense, 1)];
+        if let Some(prev) = i.checked_sub(1).and_then(|idx| vars.get(idx)) {
+            entries.push((*prev, 1));
+        }
+        let _ = d
+            .add_row_with_entries(iv(None, Some(5)), &entries)
+            .expect("row");
+    }
+    let dense_model = d.build().expect("dense");
+    let mut clock2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl2 = run_control_unbounded(&mut clock2);
+    let LpOutcome::Optimal(dense_cert) =
+        solve(&dense_model, &barrier_pol, &exec, &mut ctrl2).expect("dense barrier+crossover")
+    else {
+        panic!("expected Optimal certificate on dense-column LP");
+    };
+    dense_cert
+        .verify_against(WorkingView::from_model(&dense_model))
+        .expect("dense cert verify");
+    assert_eq!(dense_cert.objective(), &CertValue::from_i64(-200));
 }
 
 #[test]

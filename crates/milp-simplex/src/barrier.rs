@@ -13,6 +13,10 @@ mod hsd_step;
 mod hsd_step_dir;
 mod hsd_terminate;
 mod ordering;
+mod ordering_amf;
+mod ordering_cost;
+mod ordering_graph;
+mod ordering_nd;
 mod standard;
 mod symbolic;
 #[cfg(test)]

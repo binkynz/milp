@@ -4,8 +4,9 @@ use milp_core::exec::WorkerCount;
 
 use crate::types::{EngineKind, Policy, SolveStrategy};
 
-/// Problem-size threshold enabling automatic concurrent dispatch (`Dual`/`Primal` on `W == 2`,
-/// `Dual`/`Primal`/`Barrier` on `W >= 3`).
+/// Problem-size threshold enabling automatic concurrent dispatch (`W == 2` races
+/// `(Dual, Barrier)` when [`LpProfile::prefers_barrier_pair`] holds and `(Dual, Primal)`
+/// otherwise; `W >= 3` races `(Dual, Primal, Barrier)`).
 pub(super) const AUTO_CONCURRENT_DIM: usize = 3_000;
 
 /// Simplex engine variant scheduled by the session dispatcher.
@@ -63,6 +64,16 @@ pub(super) struct LpProfile {
     pub warm_primal_feasible: Option<bool>,
     /// Whether active appended cut rows are present.
     pub has_cuts: bool,
+}
+
+impl LpProfile {
+    /// Returns `true` when a two-worker concurrent race should pair `(Dual, Barrier)` rather than
+    /// `(Dual, Primal)` based purely on structural matrix dimensions and density.
+    #[must_use]
+    pub(super) const fn prefers_barrier_pair(self) -> bool {
+        (self.cols >= self.rows.saturating_mul(4) && self.nnz >= 100_000)
+            || (self.nnz >= 250_000 && self.rows >= 2_000)
+    }
 }
 
 /// Selects a deterministic [`SolvePlan`] from `profile`, `policy`, and `workers`.

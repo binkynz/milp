@@ -505,3 +505,683 @@ fn barrier_point_rejects_invalid_inputs() {
     );
     assert!(BarrierPoint::new(ok_p, ok_d, ok_rc, 0.0, 0.0, f64::INFINITY).is_err());
 }
+
+fn build_csr(dim: usize, edges: &[(usize, usize)]) -> super::ordering::Adjacency {
+    let mut lists = vec![Vec::<usize>::new(); dim];
+    for &(u, v) in edges {
+        if u != v {
+            lists.get_mut(u).expect("u").push(v);
+            lists.get_mut(v).expect("v").push(u);
+        }
+    }
+    let mut ptr = Vec::with_capacity(dim + 1);
+    let mut idx = Vec::new();
+    ptr.push(0);
+    for list in &mut lists {
+        list.sort_unstable();
+        list.dedup();
+        idx.extend_from_slice(list);
+        ptr.push(idx.len());
+    }
+    super::ordering::Adjacency::new(ptr, idx).expect("valid csr")
+}
+
+fn grid_2d_adj(side: usize) -> super::ordering::Adjacency {
+    let mut edges = Vec::new();
+    for r in 0..side {
+        for c in 0..side {
+            let u = r * side + c;
+            if c + 1 < side {
+                edges.push((u, u + 1));
+            }
+            if r + 1 < side {
+                edges.push((u, u + side));
+            }
+        }
+    }
+    build_csr(side * side, &edges)
+}
+
+fn star_adj(leaves: usize) -> super::ordering::Adjacency {
+    let edges: Vec<(usize, usize)> = (1..=leaves).map(|v| (0, v)).collect();
+    build_csr(leaves + 1, &edges)
+}
+
+fn path_adj(len: usize) -> super::ordering::Adjacency {
+    let edges: Vec<(usize, usize)> = (0..len.saturating_sub(1)).map(|u| (u, u + 1)).collect();
+    build_csr(len, &edges)
+}
+
+fn disconnected_adj() -> super::ordering::Adjacency {
+    let mut edges = Vec::new();
+    // Component 1: path 0..20; Component 2: clique 20..28; Component 3: grid 4x4 at 30..46;
+    // isolated nodes 28, 29, 46..50.
+    for u in 0..19 {
+        edges.push((u, u + 1));
+    }
+    for u in 20..28 {
+        for v in (u + 1)..28 {
+            edges.push((u, v));
+        }
+    }
+    for r in 0..4 {
+        for c in 0..4 {
+            let u = 30 + r * 4 + c;
+            if c + 1 < 4 {
+                edges.push((u, u + 1));
+            }
+            if r + 1 < 4 {
+                edges.push((u, u + 4));
+            }
+        }
+    }
+    build_csr(50, &edges)
+}
+
+#[test]
+fn quotient_amd_handles_star_grid_hub_over_128_without_postponing() {
+    // Hub 0 connects to 140 leaves AND a 16-node path grid (deg = 156 > 128).
+    let mut edges = Vec::new();
+    for v in 1..=140 {
+        edges.push((0, v));
+    }
+    for v in 141..=156 {
+        edges.push((0, v));
+        if v < 156 {
+            edges.push((v, v + 1));
+        }
+    }
+    let dim = 157;
+    let adj = build_csr(dim, &edges);
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let ord = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
+    assert!(is_valid_ordering(&ord, dim));
+
+    // All 140 leaves have degree 1 and must be eliminated before hub 0, which ends in the
+    // final degree-2 clique {0, 155, 156} (tie-broken by lowest index) with minimal fill.
+    let hub_pos = *ord.inv_perm().first().expect("hub");
+    assert!(
+        hub_pos >= dim - 3,
+        "hub eliminated too early: pos={hub_pos}"
+    );
+    assert!(
+        ord.perm()
+            .get(..140)
+            .expect("leaves")
+            .iter()
+            .all(|&v| (1..=140).contains(&v)),
+        "expected all 140 leaves first"
+    );
+    let cost = super::ordering_cost::estimate_ordering_cost(&adj, &ord, &mut ctrl).expect("cost");
+    assert!(
+        cost.l_nnz <= 200,
+        "unexpected fill on star+path: {}",
+        cost.l_nnz
+    );
+}
+
+#[test]
+fn amf_and_nd_are_valid_bijections_and_deterministic_across_topologies() {
+    let graphs = [
+        ("disconnected", disconnected_adj()),
+        ("grid_12x12", grid_2d_adj(12)),
+        ("path_200", path_adj(200)),
+        ("star_160", star_adj(160)),
+    ];
+    for (name, adj) in graphs {
+        let dim = adj.dim();
+        let mut c1 = make_clock();
+        let mut ct1 = RunControl::new(&mut c1, RunLimits::unbounded());
+        let amf1 = super::ordering_amf::compute_amf_ordering(&adj, &mut ct1).expect("amf1");
+        let nd1 = super::ordering_nd::compute_nd_ordering(&adj, &mut ct1).expect("nd1");
+        assert!(is_valid_ordering(&amf1, dim), "amf invalid on {name}");
+        assert!(is_valid_ordering(&nd1, dim), "nd invalid on {name}");
+
+        let mut c2 = make_clock();
+        let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
+        let amf2 = super::ordering_amf::compute_amf_ordering(&adj, &mut ct2).expect("amf2");
+        let nd2 = super::ordering_nd::compute_nd_ordering(&adj, &mut ct2).expect("nd2");
+        assert_eq!(amf1, amf2, "amf nondeterministic on {name}");
+        assert_eq!(nd1, nd2, "nd nondeterministic on {name}");
+    }
+}
+
+#[test]
+fn ordering_tournament_and_column_count_estimator_match_symbolic_and_beat_identity() {
+    let adj = grid_2d_adj(16);
+    let dim = adj.dim();
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+
+    let id = Ordering::identity(dim);
+    let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
+    let amf = super::ordering_amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+    let nd = super::ordering_nd::compute_nd_ordering(&adj, &mut ctrl).expect("nd");
+    let best = super::ordering_cost::select_best_ordering(&adj, &mut ctrl).expect("tournament");
+
+    let cost_id = super::ordering_cost::estimate_ordering_cost(&adj, &id, &mut ctrl).expect("id");
+    let cost_deg =
+        super::ordering_cost::estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("amd");
+    let cost_fill =
+        super::ordering_cost::estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("amf");
+    let cost_dissect =
+        super::ordering_cost::estimate_ordering_cost(&adj, &nd, &mut ctrl).expect("nd");
+    let cost_best =
+        super::ordering_cost::estimate_ordering_cost(&adj, &best, &mut ctrl).expect("best");
+
+    assert!(cost_best.flop_count <= cost_id.flop_count);
+    assert!(cost_best.flop_count <= cost_deg.flop_count);
+    assert!(cost_best.flop_count <= cost_fill.flop_count);
+    assert!(cost_best.flop_count <= cost_dissect.flop_count);
+    assert!(
+        cost_best.flop_count < cost_id.flop_count,
+        "tournament should strictly beat identity on 16x16 grid"
+    );
+
+    // Exact column-count estimator must agree bit-for-bit with SymbolicFactor::from_ordering.
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let mut vars = Vec::new();
+    let mut row_entries = vec![Vec::new(); dim];
+    for r in 0..16 {
+        for c in 0..16 {
+            let u = r * 16 + c;
+            if c + 1 < 16 {
+                let x = b.add_var(iv(Some(0), Some(5)), 1).expect("v");
+                row_entries.get_mut(u).expect("u").push((x, 1));
+                row_entries.get_mut(u + 1).expect("u+1").push((x, 1));
+                vars.push(x);
+            }
+            if r + 1 < 16 {
+                let x = b.add_var(iv(Some(0), Some(5)), 1).expect("v");
+                row_entries.get_mut(u).expect("u").push((x, 1));
+                row_entries.get_mut(u + 16).expect("u+16").push((x, 1));
+                vars.push(x);
+            }
+        }
+    }
+    for entries in &row_entries {
+        let _ = b
+            .add_row_with_entries(iv(Some(1), Some(4)), entries)
+            .expect("row");
+    }
+    let model = b.build().expect("grid model");
+    let policy = Policy::new();
+    let lp = build_scaled(&model, &policy);
+    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+        StandardResult::Ready(s) => s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    };
+    let empty_dense = DenseSplit::empty(u32::try_from(std_lp.col_count()).expect("u32"));
+    for (ord, est) in [
+        (&id, cost_id),
+        (&amd, cost_deg),
+        (&amf, cost_fill),
+        (&nd, cost_dissect),
+    ] {
+        let sym =
+            SymbolicFactor::from_ordering(&std_lp, ord.clone(), empty_dense.clone(), &mut ctrl)
+                .expect("sym");
+        assert_eq!(
+            est.l_nnz,
+            sym.l_nnz(),
+            "estimator mismatch vs SymbolicFactor"
+        );
+    }
+}
+
+#[test]
+fn dense_split_detects_150_nnz_column_on_2000_row_matrix() {
+    let rows = 2_000;
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let link = b.add_var(iv(Some(0), Some(10)), 1).expect("link");
+    let mut row_vars = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        row_vars.push(b.add_var(iv(Some(0), Some(10)), 1).expect("x"));
+    }
+    for (r, &xr) in row_vars.iter().enumerate() {
+        let mut entries = vec![(xr, 1)];
+        if r < 150 {
+            entries.push((link, 1));
+        }
+        let _ = b
+            .add_row_with_entries(iv(None, Some(5)), &entries)
+            .expect("row");
+    }
+    let model = b.build().expect("model");
+    let lp = build_scaled(&model, &Policy::new());
+    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+        StandardResult::Ready(s) => s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    };
+    let dense = DenseSplit::detect(&std_lp).expect("detect");
+    assert_eq!(
+        dense.cols(),
+        &[0],
+        "expected 150-nnz linking column to be split on 2000-row matrix"
+    );
+}
+
+#[test]
+fn barrier_solves_sparse_grid_lp_and_dense_column_lp() {
+    // 10x10 grid LP: minimize sum(-x_u) s.t. x_u + x_v <= 2 on grid edges, 0 <= x_u <= 2.
+    // Optimal objective: all x_u = 1 -> obj = -100.
+    let side = 10;
+    let dim = side * side;
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let xs: Vec<_> = (0..dim)
+        .map(|_| b.add_var(iv(Some(0), Some(2)), -1).expect("x"))
+        .collect();
+    for r in 0..side {
+        for c in 0..side {
+            let u = r * side + c;
+            if c + 1 < side {
+                let _ = b
+                    .add_row_with_entries(
+                        iv(None, Some(2)),
+                        &[(*xs.get(u).expect("u"), 1), (*xs.get(u + 1).expect("r"), 1)],
+                    )
+                    .expect("h");
+            }
+            if r + 1 < side {
+                let _ = b
+                    .add_row_with_entries(
+                        iv(None, Some(2)),
+                        &[
+                            (*xs.get(u).expect("u"), 1),
+                            (*xs.get(u + side).expect("d"), 1),
+                        ],
+                    )
+                    .expect("v");
+            }
+        }
+    }
+    let grid_model = b.build().expect("grid");
+    let policy = Policy::new();
+    let grid_lp = build_scaled(&grid_model, &policy);
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let BarrierOutcome::Converged(pt) = solve_barrier(&grid_lp, &policy, &mut ctrl).expect("grid")
+    else {
+        panic!("expected Converged on grid LP");
+    };
+    let scaling = Scaling::compute(
+        WorkingView::from_model(&grid_model),
+        policy.scaling(),
+        policy.scale_max_exp(),
+        policy.scale_max_passes(),
+    )
+    .expect("scaling");
+    let obj = unscaled_min_obj(&grid_lp, &scaling, &pt);
+    assert!((obj - (-100.0)).abs() < 1e-4, "grid obj={obj}");
+
+    // Dense-column LP with 80 rows (triggers DenseSplit::detect automatically!).
+    let dense_model = dense_column_lp(80);
+    let dense_lp = build_scaled(&dense_model, &policy);
+    let mut c2 = make_clock();
+    let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
+    let BarrierOutcome::Converged(dpt) =
+        solve_barrier(&dense_lp, &policy, &mut ct2).expect("dense")
+    else {
+        panic!("expected Converged on dense-column LP");
+    };
+    let dscaling = Scaling::compute(
+        WorkingView::from_model(&dense_model),
+        policy.scaling(),
+        policy.scale_max_exp(),
+        policy.scale_max_passes(),
+    )
+    .expect("dscaling");
+    let dobj = unscaled_min_obj(&dense_lp, &dscaling, &dpt);
+    // 80 rows, optimal x_i + x_{i-1} + dense <= 5, min -sum x_i - 2*dense -> dense=0, sum x_i = 200 -> -200.
+    assert!((dobj - (-200.0)).abs() < 1e-4, "dense obj={dobj}");
+}
+
+fn complete_adj(n: usize) -> super::ordering::Adjacency {
+    let mut edges = Vec::with_capacity(n * n.saturating_sub(1) / 2);
+    for u in 0..n {
+        for v in (u + 1)..n {
+            edges.push((u, v));
+        }
+    }
+    build_csr(n, &edges)
+}
+
+fn bipartite_adj(m: usize) -> super::ordering::Adjacency {
+    let mut edges = Vec::with_capacity(m * m);
+    for u in 0..m {
+        for v in 0..m {
+            edges.push((u, m + v));
+        }
+    }
+    build_csr(2 * m, &edges)
+}
+
+fn graph_to_standard_form(dim: usize, adj: &super::ordering::Adjacency) -> StandardForm {
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let mut row_entries = vec![Vec::new(); dim];
+    for u in 0..dim {
+        for &v in adj.neighbors(u).expect("nbrs") {
+            if u < v {
+                let x = b.add_var(iv(Some(0), Some(5)), 1).expect("edge var");
+                row_entries.get_mut(u).expect("u").push((x, 1));
+                row_entries.get_mut(v).expect("v").push((x, 1));
+            }
+        }
+    }
+    for entries in &row_entries {
+        let _ = b
+            .add_row_with_entries(iv(Some(1), Some(4)), entries)
+            .expect("row");
+    }
+    let model = b.build().expect("graph model");
+    let lp = build_scaled(&model, &Policy::new());
+    match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+        StandardResult::Ready(s) => *s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    }
+}
+
+#[test]
+fn postorder_tree_first_matches_min_subtree_postorder() {
+    // Multi-root forest with branching nodes (>= 2 children) and mixed depths:
+    // Tree A (root 8): 8 -> {2, 5, 7}; 2 -> {0, 1}; 5 -> {3, 4}; 7 -> {6}.
+    // Tree B (root 11): 11 -> {9, 10}.
+    // Tree C (isolated root 12).
+    let parent = vec![
+        Some(2),  // 0
+        Some(2),  // 1
+        Some(8),  // 2
+        Some(5),  // 3
+        Some(5),  // 4
+        Some(8),  // 5
+        Some(7),  // 6
+        Some(8),  // 7
+        None,     // 8
+        Some(11), // 9
+        Some(11), // 10
+        None,     // 11
+        None,     // 12
+    ];
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut ops_acc = 0_u64;
+    let po = super::ordering_cost::postorder_tree(&parent, &mut ops_acc, &mut ctrl).expect("po");
+    let dim = parent.len();
+    assert_eq!(po.order.len(), dim);
+    assert_eq!(po.inv.len(), dim);
+    assert_eq!(po.first.len(), dim);
+
+    for (pos, &u) in po.order.iter().enumerate() {
+        assert_eq!(po.inv.get(u).copied(), Some(pos));
+    }
+    for u in 0..dim {
+        if let Some(p) = parent.get(u).copied().flatten() {
+            let iu = po.inv.get(u).copied().expect("iu");
+            let ip = po.inv.get(p).copied().expect("ip");
+            assert!(iu < ip, "child {u} must precede parent {p} in postorder");
+        }
+        // Compute exact min inv[v] across all nodes v having u as an ancestor.
+        let mut expected_first = po.inv.get(u).copied().expect("inv u");
+        for v in 0..dim {
+            let mut cur = Some(v);
+            while let Some(node) = cur {
+                if node == u {
+                    expected_first = expected_first.min(po.inv.get(v).copied().expect("inv v"));
+                    break;
+                }
+                cur = parent.get(node).copied().flatten();
+            }
+        }
+        assert_eq!(
+            po.first.get(u).copied(),
+            Some(expected_first),
+            "first[{u}] mismatch"
+        );
+    }
+}
+
+#[test]
+fn complete_and_bipartite_topologies_valid_for_amd_amf_nd() {
+    let graphs = [("K_135", complete_adj(135)), ("K_70_70", bipartite_adj(70))];
+    for (name, adj) in graphs {
+        let dim = adj.dim();
+        let mut c1 = make_clock();
+        let mut ct1 = RunControl::new(&mut c1, RunLimits::unbounded());
+        let amd1 = super::ordering::compute_amd_ordering(&adj, &mut ct1).expect("amd1");
+        let fill1 = super::ordering_amf::compute_amf_ordering(&adj, &mut ct1).expect("amf1");
+        let nd1 = super::ordering_nd::compute_nd_ordering(&adj, &mut ct1).expect("nd1");
+        assert!(is_valid_ordering(&amd1, dim), "amd invalid on {name}");
+        assert!(is_valid_ordering(&fill1, dim), "amf invalid on {name}");
+        assert!(is_valid_ordering(&nd1, dim), "nd invalid on {name}");
+
+        let mut c2 = make_clock();
+        let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
+        let amd2 = super::ordering::compute_amd_ordering(&adj, &mut ct2).expect("amd2");
+        let fill2 = super::ordering_amf::compute_amf_ordering(&adj, &mut ct2).expect("amf2");
+        let nd2 = super::ordering_nd::compute_nd_ordering(&adj, &mut ct2).expect("nd2");
+        assert_eq!(amd1, amd2, "amd nondeterministic on {name}");
+        assert_eq!(fill1, fill2, "amf nondeterministic on {name}");
+        assert_eq!(nd1, nd2, "nd nondeterministic on {name}");
+    }
+}
+
+#[test]
+fn quotient_graph_compaction_with_isolated_vertices() {
+    // K_72 has 72*71 = 5112 > 4096 initial adjacency entries; mix in isolated vertices.
+    let total = 96;
+    let mut edges = Vec::new();
+    let clique_nodes: Vec<usize> = (0..total).filter(|&i| i % 4 != 0).collect();
+    for (i, &u) in clique_nodes.iter().enumerate() {
+        for &v in clique_nodes.iter().skip(i + 1) {
+            edges.push((u, v));
+        }
+    }
+    let adj = build_csr(total, &edges);
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
+    let amf = super::ordering_amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+    assert!(is_valid_ordering(&amd, total));
+    assert!(is_valid_ordering(&amf, total));
+    let c_amd = super::ordering_cost::estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("c_amd");
+    let c_fill =
+        super::ordering_cost::estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("c_amf");
+    let k = clique_nodes.len();
+    let expected_nnz = k * (k - 1) / 2;
+    assert_eq!(c_amd.l_nnz, expected_nnz);
+    assert_eq!(c_fill.l_nnz, expected_nnz);
+}
+
+#[test]
+fn estimate_ordering_cost_matches_symbolic_across_topologies() {
+    let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next_rand = || -> usize {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        usize::try_from(rng_state % 1_000_000).expect("mod fits usize")
+    };
+    let rand_n = 36;
+    let mut rand_edges = Vec::new();
+    for u in 0..rand_n {
+        for v in (u + 1)..rand_n {
+            if next_rand() % 5 == 0 {
+                rand_edges.push((u, v));
+            }
+        }
+    }
+
+    let graphs = [
+        ("disconnected", disconnected_adj()),
+        ("star_40", star_adj(40)),
+        ("bipartite_12", bipartite_adj(12)),
+        ("random_36", build_csr(rand_n, &rand_edges)),
+    ];
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    for (name, adj) in graphs {
+        let std_lp = graph_to_standard_form(adj.dim(), &adj);
+        let empty_dense = DenseSplit::empty(u32::try_from(std_lp.col_count()).expect("u32"));
+        let id = Ordering::identity(adj.dim());
+        let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
+        let amf = super::ordering_amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+        let nd = super::ordering_nd::compute_nd_ordering(&adj, &mut ctrl).expect("nd");
+        for (ord_name, ord) in [("id", id), ("amd", amd), ("amf", amf), ("nd", nd)] {
+            let est = super::ordering_cost::estimate_ordering_cost(&adj, &ord, &mut ctrl)
+                .expect("estimate");
+            let sym = SymbolicFactor::from_ordering(&std_lp, ord, empty_dense.clone(), &mut ctrl)
+                .expect("sym");
+            assert_eq!(est.l_nnz, sym.l_nnz(), "mismatch on {name}/{ord_name}");
+        }
+    }
+}
+
+#[test]
+fn ordering_and_smw_respect_cooperative_work_budget() {
+    // Use a 15x15 2D grid (dim = 225, max degree = 4 < dense_hub_threshold) so AMD, AMF, and ND
+    // all perform real elimination/BFS work under a tight budget.
+    let adj = grid_2d_adj(15);
+    let tight_limits = RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
+        milp_core::clock::WorkMark::new(Work::new(500).get()),
+    ));
+
+    for label in ["amd", "amf", "nd"] {
+        let mut clock = make_clock();
+        let mut ctrl = RunControl::new(&mut clock, tight_limits);
+        let res = match label {
+            "amd" => super::ordering::compute_amd_ordering(&adj, &mut ctrl),
+            "amf" => super::ordering_amf::compute_amf_ordering(&adj, &mut ctrl),
+            _ => super::ordering_nd::compute_nd_ordering(&adj, &mut ctrl),
+        };
+        assert_eq!(
+            res,
+            Err(crate::types::Error::LimitReached),
+            "expected LimitReached for {label}"
+        );
+    }
+
+    // Dense SMW build must also respect tight work budget.
+    let rows = 40;
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let mut xs = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        xs.push(b.add_var(iv(Some(0), Some(10)), -1).expect("x"));
+    }
+    let mut ds = Vec::new();
+    for _ in 0..4 {
+        ds.push(b.add_var(iv(Some(0), Some(10)), -1).expect("d"));
+    }
+    for (i, &xi) in xs.iter().enumerate() {
+        let mut entries = vec![(xi, 1)];
+        for (k, &dk) in ds.iter().enumerate() {
+            if (i + k) % 2 == 0 {
+                entries.push((dk, 1));
+            }
+        }
+        let _ = b
+            .add_row_with_entries(iv(None, Some(5)), &entries)
+            .expect("row");
+    }
+    let lp = build_scaled(&b.build().expect("model"), &Policy::new());
+    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+        StandardResult::Ready(s) => s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    };
+    let dense = DenseSplit::detect_with_threshold(&std_lp, 8, 15, 4).expect("dense");
+    assert_eq!(dense.cols().len(), 4);
+    let mut sym_clock = make_clock();
+    let mut sym_ctrl = RunControl::new(&mut sym_clock, RunLimits::unbounded());
+    let sym = SymbolicFactor::build_with_dense(&std_lp, dense, &mut sym_ctrl).expect("sym");
+    let mut numeric = NumericFactor::new(&sym);
+    let mut work = CholeskyWork::new(&sym);
+    let diag_d = vec![1.0; std_lp.col_count()];
+    let mut lim_clock = make_clock();
+    let mut lim_ctrl = RunControl::new(
+        &mut lim_clock,
+        RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
+            milp_core::clock::WorkMark::new(Work::new(100).get()),
+        )),
+    );
+    let err = numeric.factorize(
+        &std_lp,
+        &sym,
+        &diag_d,
+        1e-8,
+        1e-13,
+        &mut work,
+        &mut lim_ctrl,
+    );
+    assert!(matches!(err, Err(crate::types::Error::LimitReached)));
+}
+
+#[test]
+fn dense_smw_handles_multiple_and_dependent_dense_columns() {
+    let rows = 24;
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let mut xs = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        xs.push(b.add_var(iv(Some(0), Some(10)), -1).expect("x"));
+    }
+    // Three dense columns where d0 == d1 (linearly dependent) and d2 alternates signs.
+    let d0 = b.add_var(iv(Some(0), Some(10)), -1).expect("d0");
+    let d1 = b.add_var(iv(Some(0), Some(10)), -1).expect("d1");
+    let d2 = b.add_var(iv(Some(0), Some(10)), -1).expect("d2");
+    for (i, &xi) in xs.iter().enumerate() {
+        let sign = if i % 2 == 0 { 1 } else { -1 };
+        let mut entries = vec![(xi, 1), (d0, 1), (d1, 1), (d2, sign)];
+        if let Some(&prev) = i.checked_sub(1).and_then(|idx| xs.get(idx)) {
+            entries.push((prev, 1));
+        }
+        let _ = b
+            .add_row_with_entries(iv(None, Some(5)), &entries)
+            .expect("row");
+    }
+    let lp = build_scaled(&b.build().expect("model"), &Policy::new());
+    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+        StandardResult::Ready(s) => s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    };
+    let dense = DenseSplit::detect_with_threshold(&std_lp, 8, 16, 4).expect("dense");
+    assert_eq!(dense.cols().len(), 3, "expected all 3 dense columns split");
+
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let sym = SymbolicFactor::build_with_dense(&std_lp, dense, &mut ctrl).expect("sym");
+    let mut numeric = NumericFactor::new(&sym);
+    let mut work = CholeskyWork::new(&sym);
+    let diag_d = vec![1.0; std_lp.col_count()];
+    let reg_d = 1e-8;
+    let status = numeric
+        .factorize(&std_lp, &sym, &diag_d, reg_d, 1e-13, &mut work, &mut ctrl)
+        .expect("factor");
+    assert!(matches!(status, FactorStatus::Ok { .. }));
+
+    let rhs: Vec<f64> = (0..std_lp.row_count)
+        .map(|i| f64::from(u32::try_from(i + 1).expect("u32")) * 0.25)
+        .collect();
+    let mut sol = vec![0.0_f64; std_lp.row_count];
+    numeric
+        .solve(&std_lp, &sym, &rhs, &mut sol, &mut work)
+        .expect("solve");
+    let mut check = vec![0.0_f64; std_lp.row_count];
+    apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
+    let mut max_err = milp_core::units::Peak::ZERO;
+    for (&a_val, &b_val) in check.iter().zip(&rhs) {
+        max_err.raise((a_val - b_val).abs());
+    }
+    assert!(
+        max_err.get() < 1e-10,
+        "multi-column dependent SMW residual too large: {}",
+        max_err.get()
+    );
+
+    // Zero diagonal entry on a dense column must report Singular cleanly.
+    let mut bad_d = diag_d;
+    let d_col = *sym.dense.cols().first().expect("d0");
+    *bad_d.get_mut(d_col).expect("slot") = 0.0;
+    let bad_status = numeric
+        .factorize(&std_lp, &sym, &bad_d, reg_d, 1e-13, &mut work, &mut ctrl)
+        .expect("bad factor");
+    assert!(matches!(bad_status, FactorStatus::Singular));
+}

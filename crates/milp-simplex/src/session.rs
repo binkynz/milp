@@ -350,21 +350,24 @@ impl Session {
         self.solve_unpresolved(exec, control)
     }
 
+    fn profile(&self) -> LpProfile {
+        let model = self.active_core.model();
+        LpProfile {
+            rows: model.row_count(),
+            cols: model.var_count(),
+            nnz: model.nnz(),
+            warm_primal_feasible: self.warm_primal_hint(),
+            has_cuts: self.deltas.cuts.active_count() > 0,
+        }
+    }
+
     pub(super) fn solve_unpresolved(
         &mut self,
         exec: &Execution,
         control: &mut RunControl<'_>,
     ) -> Result<LpOutcome, Error> {
         self.ensure_materialized()?;
-        let model = self.active_core.model();
-        let profile = LpProfile {
-            rows: model.row_count(),
-            cols: model.var_count(),
-            nnz: model.nnz(),
-            warm_primal_feasible: self.warm_primal_hint(),
-            has_cuts: self.deltas.cuts.active_count() > 0,
-        };
-        match dispatch::plan(profile, &self.policy, exec.workers()) {
+        match dispatch::plan(self.profile(), &self.policy, exec.workers()) {
             SolvePlan::Single(engine) => self.solve_single(engine, control),
             SolvePlan::Barrier => barrier_run::solve_with_barrier(self, control),
             SolvePlan::Concurrent => concurrent::solve_concurrent(self, exec, control),
