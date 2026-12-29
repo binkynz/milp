@@ -7,8 +7,7 @@ use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 use milp_exact::dyadic::mul_pow2;
 
-use super::push::primal_push;
-use super::{CrossoverCleanup, CrossoverOutcome, crossover_from_barrier};
+use super::{CrossoverCleanup, CrossoverDriver, CrossoverOutcome, crossover_from_barrier};
 use crate::engine::barrier::BarrierPoint;
 use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
 use crate::engine::lp::{Model, ScaledLp, ScaledRange, Scaling, WorkingView};
@@ -243,14 +242,15 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
     ws.ensure_dims(1, 2).expect("dims");
     let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    super::refresh_state(
+    let mut driver = CrossoverDriver {
         ctx,
-        &mut state,
-        &mut ws,
-        RepairMode::EjectToSuperBasic,
-        &mut ctrl,
-    )
-    .expect("refresh");
+        state: &mut state,
+        ws: &mut ws,
+        control: &mut ctrl,
+    };
+    driver
+        .refresh_state(RepairMode::EjectToSuperBasic)
+        .expect("refresh");
     assert!(
         (state
             .iterate
@@ -310,7 +310,13 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
             &mut ctrl,
         )
         .expect("duals");
-    let stop = primal_push(ctx_free, &mut free_state, &mut ws_free, &mut ctrl).expect("push");
+    let mut free_driver = CrossoverDriver {
+        ctx: ctx_free,
+        state: &mut free_state,
+        ws: &mut ws_free,
+        control: &mut ctrl,
+    };
+    let stop = free_driver.primal_push().expect("push");
     assert!(stop.is_none());
     assert!(
         free_state.basis.partition().is_basic(Col::new(xf.get())),

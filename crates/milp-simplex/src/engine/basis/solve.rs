@@ -1,18 +1,21 @@
 //! Hyper-sparse reach-based DFS `FTRAN` / `BTRAN` triangular solves, adaptive `reach_ema`
 //! dense switching, and tableau-row extraction.
 
+mod sweep;
+
 use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
+pub(super) use self::sweep::{
+    Adjacency, DfsScratch, EtaElimScratch, ProbeBufs, TableauRowCtx, UpperCols, UpperRows,
+    check_probe_residual, extract_tableau_row_impl,
+};
+use self::sweep::{sweep_lower, sweep_lower_transpose, sweep_upper, sweep_upper_transpose};
 use super::dd_refine::DdRefineScratch;
 use super::eta::{EtaArena, RowEta};
 use super::eta_arena::CachedSpike;
 use super::lu::Factorization;
-pub(super) use super::solve_sweep::{Adjacency, DfsScratch, UpperCols, UpperRows};
-use super::solve_sweep::{
-    EtaElimScratch, sweep_lower, sweep_lower_transpose, sweep_upper, sweep_upper_transpose,
-};
 use crate::engine::types::{Col, Error, LpRow, Position, Stage};
 
 const DENSE_REACH_DIVISOR: usize = 10;

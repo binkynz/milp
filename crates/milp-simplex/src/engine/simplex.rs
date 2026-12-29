@@ -7,24 +7,17 @@
 //! without coupling the hot pivot loops to exact arithmetic.
 
 mod dual;
-mod dual_bounds;
-mod dual_restore;
-mod dual_step;
 mod iterate;
 mod perturb;
 pub(crate) mod pivot;
 pub(crate) mod pricing;
 mod primal;
-mod primal_phase;
-mod primal_pricing;
 mod ratio;
-mod ratio_bfrt;
 mod row_heap;
 mod schedule;
 #[cfg(test)]
 mod tests;
 mod weights;
-mod weights_init;
 
 use milp_core::index::{CapacityError, TableKind, Worklist};
 use milp_core::sparse::Scattered;

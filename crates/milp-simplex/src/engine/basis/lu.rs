@@ -2,18 +2,26 @@
 //! [`milp_core::sparse::Lines`] storage for `L`, [`PeerMatrix`]-backed mutable `U`, and dense
 //! trailing partial-pivoting LU.
 
+mod active;
+mod build;
+mod select;
+
 use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::util::u32_to_usize;
 
+pub(super) use self::active::Active;
+#[cfg(test)]
+pub(super) use self::active::LoadScratch;
+#[cfg(not(test))]
+use self::active::LoadScratch;
+use self::active::SchurLimits;
+pub(super) use self::build::RawLines;
+use self::build::{PivotState, build_lower_factor, build_upper_core, run_sparse_pivot};
 use super::dd_refine::DdBasis;
 use super::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu, growth_abs_limit};
 use super::eta::EtaArena;
-use super::lu_active::{Active, LoadScratch, SchurLimits};
-use super::lu_build::{
-    PivotState, RawLines, build_lower_factor, build_upper_core, run_sparse_pivot,
-};
 use super::peer::PeerMatrix;
-use super::solve_sweep::{ProbeBufs, check_probe_residual};
+use super::solve::{ProbeBufs, check_probe_residual};
 use crate::engine::types::{
     Error, FACTOR_CHARGE_FLUSH_FLOPS, LpRow, Policy, Position, RunControl, Stage,
     charge_factor_flops,

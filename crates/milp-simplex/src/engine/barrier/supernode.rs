@@ -3,9 +3,6 @@
 
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-pub(super) use super::supernode_solve::{
-    RHS_BATCH, solve_supernodal_batch, solve_supernodal_single,
-};
 use crate::engine::types::Error;
 
 /// Static fundamental-supernode layout and column-major panel offsets derived from CSC `L`.
@@ -29,6 +26,20 @@ pub(super) struct SupernodePattern {
     pub(super) max_off_rows: usize,
 }
 
+/// Column, off-diagonal row, and flat panel offsets for one fundamental supernode.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SupernodeGeom {
+    pub(super) sup: usize,
+    pub(super) c0: usize,
+    pub(super) c1: usize,
+    pub(super) w: usize,
+    pub(super) r0: usize,
+    pub(super) r1: usize,
+    pub(super) ld: usize,
+    pub(super) p0: usize,
+    pub(super) p1: usize,
+}
+
 impl SupernodePattern {
     /// Number of fundamental supernodes.
     #[must_use]
@@ -40,6 +51,31 @@ impl SupernodePattern {
     #[must_use]
     pub(super) fn panel_nnz(&self) -> usize {
         self.panel_ptr.last().copied().unwrap_or(0)
+    }
+
+    /// Returns geometry and row/panel offsets for supernode `s`.
+    pub(super) fn bounds(&self, s: usize) -> Result<SupernodeGeom, Error> {
+        let s1 = s.saturating_add(1);
+        let c0 = *self.sup_ptr.get(s).ok_or(Error::DimensionMismatch)?;
+        let c1 = *self.sup_ptr.get(s1).ok_or(Error::DimensionMismatch)?;
+        let r0 = *self.sup_row_ptr.get(s).ok_or(Error::DimensionMismatch)?;
+        let r1 = *self.sup_row_ptr.get(s1).ok_or(Error::DimensionMismatch)?;
+        let p0 = *self.panel_ptr.get(s).ok_or(Error::DimensionMismatch)?;
+        let p1 = *self.panel_ptr.get(s1).ok_or(Error::DimensionMismatch)?;
+        let w = c1.saturating_sub(c0);
+        let h = r1.saturating_sub(r0);
+        let ld = w.checked_add(h).ok_or(Error::DimensionMismatch)?;
+        Ok(SupernodeGeom {
+            sup: s,
+            c0,
+            c1,
+            w,
+            r0,
+            r1,
+            ld,
+            p0,
+            p1,
+        })
     }
 
     /// Detects fundamental supernodes from `parent`, `l_col_ptr`, and strictly sorted `l_row_idx`.

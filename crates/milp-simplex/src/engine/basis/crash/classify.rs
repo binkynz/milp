@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{BitSet, IndexVec, Key};
 
-use super::partition::NonbasicStatus;
+use super::super::partition::NonbasicStatus;
 use crate::engine::lp::{ScaledLp, ScaledRange};
 use crate::engine::types::{Error, LpCol, LpRow, RunControl};
 

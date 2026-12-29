@@ -7,8 +7,7 @@ use milp_core::util::{f64_max, u32_to_usize};
 
 pub(super) use super::eta_arena::{CachedSpike, EtaArena, RowEta};
 use super::lu::{Factorization, ORDER_TOMBSTONE};
-use super::solve::{self, SolveScratch};
-use super::solve_sweep::EtaElimScratch;
+use super::solve::{self, EtaElimScratch, SolveScratch};
 use crate::engine::types::{Error, LpRow, Position, Stage};
 
 enum SpikeSrc<'a> {

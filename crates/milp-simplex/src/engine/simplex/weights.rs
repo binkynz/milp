@@ -1,12 +1,14 @@
 //! Generic edge-weight engine unifying dual (`K = Position`) and primal (`K = Col`) Dantzig,
 //! Devex, and steepest-edge pricing with overflow-only steepest-edge resets.
 
+mod init;
+
 use milp_core::index::{BitSet, IndexVec, Key};
 use milp_core::sparse::Scattered;
 use milp_core::units::{Peak, PositiveFiniteF64};
 use milp_core::util::f64_max;
 
-use super::weights_init::DseSwitch;
+use self::init::DseSwitch;
 use crate::engine::types::{Col, Error, LpRow, Position, PricingMode, Stage};
 
 /// Devex peak growth ratio triggering a reference-framework reset.

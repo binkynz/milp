@@ -4,7 +4,7 @@
 use milp_core::domain::BoundSide;
 use milp_core::index::{IndexVec, TableKind};
 
-use super::primal_pricing::EnteringCol;
+use super::pricing::EnteringCol;
 use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
 use crate::engine::simplex::perturb::PerturbOverlay;
 use crate::engine::simplex::pricing::{
@@ -20,7 +20,7 @@ const RANK1_FLIP_THRESHOLD: usize = 8;
 
 /// Active phase of primal simplex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PrimalPhase {
+pub(crate) enum PrimalPhase {
     /// Minimizing the piecewise-linear sum of bound infeasibilities.
     PhaseOne,
     /// Optimizing the real objective over a primal-feasible basis.
@@ -30,7 +30,7 @@ pub(super) enum PrimalPhase {
 impl PrimalPhase {
     /// Returns `true` during Phase I.
     #[must_use]
-    pub(super) const fn is_phase_one(self) -> bool {
+    pub(crate) const fn is_phase_one(self) -> bool {
         matches!(self, Self::PhaseOne)
     }
 }
@@ -325,7 +325,7 @@ pub(super) fn rebuild_primal_factor(
 }
 
 /// Updates primal edge weights after an accepted pivot, resetting on overflow.
-pub(super) fn finish_primal_weights(
+pub(crate) fn finish_primal_weights(
     ctx: SolveContext<'_>,
     state: &EngineState,
     weights: &mut EdgeWeightEngine<Col>,

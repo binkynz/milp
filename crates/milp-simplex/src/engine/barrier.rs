@@ -6,22 +6,11 @@
 //! `basis`, `cert`, `presolve`, `simplex`, `crossover`, or `session`.
 
 mod cholesky;
-mod cholesky_smw;
 mod hsd;
-mod hsd_space;
-mod hsd_step;
-mod hsd_step_dir;
-mod hsd_terminate;
-mod order_amf;
-mod order_cost;
-mod order_graph;
-mod order_nd;
 mod ordering;
 mod point;
 mod standard;
 mod supernode;
-mod supernode_assemble;
-mod supernode_solve;
 mod symbolic;
 #[cfg(test)]
 mod tests;

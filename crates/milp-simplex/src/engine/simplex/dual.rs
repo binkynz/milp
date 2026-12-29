@@ -2,18 +2,50 @@
 //! Preserves [`EdgeWeightEngine<Position>`] across warm starts, checks objective cutoffs when
 //! unshifted and dual-feasible, and verifies iterates on a fresh factor before certifying.
 
-use super::dual_bounds::{
+mod bounds;
+mod restore;
+mod step;
+
+#[cfg(test)]
+pub(super) use self::bounds::{
+    BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, normalize_nonbasic_statuses,
+};
+#[cfg(not(test))]
+use self::bounds::{
     DualPhase, LeavingRow, build_farkas_hint, build_recession_ray_hint, is_real_dual_feasible,
     normalize_nonbasic_statuses, place_nonbasics, try_dual_cutoff,
 };
-use super::dual_restore::{
+#[cfg(test)]
+use self::bounds::{
+    build_farkas_hint, build_recession_ray_hint, is_real_dual_feasible, place_nonbasics,
+    try_dual_cutoff,
+};
+#[cfg(not(test))]
+use self::restore::{
     DualEngineMut, DualLoopMut, SelectLeavingEnv, apply_dual_perturbation, rebuild_dual_factor,
     recompute_primals, refresh_dual_state, select_leaving_row, settle_dual,
 };
-use super::dual_step::{
+#[cfg(test)]
+use self::restore::{
+    DualEngineMut, DualLoopMut, apply_dual_perturbation, rebuild_dual_factor, recompute_primals,
+    refresh_dual_state, settle_dual,
+};
+#[cfg(test)]
+pub(super) use self::restore::{
+    SelectLeavingEnv, enqueue_all_infeasible, reapply_cost_shifts, select_leaving_row,
+};
+#[cfg(not(test))]
+use self::step::{
     DualCommitReq, DualPrepReq, FinishPivotIo, commit_dual_pivot, finish_dual_pivot,
     is_pivot_row_consistent, is_primal_consistent, prepare_dual_pivot, select_dual_with_retry,
 };
+#[cfg(test)]
+pub(super) use self::step::{
+    DualCommitReq, DualPrepReq, collect_dual_candidates_with_floor, commit_dual_pivot,
+    prepare_dual_pivot, select_dual_with_retry,
+};
+#[cfg(test)]
+use self::step::{FinishPivotIo, finish_dual_pivot, is_pivot_row_consistent, is_primal_consistent};
 use super::perturb::PerturbOverlay;
 use super::pricing::{effective_dual_tol, price_row_transpose};
 use super::row_heap::InfeasibleRowHeap;

@@ -19,7 +19,7 @@ use crate::engine::types::{
 
 /// Active phase of dual simplex encoding Phase-I box bounds vs Phase-II cost norm.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum DualPhase {
+pub(crate) enum DualPhase {
     /// Phase I using auxiliary recession box bounds.
     PhaseOne(BoxBounds),
     /// Phase II using real working bounds and cached objective norm `||c||_inf`.
@@ -29,7 +29,7 @@ pub(super) enum DualPhase {
 impl DualPhase {
     /// Constructs Phase II caching `||c||_inf` from `lp`.
     #[must_use]
-    pub(super) fn phase_two(lp: &ScaledLp) -> Self {
+    pub(crate) fn phase_two(lp: &ScaledLp) -> Self {
         Self::PhaseTwo {
             cost_norm: lp.min_costs().norm_inf(),
         }
@@ -37,7 +37,7 @@ impl DualPhase {
 
     /// Returns `Some(boxes)` during Phase I or `None` during Phase II.
     #[must_use]
-    pub(super) const fn aux_bounds(self) -> Option<BoxBounds> {
+    pub(crate) const fn aux_bounds(self) -> Option<BoxBounds> {
         match self {
             Self::PhaseOne(boxes) => Some(boxes),
             Self::PhaseTwo { .. } => None,
@@ -46,13 +46,13 @@ impl DualPhase {
 
     /// Returns `true` during Phase I.
     #[must_use]
-    pub(super) const fn is_phase_one(self) -> bool {
+    pub(crate) const fn is_phase_one(self) -> bool {
         matches!(self, Self::PhaseOne(_))
     }
 
     /// Cached objective norm in Phase II, or computed from `lp` on rare Phase-I stall paths.
     #[must_use]
-    pub(super) fn cost_norm(self, lp: &ScaledLp) -> f64 {
+    pub(crate) fn cost_norm(self, lp: &ScaledLp) -> f64 {
         match self {
             Self::PhaseTwo { cost_norm } => cost_norm,
             Self::PhaseOne(_) => lp.min_costs().norm_inf(),
@@ -62,20 +62,20 @@ impl DualPhase {
 
 /// Auxiliary Phase-I box bounds derived in O(1) from each column's working interval.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct BoxBounds {
+pub(crate) struct BoxBounds {
     free: f64,
     one_sided: f64,
 }
 
 impl BoxBounds {
     /// Standard recession boxes encouraging free columns into the basis.
-    pub(super) const RECESSION: Self = Self {
+    pub(crate) const RECESSION: Self = Self {
         free: 1000.0,
         one_sided: 1.0,
     };
 
     /// Relaxes `range` to its finite Phase-I box.
-    pub(super) fn relax(self, range: ScaledRange) -> Result<ScaledRange, Error> {
+    pub(crate) fn relax(self, range: ScaledRange) -> Result<ScaledRange, Error> {
         let (lo, hi) = match (range.is_lower_finite(), range.is_upper_finite()) {
             (true, true) => (0.0, 0.0),
             (true, false) => (0.0, self.one_sided),
@@ -88,17 +88,17 @@ impl BoxBounds {
 
 /// Selected primal-infeasible basic row leaving the basis in one dual simplex pivot.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct LeavingRow {
+pub(crate) struct LeavingRow {
     /// Basis slot index.
-    pub(super) position: Position,
+    pub(crate) position: Position,
     /// Basic extended column currently occupying `position`.
-    pub(super) col: Col,
+    pub(crate) col: Col,
     /// Violated bound endpoint (`lower` or `upper`).
-    pub(super) bound: f64,
+    pub(crate) bound: f64,
     /// Signed violation `x - bound` (`< 0` below lower, `> 0` above upper).
-    pub(super) excess: f64,
+    pub(crate) excess: f64,
     /// Effective primal feasibility tolerance at `bound`.
-    pub(super) tol: f64,
+    pub(crate) tol: f64,
 }
 
 impl LeavingRow {
@@ -140,7 +140,7 @@ pub(super) fn active_range(
 
 /// Inspects basic slot `position` and returns a [`LeavingRow`] if its primal value violates
 /// either active bound past tolerance.
-pub(super) fn inspect_leaving_row(
+pub(crate) fn inspect_leaving_row(
     lp: &ScaledLp,
     state: &EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -292,7 +292,7 @@ pub(super) fn place_nonbasics(
 /// (including `Fixed` on non-fixed intervals, `Free` on bounded intervals, and `SuperBasic`)
 /// without mutating primal values. Downstream callers requiring `(status, primal)` agreement must
 /// resync nonbasic primals (as `solve_primal` does on entry).
-pub(super) fn normalize_nonbasic_statuses(
+pub(crate) fn normalize_nonbasic_statuses(
     lp: &ScaledLp,
     state: &mut EngineState,
 ) -> Result<(), Error> {

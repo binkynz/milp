@@ -8,24 +8,20 @@ use milp_core::sparse::Scattered;
 use milp_core::units::PositiveFiniteF64;
 use proptest::prelude::*;
 
-use super::dual_bounds::{
-    BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, normalize_nonbasic_statuses,
-};
-use super::dual_restore::{
-    SelectLeavingEnv, enqueue_all_infeasible, reapply_cost_shifts, select_leaving_row,
-};
-use super::dual_step::{
-    DualCommitReq, DualPrepReq, collect_dual_candidates_with_floor, commit_dual_pivot,
-    prepare_dual_pivot, select_dual_with_retry,
+use super::dual::{
+    BoxBounds, DualCommitReq, DualPhase, DualPrepReq, LeavingRow, SelectLeavingEnv,
+    collect_dual_candidates_with_floor, commit_dual_pivot, enqueue_all_infeasible,
+    inspect_leaving_row, normalize_nonbasic_statuses, prepare_dual_pivot, reapply_cost_shifts,
+    select_dual_with_retry, select_leaving_row,
 };
 use super::perturb::PerturbOverlay;
 use super::pivot::{self, PivotRequest, apply_pivot_tx};
 use super::pricing::{
     is_genuine_row_entry, pivots_agree, price_row_transpose, unscale_safe_min_lower_bound,
 };
-use super::primal_phase::{PrimalPhase, finish_primal_weights};
-use super::primal_pricing::{
-    EnteringCol, PrimalStepChoice, PrimalStepCtx, choose_primal_step, collect_primal_breakpoints,
+use super::primal::{
+    EnteringCol, PrimalPhase, PrimalStepChoice, PrimalStepCtx, choose_primal_step,
+    collect_primal_breakpoints, finish_primal_weights,
 };
 use super::ratio::{DualCandidate, PrimalBreakpoint, RatioScratch};
 use super::row_heap::InfeasibleRowHeap;

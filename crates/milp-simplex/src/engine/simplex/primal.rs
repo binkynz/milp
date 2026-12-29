@@ -5,19 +5,41 @@
 //! verifies iterates on a fresh factorization before declaring `Optimal`, `PrimalInfeasible`, or
 //! `DualInfeasible`.
 
+mod phase;
+mod pricing;
+
 use milp_core::index::{BitSet, IndexVec};
 
-use super::perturb::PerturbOverlay;
-use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
-use super::primal_phase::{
-    PrimalPhase, PrimalPivotEnv, apply_bound_perturbation, apply_entering_flip,
-    evaluate_phase_and_duals, finish_primal_weights, prepare_primal_pivot, rebuild_primal_factor,
-    refresh_phase1_state, restore_nonbasic_bounds,
+pub(super) use self::phase::PrimalPhase;
+#[cfg(test)]
+pub(super) use self::phase::finish_primal_weights;
+#[cfg(not(test))]
+use self::phase::{
+    PrimalPivotEnv, apply_bound_perturbation, apply_entering_flip, evaluate_phase_and_duals,
+    finish_primal_weights, prepare_primal_pivot, rebuild_primal_factor, refresh_phase1_state,
+    restore_nonbasic_bounds,
 };
-use super::primal_pricing::{
+#[cfg(test)]
+use self::phase::{
+    PrimalPivotEnv, apply_bound_perturbation, apply_entering_flip, evaluate_phase_and_duals,
+    prepare_primal_pivot, rebuild_primal_factor, refresh_phase1_state, restore_nonbasic_bounds,
+};
+#[cfg(not(test))]
+use self::pricing::{
     EnteringCol, PrimalPricingCtx, PrimalStepChoice, PrimalStepCtx, build_unbounded_ray_hint,
     choose_primal_step, entering_travel, refine_reduced_cost, select_entering,
 };
+#[cfg(test)]
+pub(super) use self::pricing::{
+    EnteringCol, PrimalStepChoice, PrimalStepCtx, choose_primal_step, collect_primal_breakpoints,
+};
+#[cfg(test)]
+use self::pricing::{
+    PrimalPricingCtx, build_unbounded_ray_hint, entering_travel, refine_reduced_cost,
+    select_entering,
+};
+use super::perturb::PerturbOverlay;
+use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use super::ratio::PrimalBreakpoint;
 use super::schedule::{LoopAction, LoopSchedule, PivotObs};
 use super::weights::{EdgeWeightEngine, WeightPivot};

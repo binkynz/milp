@@ -4,11 +4,11 @@
 
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-use super::cholesky::{CholeskyWork, FactorCtx, FactorParams, FactorStatus, charge_factor_flops};
-use super::standard::StandardForm;
-use super::supernode::{RHS_BATCH, solve_supernodal_batch, solve_supernodal_single};
-use super::symbolic::SymbolicFactor;
-use crate::engine::types::{Error, RunControl};
+use super::super::standard::StandardForm;
+use super::super::symbolic::SymbolicFactor;
+use super::solve::{RHS_BATCH, solve_supernodal_batch, solve_supernodal_single};
+use super::{CholeskyWork, FactorCtx, FactorParams, FactorStatus};
+use crate::engine::types::{Error, RunControl, charge_factor_flops};
 
 /// Borrowed supernodal factor slices passed into [`DenseSmw::build`].
 #[derive(Clone, Copy)]

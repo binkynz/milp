@@ -1,10 +1,10 @@
 //! Deterministic approximate minimum-fill (AMF) ordering built on the shared flat-arena
-//! quotient graph in [`super::order_graph`] and the priority queue and driver in
-//! [`crate::engine::barrier::ordering`].
+//! quotient graph in [`super::graph`] and the priority queue and driver in
+//! [`super`].
 
 use milp_core::util::usize_to_u64;
 
-use super::ordering::{Adjacency, ElemStats, Ordering, run_quotient_ordering};
+use super::{Adjacency, ElemStats, Ordering, run_quotient_ordering};
 use crate::engine::types::{Error, RunControl};
 
 /// Computes the initial fill-in score for an uneliminated vertex of degree `deg`: every pair of
@@ -35,7 +35,7 @@ fn amf_score(stats: &ElemStats, _max_deg: usize) -> u64 {
 ///
 /// Returns [`Error::DimensionMismatch`] on malformed adjacency indices or [`Error::LimitReached`]
 /// when `control` stops.
-pub(super) fn compute_amf_ordering(
+pub(crate) fn compute_amf_ordering(
     adj: &Adjacency,
     control: &mut RunControl<'_>,
 ) -> Result<Ordering, Error> {

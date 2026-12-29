@@ -1,16 +1,17 @@
 //! Pass 2: infeasibility, redundancy, forcing rows, and exact activity-based bound tightening
 //! powered solely by the incremental `crate::engine::presolve::activity::RowBoundsCache`.
 
+mod tighten;
+
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
-use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
-use super::forcing_tighten::tighten_row_vars;
+use self::tighten::tighten_row_vars;
 use crate::engine::presolve::activity::{RowActivity, cmp_wide_coeff};
 use crate::engine::presolve::ops::{ForcedVar, RecoveryOp};
 use crate::engine::presolve::passes::PresolveWorkspace;
@@ -25,33 +26,42 @@ pub(super) fn run(
     control: &mut RunControl<'_>,
 ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
     let mut tallies = PassStats::default();
-    state.drain_dirty_rows(&mut ws.dirty_rows);
-    ws.dirty_rows.sort_unstable();
-    let mut scratch = ForcingScratch {
-        shifts: &mut ws.shifts,
-        row_buf: &mut ws.row_buf,
-        col_buf: &mut ws.col_buf,
-    };
-    for (pos, &row) in ws.dirty_rows.iter().enumerate() {
-        match process_dirty_row(state, row, &mut scratch, &mut tallies, control) {
+    let mut dirty = core::mem::take(&mut ws.dirty_rows);
+    state.drain_dirty_rows(&mut dirty);
+    dirty.sort_unstable();
+    let mut result = Ok(ControlFlow::Continue(tallies));
+    for (pos, &row) in dirty.iter().enumerate() {
+        match process_dirty_row(state, row, ws, &mut tallies, control) {
             Ok(None) => {}
-            Ok(Some(term)) => return Ok(ControlFlow::Break(term)),
+            Ok(Some(term)) => {
+                result = Ok(ControlFlow::Break(term));
+                break;
+            }
             Err(Error::LimitReached(stop)) => {
-                for &rem in ws.dirty_rows.iter().skip(pos) {
+                for &rem in dirty.iter().skip(pos) {
                     state.mark_row_dirty(rem);
                 }
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+                result = Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+                break;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                result = Err(err);
+                break;
+            }
         }
     }
-    Ok(ControlFlow::Continue(tallies))
+    dirty.clear();
+    ws.dirty_rows = dirty;
+    match result {
+        Ok(ControlFlow::Continue(_)) => Ok(ControlFlow::Continue(tallies)),
+        other => other,
+    }
 }
 
 fn process_dirty_row(
     state: &mut PresolveState,
     row: LpRow,
-    scratch: &mut ForcingScratch<'_>,
+    ws: &mut PresolveWorkspace,
     tallies: &mut PassStats,
     control: &mut RunControl<'_>,
 ) -> Result<Option<PresolveTerminal>, Error> {
@@ -80,12 +90,12 @@ fn process_dirty_row(
         return Ok(None);
     }
     if let Some(binding_side) = detect_forcing(row_iv, act)
-        && try_apply_forcing_row(state, row, binding_side, scratch, tallies, control)?
+        && try_apply_forcing_row(state, row, binding_side, ws, tallies, control)?
     {
         return Ok(None);
     }
     if deg >= 2 {
-        return tighten_row_vars(state, row, row_iv, scratch, tallies, control);
+        return tighten_row_vars(state, row, row_iv, ws, tallies, control);
     }
     Ok(None)
 }
@@ -138,25 +148,20 @@ fn detect_forcing(row_iv: Interval<Coeff>, act: RowActivity) -> Option<BoundSide
     None
 }
 
-pub(super) struct ForcingScratch<'a> {
-    pub(super) shifts: &'a mut Scattered<LpRow, i128>,
-    pub(super) row_buf: &'a mut Vec<(LpCol, Coeff)>,
-    pub(super) col_buf: &'a mut Vec<(LpRow, Coeff)>,
-}
-
 fn try_apply_forcing_row(
     state: &mut PresolveState,
     row: LpRow,
     binding_side: BoundSide,
-    scratch: &mut ForcingScratch<'_>,
+    ws: &mut PresolveWorkspace,
     tallies: &mut PassStats,
     control: &mut RunControl<'_>,
 ) -> Result<bool, Error> {
-    let ForcingScratch {
+    let PresolveWorkspace {
         shifts,
         row_buf,
         col_buf,
-    } = scratch;
+        ..
+    } = ws;
     state.fill_row_entries(row, row_buf)?;
     let mut plan: Vec<(LpCol, Coeff, bool)> = Vec::with_capacity(row_buf.len());
     for &(col, coeff) in row_buf.iter() {

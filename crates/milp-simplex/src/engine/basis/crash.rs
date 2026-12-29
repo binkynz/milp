@@ -5,6 +5,8 @@
 //! competing active columns in each pivoted row so future pivot columns stay zero there.
 //! Remaining uncovered rows retain their logical slack variables.
 
+mod classify;
+
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -12,8 +14,8 @@ use milp_core::index::{BitSet, IndexVec};
 use milp_core::units::Peak;
 use milp_core::util::{u32_to_usize, usize_to_u64};
 
-pub(crate) use super::crash_classify::CrashMode;
-use super::crash_classify::{
+pub(crate) use self::classify::CrashMode;
+use self::classify::{
     ActiveSubmatrix, CandidateKey, LineClass, SingletonQueues, is_good_pivot, is_nonzero,
     meter_crash, nonbasic_status, seed_singletons, unique_active_col, unique_active_row,
 };

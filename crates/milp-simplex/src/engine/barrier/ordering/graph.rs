@@ -4,7 +4,7 @@
 use milp_core::clock::CounterFamily;
 use milp_core::util::usize_to_u64;
 
-use super::ordering::{Adjacency, ElemStats, ScoreQueue, charge_if_large, flush_ops, next_stamp};
+use super::{Adjacency, ElemStats, ScoreQueue, charge_if_large, flush_ops, next_stamp};
 use crate::engine::types::{Error, RunControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +27,7 @@ pub(super) struct QuotientScratch {
     work_touched: Vec<usize>,
     work_elems_i: Vec<usize>,
     work_vars_i: Vec<usize>,
+    ops_acc: u64,
 }
 
 impl QuotientScratch {
@@ -44,6 +45,7 @@ impl QuotientScratch {
             work_touched: Vec::new(),
             work_elems_i: Vec::new(),
             work_vars_i: Vec::new(),
+            ops_acc: 0,
         }
     }
 }
@@ -297,15 +299,15 @@ impl QuotientGraph {
         };
 
         self.compute_external_weights(scratch, &mut ops_acc, control)?;
-        let mut nctx = NeighborUpdate {
-            e_new,
-            lp_stamp,
+        scratch.ops_acc = ops_acc;
+        self.update_neighbors(
+            ElimStep { e_new, lp_stamp },
             scratch,
             queue,
-            ops_acc: &mut ops_acc,
-        };
-        self.update_neighbors(&mut nctx, &score_fn, control)?;
-        Ok(ops_acc)
+            &score_fn,
+            control,
+        )?;
+        Ok(scratch.ops_acc)
     }
 
     fn compute_external_weights(
@@ -338,7 +340,12 @@ impl QuotientGraph {
                 }
                 *wv = wv.saturating_sub(1);
             }
-            charge_if_large(ops_acc, 1024, CounterFamily::Factorisation, control)?;
+            charge_if_large(
+                &mut scratch.ops_acc,
+                1024,
+                CounterFamily::Factorisation,
+                control,
+            )?;
         }
         for t_idx in 0..scratch.work_touched.len() {
             let e = *scratch
@@ -357,15 +364,13 @@ impl QuotientGraph {
 
     fn update_neighbors(
         &mut self,
-        ctx: &mut NeighborUpdate<'_>,
+        step: ElimStep,
+        scratch: &mut QuotientScratch,
+        queue: &mut ScoreQueue,
         score_fn: &impl Fn(&ElemStats, usize) -> u64,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let e_new = ctx.e_new;
-        let lp_stamp = ctx.lp_stamp;
-        let scratch = &mut *ctx.scratch;
-        let queue = &mut *ctx.queue;
-        let ops_acc = &mut *ctx.ops_acc;
+        let ElimStep { e_new, lp_stamp } = step;
         let lp_ext = if e_new.is_some() {
             scratch.work_lp.len().saturating_sub(1)
         } else {
@@ -381,7 +386,7 @@ impl QuotientGraph {
             let hi = *self.head.get(i).ok_or(Error::DimensionMismatch)?;
             let li = *self.len.get(i).ok_or(Error::DimensionMismatch)?;
             let eli = *self.elen.get(i).ok_or(Error::DimensionMismatch)?;
-            *ops_acc = ops_acc.saturating_add(usize_to_u64(li.max(1)));
+            scratch.ops_acc = scratch.ops_acc.saturating_add(usize_to_u64(li.max(1)));
 
             scratch.work_elems_i.clear();
             scratch.work_vars_i.clear();
@@ -441,16 +446,19 @@ impl QuotientGraph {
                 seen_fill,
             };
             queue.update(i, score_fn(&stats, max_deg), self.alive_count, control)?;
-            charge_if_large(ops_acc, 1024, CounterFamily::Factorisation, control)?;
+            charge_if_large(
+                &mut scratch.ops_acc,
+                1024,
+                CounterFamily::Factorisation,
+                control,
+            )?;
         }
         Ok(())
     }
 }
 
-struct NeighborUpdate<'a> {
+#[derive(Clone, Copy)]
+struct ElimStep {
     e_new: Option<usize>,
     lp_stamp: usize,
-    scratch: &'a mut QuotientScratch,
-    queue: &'a mut ScoreQueue,
-    ops_acc: &'a mut u64,
 }

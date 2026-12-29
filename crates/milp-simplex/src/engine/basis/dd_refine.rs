@@ -8,8 +8,7 @@ use milp_core::units::FiniteF64;
 use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
 use super::dd::Dd;
-use super::lu::Factorization;
-use super::lu_build::RawLines;
+use super::lu::{Factorization, RawLines};
 use super::solve::{SolveScratch, btran_core, ftran_sparse};
 use crate::engine::types::{Error, LpRow, Position, RunControl, Stage};
 

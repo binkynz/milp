@@ -1,6 +1,11 @@
 //! Deterministic approximate minimum-degree (AMD) fill-reducing ordering, shared priority
 //! queue, and dense-column splitting (`DenseSplit`) for the barrier normal equations `A D A^T`.
 
+mod amf;
+mod cost;
+mod graph;
+mod nd;
+
 use core::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -8,10 +13,16 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{BitSet, TableKind};
 use milp_core::util::usize_to_u64;
 
-use super::cholesky::FACTOR_BLOCK_FLOPS;
-use super::order_graph::{QuotientGraph, QuotientScratch};
+#[cfg(test)]
+pub(super) use self::amf::compute_amf_ordering;
+pub(super) use self::cost::select_best_ordering;
+#[cfg(test)]
+pub(super) use self::cost::{estimate_ordering_cost, postorder_tree};
+use self::graph::{QuotientGraph, QuotientScratch};
+#[cfg(test)]
+pub(super) use self::nd::compute_nd_ordering;
 use super::standard::{StandardForm, StdCol};
-use crate::engine::types::{Error, RunControl, checked_u32};
+use crate::engine::types::{Error, FACTOR_BLOCK_FLOPS, RunControl, checked_u32};
 
 const DEFAULT_MIN_ROWS_FOR_SPLIT: usize = 32;
 const DEFAULT_MIN_COL_NNZ_FLOOR: usize = 20;
@@ -20,13 +31,13 @@ const SMW_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Deterministic dense-hub postponement threshold shared by quotient-graph AMD/AMF and Nested
 /// Dissection (`max(64, 6 * floor(sqrt(dim)))`).
 #[must_use]
-pub(super) const fn dense_hub_threshold(dim: usize) -> usize {
+const fn dense_hub_threshold(dim: usize) -> usize {
     let scaled = dim.isqrt().saturating_mul(6);
     if scaled > 64 { scaled } else { 64 }
 }
 
 /// Advances a reusable generation stamp, clearing `mark` only on wrap-around.
-pub(super) fn next_stamp(mark: &mut [usize], stamp: &mut usize) -> usize {
+fn next_stamp(mark: &mut [usize], stamp: &mut usize) -> usize {
     *stamp = stamp.wrapping_add(1);
     if *stamp == 0 {
         mark.fill(0);
@@ -35,7 +46,7 @@ pub(super) fn next_stamp(mark: &mut [usize], stamp: &mut usize) -> usize {
     *stamp
 }
 
-pub(super) fn charge_if_large(
+fn charge_if_large(
     ops_acc: &mut u64,
     threshold: u64,
     family: CounterFamily,
@@ -49,7 +60,7 @@ pub(super) fn charge_if_large(
 
 /// Flushes all accumulated `ops_acc` to `control` under `family` (block-calibrated for
 /// [`CounterFamily::Factorisation`]).
-pub(super) fn flush_ops(
+fn flush_ops(
     ops_acc: &mut u64,
     family: CounterFamily,
     control: &mut RunControl<'_>,

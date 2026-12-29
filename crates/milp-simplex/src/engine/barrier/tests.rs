@@ -8,16 +8,14 @@ use milp_core::units::Peak;
 use milp_core::util::f64_max;
 use milp_exact::dyadic::mul_pow2;
 
-use super::cholesky::{
-    CholeskySolver, CholeskyWork, FactorCtx, FactorParams, FactorStatus, NumericFactor,
+use super::cholesky::{CholeskySolver, FactorCtx, FactorParams, FactorStatus};
+use super::hsd::{
+    HsdPoint, HsdResiduals, StepDirection, StepState, apply_normal_op, apply_step, max_step_lengths,
 };
-use super::hsd_space::{HsdPoint, HsdResiduals, apply_normal_op};
-use super::hsd_step::StepState;
-use super::hsd_step_dir::{StepDirection, apply_step, max_step_lengths};
-use super::order_amf::compute_amf_ordering;
-use super::order_cost::{estimate_ordering_cost, postorder_tree, select_best_ordering};
-use super::order_nd::compute_nd_ordering;
-use super::ordering::{Adjacency, DenseSplit, Ordering, compute_amd_ordering};
+use super::ordering::{
+    Adjacency, DenseSplit, Ordering, compute_amd_ordering, compute_amf_ordering,
+    compute_nd_ordering, estimate_ordering_cost, postorder_tree, select_best_ordering,
+};
 use super::point::{BarrierOutcome, BarrierPoint};
 use super::solve_barrier;
 use super::standard::{StandardForm, StandardResult};
@@ -218,24 +216,23 @@ fn amd_ordering_and_sparse_ldlt_solve_accurate_with_dense_smw() {
     let symbolic = SymbolicFactor::build_with_dense(&std_lp, dense, &mut ctrl).expect("symbolic");
     assert!(is_valid_ordering(&symbolic.ordering, std_lp.row_count));
 
-    let mut numeric = NumericFactor::new(&symbolic);
-    let mut work = CholeskyWork::new(&symbolic);
+    let mut solver = CholeskySolver::new(&symbolic);
     let diag_d: Vec<f64> = (0..std_lp.col_count())
         .map(|j| 0.5 + f64::from(u32::try_from(j % 5).expect("u32")) * 0.25)
         .collect();
     let reg_d = 1e-8;
-    let status = numeric
+    let ctx = FactorCtx {
+        std_lp: &std_lp,
+        symbolic: &symbolic,
+    };
+    let status = solver
         .factorize(
-            FactorCtx {
-                std_lp: &std_lp,
-                symbolic: &symbolic,
-            },
+            ctx,
             FactorParams {
                 diag_d: &diag_d,
                 reg_d,
                 pivot_floor: 1e-13,
             },
-            &mut work,
             &mut ctrl,
         )
         .expect("factor");
@@ -245,9 +242,7 @@ fn amd_ordering_and_sparse_ldlt_solve_accurate_with_dense_smw() {
         .map(|i| f64::from(u32::try_from(i + 1).expect("u32")) * 0.5)
         .collect();
     let mut sol = vec![0.0_f64; std_lp.row_count];
-    numeric
-        .solve(&std_lp, &symbolic, &rhs, &mut sol, &mut work)
-        .expect("solve");
+    solver.solve(ctx, &rhs, &mut sol).expect("solve");
 
     let mut check = vec![0.0_f64; std_lp.row_count];
     apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
@@ -454,34 +449,31 @@ fn sparse_ldlt_handles_etree_ancestor_chains_with_pattern_len_gt_1() {
         SymbolicFactor::from_ordering(&std_lp, ordering, dense, &mut ctrl).expect("symbolic");
     assert!(sym_l_nnz(&symbolic) >= 6, "expected dense etree fill");
 
-    let mut numeric = NumericFactor::new(&symbolic);
-    let mut work = CholeskyWork::new(&symbolic);
+    let mut solver = CholeskySolver::new(&symbolic);
     let diag_d = vec![1.0, 2.0, 0.5, 3.0, 1.5, 0.75];
     let reg_d = 1e-6;
-    let status = numeric
+    let ctx = FactorCtx {
+        std_lp: &std_lp,
+        symbolic: &symbolic,
+    };
+    let status = solver
         .factorize(
-            FactorCtx {
-                std_lp: &std_lp,
-                symbolic: &symbolic,
-            },
+            ctx,
             FactorParams {
                 diag_d: &diag_d,
                 reg_d,
                 pivot_floor: 1e-13,
             },
-            &mut work,
             &mut ctrl,
         )
         .expect("factor");
     assert!(matches!(status, FactorStatus::Ok { .. }));
 
     // Verify row_map scratch is completely cleared and solve matches exact operator.
-    assert!(work.row_map.iter().all(|&v| v == usize::MAX));
+    assert!(solver.row_map_is_clear());
     let rhs = vec![1.0, -2.0, 3.0, -4.0, 5.0];
     let mut sol = vec![0.0_f64; std_lp.row_count];
-    numeric
-        .solve(&std_lp, &symbolic, &rhs, &mut sol, &mut work)
-        .expect("solve");
+    solver.solve(ctx, &rhs, &mut sol).expect("solve");
     let mut check = vec![0.0_f64; std_lp.row_count];
     apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
     for (&a_val, &b_val) in check.iter().zip(&rhs) {
@@ -533,10 +525,9 @@ fn handles_redundant_zero_equality_row_and_zero_pivot_guard() {
     let mut clock2 = make_clock();
     let mut ctrl2 = RunControl::new(&mut clock2, RunLimits::unbounded());
     let symbolic = SymbolicFactor::build(&std_lp, &mut ctrl2).expect("symbolic");
-    let mut numeric = NumericFactor::new(&symbolic);
-    let mut work = CholeskyWork::new(&symbolic);
+    let mut solver = CholeskySolver::new(&symbolic);
     let diag_d = vec![1.0; std_lp.col_count()];
-    let status = numeric
+    let status = solver
         .factorize(
             FactorCtx {
                 std_lp: &std_lp,
@@ -547,7 +538,6 @@ fn handles_redundant_zero_equality_row_and_zero_pivot_guard() {
                 reg_d: 0.0,
                 pivot_floor: 0.0,
             },
-            &mut work,
             &mut ctrl2,
         )
         .expect("factor");
@@ -1171,8 +1161,7 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
     let mut sym_clock = make_clock();
     let mut sym_ctrl = RunControl::new(&mut sym_clock, RunLimits::unbounded());
     let sym = SymbolicFactor::build_with_dense(&std_lp, dense, &mut sym_ctrl).expect("sym");
-    let mut numeric = NumericFactor::new(&sym);
-    let mut work = CholeskyWork::new(&sym);
+    let mut solver = CholeskySolver::new(&sym);
     let diag_d = vec![1.0; std_lp.col_count()];
     let mut lim_clock = make_clock();
     let mut lim_ctrl = RunControl::new(
@@ -1180,7 +1169,7 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
         RunLimits::unbounded()
             .with_budget_deadline(Deadline::at(WorkMark::new(Work::new(20).get()))),
     );
-    let err = numeric.factorize(
+    let err = solver.factorize(
         FactorCtx {
             std_lp: &std_lp,
             symbolic: &sym,
@@ -1190,7 +1179,6 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
             reg_d: 1e-8,
             pivot_floor: 1e-13,
         },
-        &mut work,
         &mut lim_ctrl,
     );
     assert!(matches!(err, Err(Error::LimitReached(_))));
@@ -1229,22 +1217,21 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     let sym = SymbolicFactor::build_with_dense(&std_lp, dense, &mut ctrl).expect("sym");
-    let mut numeric = NumericFactor::new(&sym);
-    let mut work = CholeskyWork::new(&sym);
+    let mut solver = CholeskySolver::new(&sym);
     let diag_d = vec![1.0; std_lp.col_count()];
     let reg_d = 1e-8;
-    let status = numeric
+    let ctx = FactorCtx {
+        std_lp: &std_lp,
+        symbolic: &sym,
+    };
+    let status = solver
         .factorize(
-            FactorCtx {
-                std_lp: &std_lp,
-                symbolic: &sym,
-            },
+            ctx,
             FactorParams {
                 diag_d: &diag_d,
                 reg_d,
                 pivot_floor: 1e-13,
             },
-            &mut work,
             &mut ctrl,
         )
         .expect("factor");
@@ -1254,9 +1241,7 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
         .map(|i| f64::from(u32::try_from(i + 1).expect("u32")) * 0.25)
         .collect();
     let mut sol = vec![0.0_f64; std_lp.row_count];
-    numeric
-        .solve(&std_lp, &sym, &rhs, &mut sol, &mut work)
-        .expect("solve");
+    solver.solve(ctx, &rhs, &mut sol).expect("solve");
     let mut check = vec![0.0_f64; std_lp.row_count];
     apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
     let mut max_err = Peak::ZERO;
@@ -1273,7 +1258,7 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
     let mut bad_d = diag_d;
     let d_col = *sym.dense.cols().first().expect("d0");
     *bad_d.get_mut(d_col).expect("slot") = 0.0;
-    let bad_status = numeric
+    let bad_status = solver
         .factorize(
             FactorCtx {
                 std_lp: &std_lp,
@@ -1284,7 +1269,6 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
                 reg_d,
                 pivot_floor: 1e-13,
             },
-            &mut work,
             &mut ctrl,
         )
         .expect("bad factor");
@@ -1450,24 +1434,23 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
         &mut ctrl,
     )
     .expect("sym");
-    let mut numeric = NumericFactor::new(&sym);
-    let mut work = CholeskyWork::new(&sym);
+    let mut solver = CholeskySolver::new(&sym);
 
     // c0 has diag_d = 0.0 (modeling underflowing dj * a_kj == 0.0), while c1, c2 are positive.
     let diag_d = vec![0.0, 2.0, 3.0];
     let reg_d = 1e-4;
-    let status = numeric
+    let ctx = FactorCtx {
+        std_lp: &std_lp,
+        symbolic: &sym,
+    };
+    let status = solver
         .factorize(
-            FactorCtx {
-                std_lp: &std_lp,
-                symbolic: &sym,
-            },
+            ctx,
             FactorParams {
                 diag_d: &diag_d,
                 reg_d,
                 pivot_floor: 1e-13,
             },
-            &mut work,
             &mut ctrl,
         )
         .expect("factor");
@@ -1480,9 +1463,7 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
 
     let rhs = vec![1.0, -2.0, 3.0];
     let mut sol = vec![0.0_f64; sym.dim];
-    numeric
-        .solve(&std_lp, &sym, &rhs, &mut sol, &mut work)
-        .expect("solve");
+    solver.solve(ctx, &rhs, &mut sol).expect("solve");
     let mut check = vec![0.0_f64; sym.dim];
     apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
     for (&a, &r) in check.iter().zip(&rhs) {
@@ -1507,24 +1488,23 @@ fn supernodal_ldlt_residual_matches_1e12_across_sparse_dense_and_branching_trees
         };
         let sym = SymbolicFactor::build_with_dense(&std_lp, dense, &mut ctrl).expect("sym");
         assert!(sym.supernodes.count() <= sym.dim);
-        let mut numeric = NumericFactor::new(&sym);
-        let mut work = CholeskyWork::new(&sym);
+        let mut solver = CholeskySolver::new(&sym);
         let diag_d: Vec<f64> = (0..std_lp.col_count())
             .map(|j| 0.5 + f64::from(u32::try_from((j * 7) % 11).expect("u32")) * 0.25)
             .collect();
         let reg_d = 1e-6;
-        let status = numeric
+        let ctx = FactorCtx {
+            std_lp: &std_lp,
+            symbolic: &sym,
+        };
+        let status = solver
             .factorize(
-                FactorCtx {
-                    std_lp: &std_lp,
-                    symbolic: &sym,
-                },
+                ctx,
                 FactorParams {
                     diag_d: &diag_d,
                     reg_d,
                     pivot_floor: 1e-13,
                 },
-                &mut work,
                 &mut ctrl,
             )
             .expect("factorize");
@@ -1533,9 +1513,7 @@ fn supernodal_ldlt_residual_matches_1e12_across_sparse_dense_and_branching_trees
             .map(|i| f64::from(i32::try_from((i * 13) % 17).expect("i32") - 8) * 0.5)
             .collect();
         let mut sol = vec![0.0_f64; sym.dim];
-        numeric
-            .solve(&std_lp, &sym, &rhs, &mut sol, &mut work)
-            .expect("solve");
+        solver.solve(ctx, &rhs, &mut sol).expect("solve");
         let mut check = vec![0.0_f64; sym.dim];
         apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
         let rhs_norm = rhs.iter().fold(1.0_f64, |acc, v| f64_max(acc, v.abs()));

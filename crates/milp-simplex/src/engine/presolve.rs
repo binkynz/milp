@@ -14,8 +14,6 @@ mod postsolve;
 mod replay;
 mod replay_ext;
 mod state;
-mod state_compact;
-mod state_mutate;
 #[cfg(test)]
 mod tests;
 

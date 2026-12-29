@@ -3,7 +3,6 @@
 
 mod api;
 mod crash;
-mod crash_classify;
 mod dd;
 mod dd_refine;
 mod degree;
@@ -11,13 +10,9 @@ mod dense;
 mod eta;
 mod eta_arena;
 mod lu;
-mod lu_active;
-mod lu_build;
-mod lu_select;
 mod partition;
 mod peer;
 mod solve;
-mod solve_sweep;
 #[cfg(test)]
 mod tests;
 
@@ -37,7 +32,7 @@ use self::lu::{FactorResult, Factorization, factorize_basis_tiered};
 pub(crate) use self::partition::{BasisProjector, Partition};
 pub use self::partition::{BasisSnapshot, NonbasicStatus, Status};
 pub use self::solve::SolveScratch;
-use self::solve_sweep::extract_tableau_row_impl;
+use self::solve::extract_tableau_row_impl;
 use crate::engine::lp::{ScaledLp, WorkingView};
 use crate::engine::types::{
     Col, ColumnKind, Error, LpRow, Policy, Position, RunControl, Stage, charge_factor_flops,
@@ -337,7 +332,7 @@ impl Basis {
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
         extract_tableau_row_impl(
-            self::solve_sweep::TableauRowCtx {
+            self::solve::TableauRowCtx {
                 factor,
                 lp,
                 partition: &self.partition,

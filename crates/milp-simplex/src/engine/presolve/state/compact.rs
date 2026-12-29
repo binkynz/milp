@@ -6,7 +6,7 @@ use milp_core::coord::{OrigCol, OrigRow, PresolvedCol, PresolvedRow, SpaceMap};
 use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::util::usize_to_u64;
 
-use super::state::{PresolveState, orient_cost};
+use super::{PresolveState, orient_cost};
 use crate::engine::lp::Model;
 use crate::engine::presolve::activity::wide_to_coeff;
 use crate::engine::presolve::basis_map::BasisMap;
@@ -14,7 +14,7 @@ use crate::engine::presolve::postsolve::Postsolve;
 use crate::engine::types::{Error, LpCol, LpRow, RunControl};
 
 impl PresolveState {
-    pub(super) fn into_reduced_model(
+    pub(crate) fn into_reduced_model(
         self,
         control: &mut RunControl<'_>,
     ) -> Result<(Model, Postsolve), Error> {

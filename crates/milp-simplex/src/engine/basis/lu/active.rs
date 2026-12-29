@@ -5,14 +5,14 @@ use milp_core::index::{BitSet, CapacityError, IndexVec, TableKind};
 use milp_core::units::Peak;
 use milp_core::util::u32_to_usize;
 
-use super::lu_build::RawLines;
+use super::build::RawLines;
 use crate::engine::basis::degree::DegreeList;
 use crate::engine::basis::peer::{ABSENT, PeerMatrix};
 use crate::engine::types::{Error, LpRow, ModelError, Position, Stage};
 
 /// Lazily refreshed column-maximum magnitudes during active elimination.
 #[derive(Clone, Debug, Default)]
-pub(super) struct ColMaxCache {
+pub(crate) struct ColMaxCache {
     values: IndexVec<Position, f64>,
     dirty: Vec<Position>,
     is_dirty: BitSet<Position>,
@@ -61,7 +61,7 @@ impl ColMaxCache {
 
 /// Peak initial and intermediate Schur-complement element magnitudes.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct GrowthTracker {
+pub(crate) struct GrowthTracker {
     pub(super) max_initial: f64,
     pub(super) max_seen: f64,
 }
@@ -76,33 +76,33 @@ impl GrowthTracker {
 
 /// Reusable active loading scratch buffers.
 #[derive(Clone, Debug, Default)]
-pub(super) struct LoadScratch {
-    pub(super) touched_rows: Vec<LpRow>,
-    pub(super) touched_cols: Vec<Position>,
-    pub(super) row_counts: Vec<usize>,
-    pub(super) col_counts: Vec<usize>,
-    pub(super) row_stamp: IndexVec<LpRow, u32>,
-    pub(super) col_map: IndexVec<Position, u32>,
+pub(crate) struct LoadScratch {
+    pub(crate) touched_rows: Vec<LpRow>,
+    pub(crate) touched_cols: Vec<Position>,
+    pub(crate) row_counts: Vec<usize>,
+    pub(crate) col_counts: Vec<usize>,
+    pub(crate) row_stamp: IndexVec<LpRow, u32>,
+    pub(crate) col_map: IndexVec<Position, u32>,
 }
 
 /// Numerical bounds applied to Schur-complement updates.
 #[derive(Clone, Copy)]
-pub(super) struct SchurLimits {
+pub(crate) struct SchurLimits {
     pub(super) zero_tol: f64,
     pub(super) growth_abs_cap: f64,
 }
 
 /// Reusable peer-indexed active submatrix for Markowitz LU elimination.
 #[derive(Clone, Debug)]
-pub(super) struct Active {
-    pub(super) matrix: PeerMatrix<LpRow, Position>,
-    pub(super) row_done: BitSet<LpRow>,
-    pub(super) col_done: BitSet<Position>,
-    pub(super) col_max: ColMaxCache,
-    pub(super) row_deg: DegreeList<LpRow>,
-    pub(super) col_deg: DegreeList<Position>,
-    pub(super) row_lookup: IndexVec<Position, u32>,
-    pub(super) growth: GrowthTracker,
+pub(crate) struct Active {
+    pub(crate) matrix: PeerMatrix<LpRow, Position>,
+    pub(crate) row_done: BitSet<LpRow>,
+    pub(crate) col_done: BitSet<Position>,
+    pub(crate) col_max: ColMaxCache,
+    pub(crate) row_deg: DegreeList<LpRow>,
+    pub(crate) col_deg: DegreeList<Position>,
+    pub(crate) row_lookup: IndexVec<Position, u32>,
+    pub(crate) growth: GrowthTracker,
 }
 
 impl Default for Active {
@@ -122,12 +122,12 @@ impl Default for Active {
 
 impl Active {
     #[must_use]
-    pub(super) const fn live_nnz(&self) -> usize {
+    pub(crate) const fn live_nnz(&self) -> usize {
         self.matrix.nnz()
     }
 
     /// Loads `columns` into reusable active peer storage, validating finiteness and uniqueness.
-    pub(super) fn load_from_columns(
+    pub(crate) fn load_from_columns(
         &mut self,
         dim: usize,
         columns: &RawLines<LpRow>,
@@ -233,7 +233,7 @@ impl Active {
         Ok(())
     }
 
-    pub(super) fn flush_dirty_col_max(&mut self) -> Result<(), Error> {
+    pub(crate) fn flush_dirty_col_max(&mut self) -> Result<(), Error> {
         while let Some(col) = self.col_max.dirty.pop() {
             let _ = self.col_max.is_dirty.remove(col);
             if self.col_done.contains(col) {
@@ -250,7 +250,7 @@ impl Active {
         Ok(())
     }
 
-    pub(super) fn take_pivot_row(
+    pub(crate) fn take_pivot_row(
         &mut self,
         piv_row: LpRow,
         piv_col: Position,
@@ -276,7 +276,7 @@ impl Active {
         Ok(())
     }
 
-    pub(super) fn take_pivot_col(
+    pub(crate) fn take_pivot_col(
         &mut self,
         piv_row: LpRow,
         piv_col: Position,
@@ -299,7 +299,7 @@ impl Active {
         Ok(())
     }
 
-    pub(super) fn apply_schur_update(
+    pub(crate) fn apply_schur_update(
         &mut self,
         row: LpRow,
         mult: f64,
@@ -388,7 +388,7 @@ impl Active {
         Ok(())
     }
 
-    pub(super) fn update_degrees(&mut self, rows: &[LpRow], cols: &[Position]) {
+    pub(crate) fn update_degrees(&mut self, rows: &[LpRow], cols: &[Position]) {
         for &row in rows {
             if !self.row_done.contains(row) {
                 self.row_deg.set(row, self.matrix.row_len(row));

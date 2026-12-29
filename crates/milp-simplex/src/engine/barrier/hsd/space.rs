@@ -10,14 +10,14 @@ use crate::engine::types::{Error, Stage, checked_u32};
 
 /// Strictly interior HSD primal/dual/homogenizing state.
 #[derive(Clone, Debug)]
-pub(super) struct HsdPoint {
-    pub(super) x: Vec<f64>,
-    pub(super) w: Vec<f64>,
-    pub(super) y: Vec<f64>,
-    pub(super) z: Vec<f64>,
-    pub(super) v: Vec<f64>,
-    pub(super) tau: f64,
-    pub(super) kappa: f64,
+pub(crate) struct HsdPoint {
+    pub(crate) x: Vec<f64>,
+    pub(crate) w: Vec<f64>,
+    pub(crate) y: Vec<f64>,
+    pub(crate) z: Vec<f64>,
+    pub(crate) v: Vec<f64>,
+    pub(crate) tau: f64,
+    pub(crate) kappa: f64,
 }
 
 impl HsdPoint {
@@ -115,21 +115,21 @@ impl HsdPoint {
 
 /// Reusable residual buffers and summary norms for one HSD iterate.
 #[derive(Clone, Debug)]
-pub(super) struct HsdResiduals {
-    pub(super) r_p: Vec<f64>,
-    pub(super) r_d: Vec<f64>,
-    pub(super) r_u: Vec<f64>,
-    pub(super) r_g: f64,
-    pub(super) p_norm: f64,
-    pub(super) d_norm: f64,
-    pub(super) u_norm: f64,
-    pub(super) mu: f64,
+pub(crate) struct HsdResiduals {
+    pub(crate) r_p: Vec<f64>,
+    pub(crate) r_d: Vec<f64>,
+    pub(crate) r_u: Vec<f64>,
+    pub(crate) r_g: f64,
+    pub(crate) p_norm: f64,
+    pub(crate) d_norm: f64,
+    pub(crate) u_norm: f64,
+    pub(crate) mu: f64,
 }
 
 impl HsdResiduals {
     /// Allocates reusable residual buffers sized for `std_lp`.
     #[must_use]
-    pub(super) fn new(std_lp: &StandardForm) -> Self {
+    pub(crate) fn new(std_lp: &StandardForm) -> Self {
         Self {
             r_p: vec![0.0_f64; std_lp.row_count],
             r_d: vec![0.0_f64; std_lp.col_count()],
@@ -148,7 +148,7 @@ impl HsdResiduals {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] or [`Error::NumericalFailure`] on non-finite state.
-    pub(super) fn evaluate(&mut self, std_lp: &StandardForm, pt: &HsdPoint) -> Result<(), Error> {
+    pub(crate) fn evaluate(&mut self, std_lp: &StandardForm, pt: &HsdPoint) -> Result<(), Error> {
         let tau = pt.tau;
 
         // r_p = tau * b - A * x
@@ -237,7 +237,7 @@ impl HsdResiduals {
 }
 
 /// Computes `out = A * (diag_d * (A^T * x)) + reg_d * x` directly from unfactored `std_lp`.
-pub(super) fn apply_normal_op(
+pub(crate) fn apply_normal_op(
     std_lp: &StandardForm,
     diag_d: &[f64],
     reg_d: f64,

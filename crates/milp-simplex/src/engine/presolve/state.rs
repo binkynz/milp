@@ -1,6 +1,9 @@
 //! Mutable presolve workspace with back-indexed CSC/CSR incidence lists (O(1) swap-remove),
 //! dirty worklists, bounds, costs, and the reversible [`RecoveryOp`] log.
 
+mod compact;
+mod mutate;
+
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::index::{BitSet, IndexVec, TableKind, Worklist};

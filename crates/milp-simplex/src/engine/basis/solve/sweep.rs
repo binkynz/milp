@@ -7,20 +7,19 @@ use milp_core::index::{CapacityError, IndexVec, Key, TableKind, define_index_id}
 use milp_core::sparse::{Lines, Scattered};
 use milp_core::util::{f64_max, usize_to_u64};
 
-use super::api::FactorPrecision;
-use super::dd_refine::refine_btran;
-use super::lu::{Factorization, ORDER_TOMBSTONE};
-use super::lu_build::RawLines;
-use super::partition::Partition;
-use super::peer::PeerMatrix;
-use super::solve::{SolveScratch, btran_core};
+use super::super::api::FactorPrecision;
+use super::super::dd_refine::refine_btran;
+use super::super::lu::{Factorization, ORDER_TOMBSTONE, RawLines};
+use super::super::partition::Partition;
+use super::super::peer::PeerMatrix;
+use super::{SolveScratch, btran_core};
 use crate::engine::lp::ScaledLp;
 use crate::engine::types::{
     Col, Error, LpRow, Position, RunControl, Stage, charge_factor_flops, logical_col,
     structural_col,
 };
 
-pub(super) trait Adjacency {
+pub(crate) trait Adjacency {
     fn slot(&self, step: Position) -> Option<(&[Position], &[f64])>;
 }
 
@@ -30,8 +29,8 @@ impl Adjacency for Lines<Position, f64> {
     }
 }
 
-pub(super) struct UpperCols<'a>(pub(super) &'a PeerMatrix<Position, Position>);
-pub(super) struct UpperRows<'a>(pub(super) &'a PeerMatrix<Position, Position>);
+pub(crate) struct UpperCols<'a>(pub(crate) &'a PeerMatrix<Position, Position>);
+pub(crate) struct UpperRows<'a>(pub(crate) &'a PeerMatrix<Position, Position>);
 
 impl Adjacency for UpperCols<'_> {
     fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
@@ -50,16 +49,16 @@ const EMA_PROBE_INTERVAL: u32 = 16;
 
 /// Reusable DFS reachability state and adaptive sparsity EMA.
 #[derive(Clone, Debug, Default)]
-pub(super) struct DfsScratch {
-    pub(super) seeds: Vec<(Position, f64)>,
-    pub(super) order: Vec<Position>,
-    pub(super) stack: Vec<(Position, usize)>,
-    pub(super) reach_ema: f64,
-    pub(super) dense_streak: u32,
+pub(crate) struct DfsScratch {
+    pub(crate) seeds: Vec<(Position, f64)>,
+    pub(crate) order: Vec<Position>,
+    pub(crate) stack: Vec<(Position, usize)>,
+    pub(crate) reach_ema: f64,
+    pub(crate) dense_streak: u32,
 }
 
 impl DfsScratch {
-    pub(super) fn load<K: Key>(
+    pub(crate) fn load<K: Key>(
         &mut self,
         rhs: &Scattered<K, f64>,
         perm: &IndexVec<K, Position>,
@@ -81,7 +80,7 @@ impl DfsScratch {
         Ok(())
     }
 
-    pub(super) fn should_skip_dfs(&mut self) -> bool {
+    pub(crate) fn should_skip_dfs(&mut self) -> bool {
         if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_gt() {
             if self.dense_streak < EMA_PROBE_INTERVAL {
                 self.dense_streak = self.dense_streak.saturating_add(1);
@@ -92,7 +91,7 @@ impl DfsScratch {
         false
     }
 
-    pub(super) fn observe_reach(&mut self, reach_ratio: f64) {
+    pub(crate) fn observe_reach(&mut self, reach_ratio: f64) {
         self.reach_ema = 0.125 * reach_ratio + 0.875 * self.reach_ema;
         if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_le() {
             self.dense_streak = 0;
@@ -101,15 +100,15 @@ impl DfsScratch {
 }
 
 /// Reusable probe buffers for [`check_probe_residual`].
-pub(super) struct ProbeBufs<'a> {
-    pub(super) probe: &'a mut IndexVec<Position, f64>,
-    pub(super) resid: &'a mut Vec<f64>,
+pub(crate) struct ProbeBufs<'a> {
+    pub(crate) probe: &'a mut IndexVec<Position, f64>,
+    pub(crate) resid: &'a mut Vec<f64>,
 }
 
 /// Checks whether a factorization's residual on a deterministic probe vector stays within
 /// tolerance, avoiding unnecessary Markowitz re-factorizations on well-behaved ill-conditioned
 /// bases.
-pub(super) fn check_probe_residual(
+pub(crate) fn check_probe_residual(
     dim: usize,
     basis_cols: &RawLines<LpRow>,
     factor: &Factorization,
@@ -193,7 +192,7 @@ define_index_id! {
 
 /// Reusable Forrest-Tomlin leaving-row elimination buffers.
 #[derive(Clone, Debug)]
-pub(super) struct EtaElimScratch {
+pub(crate) struct EtaElimScratch {
     work: Scattered<ElimRank, f64>,
     heap: BinaryHeap<Reverse<ElimRank>>,
     entries: Vec<(Position, f64)>,
@@ -210,7 +209,7 @@ impl Default for EtaElimScratch {
 }
 
 impl EtaElimScratch {
-    pub(super) fn begin(&mut self, rank_cap: usize) -> Result<(), Error> {
+    pub(crate) fn begin(&mut self, rank_cap: usize) -> Result<(), Error> {
         let cap_u32 = u32::try_from(rank_cap)
             .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, rank_cap))?;
         self.work.ensure_len(cap_u32);
@@ -219,7 +218,7 @@ impl EtaElimScratch {
         Ok(())
     }
 
-    pub(super) fn add(&mut self, rank: usize, delta: f64) -> Result<(), Error> {
+    pub(crate) fn add(&mut self, rank: usize, delta: f64) -> Result<(), Error> {
         let raw =
             u32::try_from(rank).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, rank))?;
         let key = ElimRank::new(raw);
@@ -231,7 +230,7 @@ impl EtaElimScratch {
         Ok(())
     }
 
-    pub(super) fn pop_next(&mut self) -> Result<Option<(usize, f64)>, Error> {
+    pub(crate) fn pop_next(&mut self) -> Result<Option<(usize, f64)>, Error> {
         let Some(Reverse(key)) = self.heap.pop() else {
             return Ok(None);
         };
@@ -239,24 +238,24 @@ impl EtaElimScratch {
         Ok(Some((key.index(), val)))
     }
 
-    pub(super) fn reserve_heap(&mut self, additional: usize) {
+    pub(crate) fn reserve_heap(&mut self, additional: usize) {
         self.heap.reserve(additional);
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.work.clear();
         self.heap.clear();
     }
 
-    pub(super) fn entries(&self) -> &[(Position, f64)] {
+    pub(crate) fn entries(&self) -> &[(Position, f64)] {
         &self.entries
     }
 
-    pub(super) fn clear_entries(&mut self) {
+    pub(crate) fn clear_entries(&mut self) {
         self.entries.clear();
     }
 
-    pub(super) fn push_entry(&mut self, slot: Position, mult: f64) {
+    pub(crate) fn push_entry(&mut self, slot: Position, mult: f64) {
         self.entries.push((slot, mult));
     }
 }
@@ -363,16 +362,16 @@ pub(super) fn sweep_lower_transpose(
 
 /// Immutable borrowed inputs for [`extract_tableau_row_impl`].
 #[derive(Clone, Copy)]
-pub(super) struct TableauRowCtx<'a> {
-    pub(super) factor: &'a Factorization,
-    pub(super) lp: &'a ScaledLp,
-    pub(super) partition: &'a Partition,
-    pub(super) precision: FactorPrecision,
-    pub(super) zero_tol: f64,
+pub(crate) struct TableauRowCtx<'a> {
+    pub(crate) factor: &'a Factorization,
+    pub(crate) lp: &'a ScaledLp,
+    pub(crate) partition: &'a Partition,
+    pub(crate) precision: FactorPrecision,
+    pub(crate) zero_tol: f64,
 }
 
 /// Computes `(B^{-1} A_N)[pos, :]` via unit `e_pos` `BTRAN` and sparse row-transpose pass.
-pub(super) fn extract_tableau_row_impl(
+pub(crate) fn extract_tableau_row_impl(
     ctx: TableauRowCtx<'_>,
     pos: Position,
     out: &mut Scattered<Col, f64>,

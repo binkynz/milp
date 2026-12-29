@@ -1,28 +1,28 @@
 //! Direction storage, step-length ratio tests, complementarity projection, and single-layer
-//! outer KKT iterative refinement helpers for [`super::hsd_step::StepState`].
+//! outer KKT iterative refinement helpers for [`super::step::StepState`].
 
 use milp_core::index::TableKind;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-use super::hsd_space::{HsdPoint, apply_normal_op};
-use crate::engine::barrier::cholesky::{CholeskySolver, FactorCtx, charge_factor_flops};
+use super::space::{HsdPoint, apply_normal_op};
+use crate::engine::barrier::cholesky::{CholeskySolver, FactorCtx};
 use crate::engine::barrier::standard::{StandardForm, VarKind};
-use crate::engine::types::{Error, RunControl, Stage, checked_u32};
+use crate::engine::types::{Error, RunControl, Stage, charge_factor_flops, checked_u32};
 
 const MAX_REFINE_ITERS: usize = 3;
 const REFINE_REL_TOL: f64 = 1e-12;
 
 /// Primal/dual Newton direction in full HSD variable space.
 #[derive(Clone, Debug)]
-pub(super) struct StepDirection {
-    pub(super) dx: Vec<f64>,
-    pub(super) dw: Vec<f64>,
-    pub(super) dy: Vec<f64>,
-    pub(super) dz: Vec<f64>,
-    pub(super) dv: Vec<f64>,
-    pub(super) dtau: f64,
-    pub(super) dkappa: f64,
+pub(crate) struct StepDirection {
+    pub(crate) dx: Vec<f64>,
+    pub(crate) dw: Vec<f64>,
+    pub(crate) dy: Vec<f64>,
+    pub(crate) dz: Vec<f64>,
+    pub(crate) dv: Vec<f64>,
+    pub(crate) dtau: f64,
+    pub(crate) dkappa: f64,
 }
 
 impl StepDirection {
@@ -43,7 +43,7 @@ impl StepDirection {
 
 /// Reusable iterative-refinement scratch arrays.
 #[derive(Clone, Debug)]
-pub(super) struct RefineBuffers {
+pub(crate) struct RefineBuffers {
     op: Vec<f64>,
     res: Vec<f64>,
     ds: Vec<f64>,
@@ -250,7 +250,7 @@ pub(super) fn compute_homog_denom(
     Ok(denom)
 }
 
-pub(super) fn max_step_lengths(
+pub(crate) fn max_step_lengths(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     dir: &StepDirection,
@@ -321,7 +321,7 @@ pub(super) fn projected_mu(
     Ok(sum / f64::from(checked_u32(count, TableKind::IndexTable)?))
 }
 
-pub(super) fn apply_step(
+pub(crate) fn apply_step(
     std_lp: &StandardForm,
     pt: &mut HsdPoint,
     dir: &StepDirection,

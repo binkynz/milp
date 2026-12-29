@@ -11,8 +11,6 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::TableKind;
 use milp_core::util::{f64_max, usize_to_u64};
 
-use self::dual::{dual_push, swap_fixed_logicals};
-use self::push::primal_push;
 use crate::engine::barrier::BarrierPoint;
 use crate::engine::basis::{Basis, NonbasicStatus, Partition, RepairMode, Status};
 use crate::engine::lp::ScaledRange;
@@ -82,6 +80,274 @@ pub(crate) fn crossover_from_barrier(
 /// # Errors
 ///
 /// Propagates non-recoverable structural errors (`DimensionMismatch`, `Capacity`, `InvalidModel`).
+struct CrossoverDriver<'a, 'b, 'c> {
+    ctx: SolveContext<'a>,
+    state: &'b mut EngineState,
+    ws: &'b mut SimplexWorkspace,
+    control: &'b mut RunControl<'c>,
+}
+
+impl CrossoverDriver<'_, '_, '_> {
+    fn run(&mut self, point: &BarrierPoint) -> Result<CrossoverOutcome, Error> {
+        let lp = self.ctx.lp;
+        let var_count = lp.var_count();
+        let row_count = lp.row_count();
+        let total = var_count
+            .checked_add(row_count)
+            .ok_or(Error::DimensionMismatch)?;
+        if point.col_count() != total || point.row_count() != row_count {
+            return Err(Error::DimensionMismatch);
+        }
+
+        if let Err(err) = self.init_partition_and_iterate(point) {
+            return classify_error_stop(err);
+        }
+        if row_count == 0 {
+            return Ok(CrossoverOutcome::Ready(CrossoverCleanup::Primal));
+        }
+
+        self.ws.ensure_dims(lp.row_count_u32(), total)?;
+        if let Err(err) = self.state.basis.refactorize_or_repair(
+            lp,
+            self.ctx.view,
+            self.ctx.policy,
+            RepairMode::EjectToSuperBasic,
+            &mut self.ws.lu,
+            self.control,
+        ) {
+            return classify_error_stop(err);
+        }
+
+        match self.primal_push() {
+            Ok(Some(stop)) => return Ok(stop),
+            Ok(None) => {}
+            Err(err) => return classify_error_stop(err),
+        }
+
+        match self.swap_fixed_logicals() {
+            Ok(Some(stop)) => return Ok(stop),
+            Ok(None) => {}
+            Err(err) => return classify_error_stop(err),
+        }
+
+        if let Err(err) = self.refresh_state(RepairMode::EjectToSuperBasic) {
+            return classify_error_stop(err);
+        }
+
+        match self.dual_push() {
+            Ok(Some(stop)) => return Ok(stop),
+            Ok(None) => {}
+            Err(err) => return classify_error_stop(err),
+        }
+
+        if let Err(err) = self.snap_remaining_superbasics() {
+            return classify_error_stop(err);
+        }
+        if let Err(err) = self.refresh_state(RepairMode::RestingBound) {
+            return classify_error_stop(err);
+        }
+        self.state.basis.partition().validate()?;
+        if self
+            .state
+            .basis
+            .partition()
+            .col_status()
+            .iter()
+            .any(|(_, st)| matches!(st, Status::Nonbasic(NonbasicStatus::SuperBasic)))
+        {
+            return Ok(CrossoverOutcome::Breakdown(Stage::Solve));
+        }
+
+        let cleanup = if self.is_primal_nearly_feasible() {
+            CrossoverCleanup::Primal
+        } else {
+            CrossoverCleanup::Dual
+        };
+        Ok(CrossoverOutcome::Ready(cleanup))
+    }
+
+    fn init_partition_and_iterate(&mut self, point: &BarrierPoint) -> Result<(), Error> {
+        let lp = self.ctx.lp;
+        let var_count = lp.var_count();
+        let row_count = lp.row_count();
+        let base_tol = f64_max(self.ctx.policy.primal_tol() * 10.0, BOUND_PUSH_REL);
+        let dual_tol = f64_max(self.ctx.policy.dual_tol(), 1e-9);
+        let scan_ops = usize_to_u64(var_count.saturating_add(row_count)).div_ceil(16);
+        self.control
+            .charge_ops_or_stop(CounterFamily::Scan, Ops::new(scan_ops.max(1)))?;
+
+        let mut statuses = Vec::with_capacity(var_count);
+        for idx in 0..var_count {
+            let col = Col::new(checked_u32(idx, TableKind::Columns)?);
+            let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
+            let x = *point.primal().get(col).ok_or(Error::DimensionMismatch)?;
+            let rc = *point
+                .reduced_costs()
+                .get(col)
+                .ok_or(Error::DimensionMismatch)?;
+            let c = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
+            statuses.push(classify_initial_status(range, x, rc, c, base_tol, dual_tol));
+        }
+        let partition = Partition::from_nonbasic(statuses.into_iter(), var_count, row_count)?;
+        self.state.basis = Basis::from_partition(partition, self.ctx.policy);
+
+        for (col, &src_x) in point.primal().iter() {
+            let status = self
+                .state
+                .basis
+                .partition()
+                .status(col)
+                .ok_or(Error::DimensionMismatch)?;
+            let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
+            let val = if status.is_basic()
+                || matches!(
+                    status,
+                    Status::Nonbasic(NonbasicStatus::SuperBasic | NonbasicStatus::Free)
+                ) {
+                src_x
+            } else {
+                resting_value(range, status)?
+            };
+            *self
+                .state
+                .iterate
+                .primal
+                .get_mut(col)
+                .ok_or(Error::DimensionMismatch)? = val;
+        }
+        for (row, &y) in point.dual().iter() {
+            *self
+                .state
+                .iterate
+                .dual
+                .get_mut(row)
+                .ok_or(Error::DimensionMismatch)? = y;
+        }
+        for (col, &rc) in point.reduced_costs().iter() {
+            *self
+                .state
+                .iterate
+                .reduced_costs
+                .get_mut(col)
+                .ok_or(Error::DimensionMismatch)? = rc;
+        }
+        Ok(())
+    }
+
+    fn snap_remaining_superbasics(&mut self) -> Result<(), Error> {
+        let lp = self.ctx.lp;
+        let scan_ops = usize_to_u64(self.state.basis.partition().col_status().len()).div_ceil(16);
+        self.control
+            .charge_ops_or_stop(CounterFamily::Scan, Ops::new(scan_ops.max(1)))?;
+        let updates: Vec<(Col, NonbasicStatus, f64)> = self
+            .state
+            .basis
+            .partition()
+            .col_status()
+            .iter()
+            .filter(|(_, st)| matches!(st, Status::Nonbasic(NonbasicStatus::SuperBasic)))
+            .map(|(col, _)| {
+                let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
+                let x = *self
+                    .state
+                    .iterate
+                    .primal
+                    .get(col)
+                    .ok_or(Error::DimensionMismatch)?;
+                let status = if range.is_fixed() {
+                    NonbasicStatus::Fixed
+                } else if range.is_free() {
+                    NonbasicStatus::Free
+                } else if range.is_lower_finite() && range.is_upper_finite() {
+                    if (x - range.lower())
+                        .abs()
+                        .total_cmp(&(range.upper() - x).abs())
+                        .is_le()
+                    {
+                        NonbasicStatus::AtLower
+                    } else {
+                        NonbasicStatus::AtUpper
+                    }
+                } else if range.is_lower_finite() {
+                    NonbasicStatus::AtLower
+                } else {
+                    NonbasicStatus::AtUpper
+                };
+                let val = resting_value(range, Status::Nonbasic(status))?;
+                Ok((col, status, val))
+            })
+            .collect::<Result<_, Error>>()?;
+        for (col, status, val) in updates {
+            self.state.basis.set_nonbasic_status(col, status)?;
+            *self
+                .state
+                .iterate
+                .primal
+                .get_mut(col)
+                .ok_or(Error::DimensionMismatch)? = val;
+        }
+        Ok(())
+    }
+
+    fn refresh_state(&mut self, repair_mode: RepairMode) -> Result<(), Error> {
+        self.state.basis.refactorize_or_repair(
+            self.ctx.lp,
+            self.ctx.view,
+            self.ctx.policy,
+            repair_mode,
+            &mut self.ws.lu,
+            self.control,
+        )?;
+        for (col, &status) in self.state.basis.partition().col_status().iter() {
+            if status.is_nonbasic()
+                && !matches!(status, Status::Nonbasic(NonbasicStatus::SuperBasic))
+            {
+                self.state
+                    .iterate
+                    .sync_nonbasic(self.ctx.lp, self.state.basis.partition(), col)?;
+            }
+        }
+        self.state.iterate.recompute_primal(
+            self.ctx.lp,
+            &self.state.basis,
+            self.ws,
+            self.ctx.policy,
+            self.control,
+        )?;
+        self.state.iterate.recompute_duals(
+            self.ctx.lp,
+            &self.state.basis,
+            self.ws,
+            self.ctx.policy,
+            self.control,
+        )?;
+        Ok(())
+    }
+
+    fn is_primal_nearly_feasible(&mut self) -> bool {
+        let scan_ops = usize_to_u64(self.ctx.lp.bounds().len()).div_ceil(16);
+        let _ = self
+            .control
+            .charge_ops(CounterFamily::Scan, Ops::new(scan_ops.max(1)));
+        let tol = self.ctx.policy.primal_tol() * 10.0;
+        for (col, &range) in self.ctx.lp.bounds().iter() {
+            let Some(&x) = self.state.iterate.primal.get(col) else {
+                return false;
+            };
+            if !x.is_finite() {
+                return false;
+            }
+            if range.is_lower_finite() && (range.lower() - x).total_cmp(&tol).is_gt() {
+                return false;
+            }
+            if range.is_upper_finite() && (x - range.upper()).total_cmp(&tol).is_gt() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub(crate) fn crossover(
     ctx: SolveContext<'_>,
     point: &BarrierPoint,
@@ -89,148 +355,13 @@ pub(crate) fn crossover(
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<CrossoverOutcome, Error> {
-    let lp = ctx.lp;
-    let var_count = lp.var_count();
-    let row_count = lp.row_count();
-    let total = var_count
-        .checked_add(row_count)
-        .ok_or(Error::DimensionMismatch)?;
-    if point.col_count() != total || point.row_count() != row_count {
-        return Err(Error::DimensionMismatch);
-    }
-
-    if let Err(err) = init_partition_and_iterate(ctx, point, state, control) {
-        return classify_error_stop(err);
-    }
-    if row_count == 0 {
-        return Ok(CrossoverOutcome::Ready(CrossoverCleanup::Primal));
-    }
-
-    ws.ensure_dims(lp.row_count_u32(), total)?;
-    if let Err(err) = state.basis.refactorize_or_repair(
-        lp,
-        ctx.view,
-        ctx.policy,
-        RepairMode::EjectToSuperBasic,
-        &mut ws.lu,
+    CrossoverDriver {
+        ctx,
+        state,
+        ws,
         control,
-    ) {
-        return classify_error_stop(err);
     }
-
-    match primal_push(ctx, state, ws, control) {
-        Ok(Some(stop)) => return Ok(stop),
-        Ok(None) => {}
-        Err(err) => return classify_error_stop(err),
-    }
-
-    match swap_fixed_logicals(ctx, state, ws, control) {
-        Ok(Some(stop)) => return Ok(stop),
-        Ok(None) => {}
-        Err(err) => return classify_error_stop(err),
-    }
-
-    if let Err(err) = refresh_state(ctx, state, ws, RepairMode::EjectToSuperBasic, control) {
-        return classify_error_stop(err);
-    }
-
-    match dual_push(ctx, state, ws, control) {
-        Ok(Some(stop)) => return Ok(stop),
-        Ok(None) => {}
-        Err(err) => return classify_error_stop(err),
-    }
-
-    if let Err(err) = snap_remaining_superbasics(ctx, state, control) {
-        return classify_error_stop(err);
-    }
-    if let Err(err) = refresh_state(ctx, state, ws, RepairMode::RestingBound, control) {
-        return classify_error_stop(err);
-    }
-    state.basis.partition().validate()?;
-    if state
-        .basis
-        .partition()
-        .col_status()
-        .iter()
-        .any(|(_, st)| matches!(st, Status::Nonbasic(NonbasicStatus::SuperBasic)))
-    {
-        return Ok(CrossoverOutcome::Breakdown(Stage::Solve));
-    }
-
-    let cleanup = if is_primal_nearly_feasible(ctx, state, control) {
-        CrossoverCleanup::Primal
-    } else {
-        CrossoverCleanup::Dual
-    };
-    Ok(CrossoverOutcome::Ready(cleanup))
-}
-
-fn init_partition_and_iterate(
-    ctx: SolveContext<'_>,
-    point: &BarrierPoint,
-    state: &mut EngineState,
-    control: &mut RunControl<'_>,
-) -> Result<(), Error> {
-    let lp = ctx.lp;
-    let var_count = lp.var_count();
-    let row_count = lp.row_count();
-    let base_tol = f64_max(ctx.policy.primal_tol() * 10.0, BOUND_PUSH_REL);
-    let dual_tol = f64_max(ctx.policy.dual_tol(), 1e-9);
-    let scan_ops = usize_to_u64(var_count.saturating_add(row_count)).div_ceil(16);
-    control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(scan_ops.max(1)))?;
-
-    let mut statuses = Vec::with_capacity(var_count);
-    for idx in 0..var_count {
-        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
-        let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-        let x = *point.primal().get(col).ok_or(Error::DimensionMismatch)?;
-        let rc = *point
-            .reduced_costs()
-            .get(col)
-            .ok_or(Error::DimensionMismatch)?;
-        let c = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
-        statuses.push(classify_initial_status(range, x, rc, c, base_tol, dual_tol));
-    }
-    let partition = Partition::from_nonbasic(statuses.into_iter(), var_count, row_count)?;
-    state.basis = Basis::from_partition(partition, ctx.policy);
-
-    for (col, &src_x) in point.primal().iter() {
-        let status = state
-            .basis
-            .partition()
-            .status(col)
-            .ok_or(Error::DimensionMismatch)?;
-        let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-        let val = if status.is_basic()
-            || matches!(
-                status,
-                Status::Nonbasic(NonbasicStatus::SuperBasic | NonbasicStatus::Free)
-            ) {
-            src_x
-        } else {
-            resting_value(range, status)?
-        };
-        *state
-            .iterate
-            .primal
-            .get_mut(col)
-            .ok_or(Error::DimensionMismatch)? = val;
-    }
-    for (row, &y) in point.dual().iter() {
-        *state
-            .iterate
-            .dual
-            .get_mut(row)
-            .ok_or(Error::DimensionMismatch)? = y;
-    }
-    for (col, &rc) in point.reduced_costs().iter() {
-        *state
-            .iterate
-            .reduced_costs
-            .get_mut(col)
-            .ok_or(Error::DimensionMismatch)? = rc;
-    }
-    Ok(())
+    .run(point)
 }
 
 /// Dimensionless scale-invariant complementarity variable-fixing pre-pass:
@@ -286,115 +417,4 @@ fn classify_initial_status(
         (false, true) if snap_upper(range.upper()).0 => NonbasicStatus::AtUpper,
         (true | false, false) | (false, true) => NonbasicStatus::SuperBasic,
     }
-}
-
-fn snap_remaining_superbasics(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    control: &mut RunControl<'_>,
-) -> Result<(), Error> {
-    let lp = ctx.lp;
-    let scan_ops = usize_to_u64(state.basis.partition().col_status().len()).div_ceil(16);
-    control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(scan_ops.max(1)))?;
-    let updates: Vec<(Col, NonbasicStatus, f64)> = state
-        .basis
-        .partition()
-        .col_status()
-        .iter()
-        .filter(|(_, st)| matches!(st, Status::Nonbasic(NonbasicStatus::SuperBasic)))
-        .map(|(col, _)| {
-            let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            let x = *state
-                .iterate
-                .primal
-                .get(col)
-                .ok_or(Error::DimensionMismatch)?;
-            let status = if range.is_fixed() {
-                NonbasicStatus::Fixed
-            } else if range.is_free() {
-                NonbasicStatus::Free
-            } else if range.is_lower_finite() && range.is_upper_finite() {
-                if (x - range.lower())
-                    .abs()
-                    .total_cmp(&(range.upper() - x).abs())
-                    .is_le()
-                {
-                    NonbasicStatus::AtLower
-                } else {
-                    NonbasicStatus::AtUpper
-                }
-            } else if range.is_lower_finite() {
-                NonbasicStatus::AtLower
-            } else {
-                NonbasicStatus::AtUpper
-            };
-            let val = resting_value(range, Status::Nonbasic(status))?;
-            Ok((col, status, val))
-        })
-        .collect::<Result<_, Error>>()?;
-    for (col, status, val) in updates {
-        state.basis.set_nonbasic_status(col, status)?;
-        *state
-            .iterate
-            .primal
-            .get_mut(col)
-            .ok_or(Error::DimensionMismatch)? = val;
-    }
-    Ok(())
-}
-
-pub(super) fn refresh_state(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    ws: &mut SimplexWorkspace,
-    repair_mode: RepairMode,
-    control: &mut RunControl<'_>,
-) -> Result<(), Error> {
-    state.basis.refactorize_or_repair(
-        ctx.lp,
-        ctx.view,
-        ctx.policy,
-        repair_mode,
-        &mut ws.lu,
-        control,
-    )?;
-    for (col, &status) in state.basis.partition().col_status().iter() {
-        if status.is_nonbasic() && !matches!(status, Status::Nonbasic(NonbasicStatus::SuperBasic)) {
-            state
-                .iterate
-                .sync_nonbasic(ctx.lp, state.basis.partition(), col)?;
-        }
-    }
-    state
-        .iterate
-        .recompute_primal(ctx.lp, &state.basis, ws, ctx.policy, control)?;
-    state
-        .iterate
-        .recompute_duals(ctx.lp, &state.basis, ws, ctx.policy, control)?;
-    Ok(())
-}
-
-fn is_primal_nearly_feasible(
-    ctx: SolveContext<'_>,
-    state: &EngineState,
-    control: &mut RunControl<'_>,
-) -> bool {
-    let scan_ops = usize_to_u64(ctx.lp.bounds().len()).div_ceil(16);
-    let _ = control.charge_ops(CounterFamily::Scan, Ops::new(scan_ops.max(1)));
-    let tol = ctx.policy.primal_tol() * 10.0;
-    for (col, &range) in ctx.lp.bounds().iter() {
-        let Some(&x) = state.iterate.primal.get(col) else {
-            return false;
-        };
-        if !x.is_finite() {
-            return false;
-        }
-        if range.is_lower_finite() && (range.lower() - x).total_cmp(&tol).is_gt() {
-            return false;
-        }
-        if range.is_upper_finite() && (x - range.upper()).total_cmp(&tol).is_gt() {
-            return false;
-        }
-    }
-    true
 }

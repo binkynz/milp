@@ -6,7 +6,7 @@ use milp_core::domain::BoundSide;
 use milp_core::index::{BitSet, IndexVec, TableKind};
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-use super::primal_phase::PrimalPhase;
+use super::phase::PrimalPhase;
 use crate::engine::lp::ScaledLp;
 use crate::engine::simplex::perturb::PerturbOverlay;
 use crate::engine::simplex::pricing::effective_dual_tol;
@@ -26,13 +26,13 @@ const PARTIAL_SHORTLIST_MIN: usize = 8;
 
 /// Selected entering nonbasic column for primal simplex.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct EnteringCol {
+pub(crate) struct EnteringCol {
     /// Entering extended column index.
-    pub(super) col: Col,
+    pub(crate) col: Col,
     /// Step sign (`+1.0` increasing from lower/free, `-1.0` decreasing from upper/free).
-    pub(super) sign: f64,
+    pub(crate) sign: f64,
     /// Active (Phase-I or Phase-II) reduced cost.
-    pub(super) rc: f64,
+    pub(crate) rc: f64,
 }
 
 impl EnteringCol {
@@ -245,7 +245,7 @@ pub(super) fn entering_travel(
 ///
 /// Returns `true` when at least one sub-`pivot_tol` entry above `zero_tol` blocks the entering
 /// direction before `travel` (meaning omitting it could hide a finite blocking bound).
-pub(super) fn collect_primal_breakpoints(
+pub(crate) fn collect_primal_breakpoints(
     ctx: &PrimalStepCtx<'_>,
     state: &EngineState,
     ws: &mut SimplexWorkspace,
@@ -345,7 +345,7 @@ pub(super) fn collect_primal_breakpoints(
 }
 
 /// Result of primal ratio-test selection over `ws.alpha`.
-pub(super) enum PrimalStepChoice {
+pub(crate) enum PrimalStepChoice {
     /// Blocking basic variable and relaxed ratio limit.
     Pivot(PrimalBreakpoint),
     /// Entering variable hits its own opposite bound first.
@@ -358,19 +358,19 @@ pub(super) enum PrimalStepChoice {
 
 /// Shared immutable inputs for [`collect_primal_breakpoints`] and [`choose_primal_step`].
 #[derive(Clone, Copy)]
-pub(super) struct PrimalStepCtx<'a> {
-    pub(super) lp: &'a ScaledLp,
-    pub(super) overlay: &'a PerturbOverlay,
-    pub(super) phase_costs: &'a IndexVec<Position, f64>,
-    pub(super) entering: EnteringCol,
-    pub(super) travel: f64,
-    pub(super) rule: PricingRule,
-    pub(super) phase: PrimalPhase,
-    pub(super) policy: &'a Policy,
+pub(crate) struct PrimalStepCtx<'a> {
+    pub(crate) lp: &'a ScaledLp,
+    pub(crate) overlay: &'a PerturbOverlay,
+    pub(crate) phase_costs: &'a IndexVec<Position, f64>,
+    pub(crate) entering: EnteringCol,
+    pub(crate) travel: f64,
+    pub(crate) rule: PricingRule,
+    pub(crate) phase: PrimalPhase,
+    pub(crate) policy: &'a Policy,
 }
 
 /// Runs breakpoint collection and ratio-test selection for `ctx.entering`.
-pub(super) fn choose_primal_step(
+pub(crate) fn choose_primal_step(
     ctx: PrimalStepCtx<'_>,
     state: &EngineState,
     ws: &mut SimplexWorkspace,

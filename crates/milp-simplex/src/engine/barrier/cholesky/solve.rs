@@ -1,6 +1,6 @@
 //! Single- and multi-RHS supernodal triangular solves in pure safe Rust.
 
-use super::symbolic::SymbolicFactor;
+use super::super::symbolic::SymbolicFactor;
 use crate::engine::types::Error;
 
 /// Maximum number of RHS columns solved together to amortize `L` panel memory traffic.

@@ -2,7 +2,7 @@
 
 use milp_core::util::f64_max;
 
-use super::lu_active::Active;
+use super::active::Active;
 use crate::engine::types::{Error, LpRow, Position};
 
 /// Maximum Markowitz row/column candidates checked after finding a valid pivot.
@@ -192,7 +192,7 @@ impl Active {
         Ok(())
     }
 
-    pub(super) fn select_singleton(
+    pub(crate) fn select_singleton(
         &mut self,
         markowitz_tol: f64,
         pivot_tol: f64,

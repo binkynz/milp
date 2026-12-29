@@ -5,8 +5,8 @@ use milp_core::domain::BoundSide;
 use milp_core::index::TableKind;
 use milp_core::util::{f64_max, f64_min};
 
-use super::dual_bounds::{BoxBounds, LeavingRow, active_range, inspect_leaving_row};
-use super::dual_restore::enqueue_all_infeasible;
+use super::bounds::{BoxBounds, LeavingRow, active_range, inspect_leaving_row};
+use super::restore::enqueue_all_infeasible;
 use crate::engine::basis::{Basis, NonbasicStatus, PivotFtranIo, RefactorReason, Status};
 use crate::engine::simplex::perturb::PerturbOverlay;
 use crate::engine::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
@@ -71,17 +71,17 @@ const RELAXED_PIVOT_FACTOR: f64 = 1e-3;
 
 /// Dual ratio-test winner paired with the pivot magnitude floor that admitted it.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DualSelection {
+pub(crate) struct DualSelection {
     /// Selected entering candidate column.
-    pub(super) entering: DualCandidate,
+    pub(crate) entering: DualCandidate,
     /// Pivot floor used during candidate collection (`pivot_tol`, or relaxed retry floor).
-    pub(super) pivot_floor: f64,
+    pub(crate) pivot_floor: f64,
 }
 
 /// Collects dual ratio-test candidates and selects the entering column, retrying once with a
 /// relaxed floor if an unbounded genuine sub-`pivot_tol` entry or overflowing finite-width slack
 /// caused `dual_margin` to diverge to `-inf`.
-pub(super) fn select_dual_with_retry(
+pub(crate) fn select_dual_with_retry(
     ctx: SolveContext<'_>,
     state: &EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -127,7 +127,7 @@ pub(super) fn select_dual_with_retry(
 /// Collects blocking dual ratio-test candidates from `ws.work_row` admitting entries strictly above
 /// `pivot_floor`, applying the column-local cancellation speck filter and absorbing genuine
 /// sub-floor slope.
-pub(super) fn collect_dual_candidates_with_floor(
+pub(crate) fn collect_dual_candidates_with_floor(
     ctx: SolveContext<'_>,
     state: &EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -222,30 +222,30 @@ pub(super) fn collect_dual_candidates_with_floor(
 /// Prepared dual pivot quantities computed before basis mutation so rejected pivots leave
 /// `overlay`, `schedule`, and `reduced_costs` untouched.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PreparedDualPivot {
+pub(crate) struct PreparedDualPivot {
     /// Primal step applied to the entering column.
-    pub(super) primal_step: f64,
+    pub(crate) primal_step: f64,
     /// Dual step applied along `rho` and `work_row`.
-    pub(super) dual_step: f64,
+    pub(crate) dual_step: f64,
     /// Expected pivot element from `BTRAN` (`ws.work_row[entering]`).
-    pub(super) expected: f64,
+    pub(crate) expected: f64,
     /// Optional entering cost shift to apply to the overlay once `apply_pivot_tx` succeeds.
-    pub(super) entering_rc_shift: Option<f64>,
+    pub(crate) entering_rc_shift: Option<f64>,
     /// `DetClock` work delta consumed by dual steepest-edge `tau` FTRAN (0 in approx mode).
-    pub(super) tau_work: u64,
+    pub(crate) tau_work: u64,
 }
 
 /// Bundled inputs for [`prepare_dual_pivot`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DualPrepReq {
-    pub(super) is_shifted: bool,
-    pub(super) leaving: LeavingRow,
-    pub(super) selection: DualSelection,
+pub(crate) struct DualPrepReq {
+    pub(crate) is_shifted: bool,
+    pub(crate) leaving: LeavingRow,
+    pub(crate) selection: DualSelection,
 }
 
 /// Solves `FTRAN` for the entering column, aggregated BFRT bound flips, and dual steepest-edge
 /// `tau`, returning `Some(PreparedDualPivot)` or `None` on pivot disagreement or floor rejection.
-pub(super) fn prepare_dual_pivot(
+pub(crate) fn prepare_dual_pivot(
     ctx: SolveContext<'_>,
     state: &EngineState,
     weights: &EdgeWeightEngine<Position>,
@@ -355,23 +355,23 @@ pub(super) fn prepare_dual_pivot(
 }
 
 /// Outcome of a committed dual pivot transaction.
-pub(super) struct CommittedDualPivot {
-    pub(super) pivot: WeightPivot<Position>,
-    pub(super) refactor: Option<RefactorReason>,
+pub(crate) struct CommittedDualPivot {
+    pub(crate) pivot: WeightPivot<Position>,
+    pub(crate) refactor: Option<RefactorReason>,
 }
 
 /// Bundled inputs for [`commit_dual_pivot`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DualCommitReq {
-    pub(super) aux_bounds: Option<BoxBounds>,
-    pub(super) leaving: LeavingRow,
-    pub(super) sel: DualSelection,
-    pub(super) prep: PreparedDualPivot,
+pub(crate) struct DualCommitReq {
+    pub(crate) aux_bounds: Option<BoxBounds>,
+    pub(crate) leaving: LeavingRow,
+    pub(crate) sel: DualSelection,
+    pub(crate) prep: PreparedDualPivot,
 }
 
 /// Executes the prepared dual pivot via [`apply_pivot_tx`] and applies any deferred entering
 /// cost shift only after the transaction succeeds. Returns `None` on `SingularSlot`.
-pub(super) fn commit_dual_pivot(
+pub(crate) fn commit_dual_pivot(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &mut PerturbOverlay,

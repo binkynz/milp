@@ -1,4 +1,4 @@
-//! Activity-based exact variable bound tightening helper for [`super::PresolvePassId::ForcingRow`].
+//! Activity-based exact variable bound tightening helper for [`super::super::PresolvePassId::ForcingRow`].
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
@@ -7,6 +7,7 @@ use milp_exact::wide::Wide;
 
 use crate::engine::presolve::activity::exact_div_coeff;
 use crate::engine::presolve::ops::RecoveryOp;
+use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
 use crate::engine::presolve::{PassStats, PresolveTerminal};
 use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl};
@@ -76,13 +77,13 @@ pub(super) fn tighten_row_vars(
     state: &mut PresolveState,
     row: LpRow,
     row_iv: Interval<Coeff>,
-    scratch: &mut super::forcing_row::ForcingScratch<'_>,
+    ws: &mut PresolveWorkspace,
     tallies: &mut PassStats,
     control: &mut RunControl<'_>,
 ) -> Result<Option<PresolveTerminal>, Error> {
-    let super::forcing_row::ForcingScratch {
+    let PresolveWorkspace {
         row_buf, col_buf, ..
-    } = scratch;
+    } = ws;
     state.fill_row_entries(row, row_buf)?;
     for &(col, coeff) in row_buf.iter() {
         if let Some(stop) = control.check_stop() {

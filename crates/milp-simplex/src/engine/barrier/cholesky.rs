@@ -1,22 +1,22 @@
 //! Sparse left-looking supernodal `LDL^T` numeric factorization with single-pass lower-triangle
 //! `A_s D_s A_s^T + reg_d I` assembly, explicit pivot-shift accounting, and dense
-//! Sherman-Morrison-Woodbury (SMW) updates delegated to [`super::cholesky_smw::DenseSmw`].
+//! Sherman-Morrison-Woodbury (SMW) updates delegated to [`smw::DenseSmw`].
 //!
 //! Iterative refinement is deliberately kept out of this module so the outer HSD step owns a
 //! single KKT refinement layer without redundant nested solves.
 
+mod assemble;
+mod smw;
+mod solve;
+
 use milp_core::util::{f64_max, f64_min};
 
-use super::cholesky_smw::{DenseSmw, FactorSlices};
+use self::smw::{DenseSmw, FactorSlices};
+use self::solve::{RHS_BATCH, solve_supernodal_single};
 use super::standard::StandardForm;
-use super::supernode::{PanelPivotCfg, RHS_BATCH, factor_panel_ldlt, solve_supernodal_single};
-use super::supernode_assemble::{
-    PanelArrays, SupernodeGeom, apply_pending_updates, assemble_panel, clear_row_map,
-    link_initial_columns, save_panel_diag, set_row_map, supernode_bounds,
-};
+use super::supernode::{PanelPivotCfg, factor_panel_ldlt};
 use super::symbolic::SymbolicFactor;
-use crate::engine::types::{Error, FACTOR_CHARGE_FLUSH_FLOPS, RunControl};
-pub(super) use crate::engine::types::{FACTOR_BLOCK_FLOPS, charge_factor_flops};
+use crate::engine::types::{Error, FACTOR_CHARGE_FLUSH_FLOPS, RunControl, charge_factor_flops};
 
 /// Shared immutable standard-form and symbolic-factor context across barrier Cholesky calls.
 #[derive(Clone, Copy)]
@@ -70,6 +70,11 @@ impl CholeskySolver {
         self.numeric
             .solve(ctx.std_lp, ctx.symbolic, rhs, sol, &mut self.work)
     }
+
+    #[cfg(test)]
+    pub(super) fn row_map_is_clear(&self) -> bool {
+        self.work.row_map.iter().all(|&v| v == usize::MAX)
+    }
 }
 
 /// Outcome metadata returned by numeric `LDL^T` + SMW factorization.
@@ -92,30 +97,30 @@ pub(super) enum FactorStatus {
 
 /// Reusable scratch buffers separated from [`NumericFactor`] state.
 #[derive(Clone, Debug)]
-pub(super) struct CholeskyWork {
-    pub(super) tmp: Vec<f64>,
-    pub(super) row_map: Vec<usize>,
-    pub(super) sup_head: Vec<usize>,
-    pub(super) sup_next: Vec<usize>,
-    pub(super) sup_pos: Vec<usize>,
-    pub(super) col_head: Vec<usize>,
-    pub(super) col_next: Vec<usize>,
-    pub(super) col_pos: Vec<usize>,
-    pub(super) diag_orig: Vec<f64>,
-    pub(super) scaled_col: Vec<f64>,
-    pub(super) upd_map: Vec<usize>,
-    pub(super) upd_cols: Vec<usize>,
-    pub(super) upd_col: Vec<f64>,
-    pub(super) smw_rhs: Vec<f64>,
-    pub(super) smw_t: Vec<f64>,
-    pub(super) smw_u: Vec<f64>,
-    pub(super) batch_tmp: Vec<[f64; RHS_BATCH]>,
+struct CholeskyWork {
+    tmp: Vec<f64>,
+    row_map: Vec<usize>,
+    sup_head: Vec<usize>,
+    sup_next: Vec<usize>,
+    sup_pos: Vec<usize>,
+    col_head: Vec<usize>,
+    col_next: Vec<usize>,
+    col_pos: Vec<usize>,
+    diag_orig: Vec<f64>,
+    scaled_col: Vec<f64>,
+    upd_map: Vec<usize>,
+    upd_cols: Vec<usize>,
+    upd_col: Vec<f64>,
+    smw_rhs: Vec<f64>,
+    smw_t: Vec<f64>,
+    smw_u: Vec<f64>,
+    batch_tmp: Vec<[f64; RHS_BATCH]>,
 }
 
 impl CholeskyWork {
     /// Allocates reusable scratch sized for `symbolic`.
     #[must_use]
-    pub(super) fn new(symbolic: &SymbolicFactor) -> Self {
+    fn new(symbolic: &SymbolicFactor) -> Self {
         let dim = symbolic.dim;
         let n_sup = symbolic.supernodes.count();
         let n_cols = symbolic.sparse_col_ptr.len().saturating_sub(1);
@@ -151,7 +156,7 @@ impl CholeskyWork {
 
 /// Numeric supernodal `LDL^T` factor and optional dense SMW complement.
 #[derive(Clone, Debug)]
-pub(super) struct NumericFactor {
+struct NumericFactor {
     l_val: Vec<f64>,
     d: Vec<f64>,
     d_inv: Vec<f64>,
@@ -161,7 +166,7 @@ pub(super) struct NumericFactor {
 impl NumericFactor {
     /// Allocates storage matching `symbolic` once before the IPM loop begins.
     #[must_use]
-    pub(super) fn new(symbolic: &SymbolicFactor) -> Self {
+    fn new(symbolic: &SymbolicFactor) -> Self {
         let dim = symbolic.dim;
         Self {
             l_val: vec![0.0; symbolic.supernodes.panel_nnz()],
@@ -178,7 +183,7 @@ impl NumericFactor {
     ///
     /// Returns [`Error::LimitReached`] on cooperative stop or [`Error::DimensionMismatch`] on
     /// incompatible slice lengths.
-    pub(super) fn factorize(
+    fn factorize(
         &mut self,
         ctx: FactorCtx<'_>,
         params: FactorParams<'_>,
@@ -211,7 +216,7 @@ impl NumericFactor {
         work.sup_pos.fill(0);
         work.col_head.fill(usize::MAX);
         work.col_next.fill(usize::MAX);
-        link_initial_columns(symbolic, work)?;
+        work.link_initial_columns(symbolic)?;
 
         let mut cfg = PanelPivotCfg {
             c_start: 0,
@@ -226,30 +231,18 @@ impl NumericFactor {
         let mut flop_acc = 0_u64;
 
         for s in 0..n_sup {
-            let (geom, r0, r1) = supernode_bounds(sup, s)?;
-            let off_rows = sup.sup_rows.get(r0..r1).ok_or(Error::DimensionMismatch)?;
-            let ld = geom
-                .w
-                .checked_add(off_rows.len())
+            let geom = sup.bounds(s)?;
+            let off_rows = sup
+                .sup_rows
+                .get(geom.r0..geom.r1)
                 .ok_or(Error::DimensionMismatch)?;
-            let geom = SupernodeGeom { ld, ..geom };
 
-            set_row_map(&mut work.row_map, geom.c0, geom.w, off_rows)?;
-            let flops_asm = assemble_panel(symbolic, diag_d, reg_d, geom, &mut self.l_val, work)?;
+            work.set_row_map(geom.c0, geom.w, off_rows)?;
+            let flops_asm = self.assemble_panel(symbolic, diag_d, reg_d, geom, work)?;
             flop_acc = flop_acc.saturating_add(flops_asm);
 
-            save_panel_diag(&self.l_val, geom.p0, geom.w, geom.ld, &mut work.diag_orig)?;
-            apply_pending_updates(
-                symbolic,
-                geom,
-                PanelArrays {
-                    l_val: &mut self.l_val,
-                    d: &self.d,
-                },
-                work,
-                &mut flop_acc,
-                control,
-            )?;
+            self.save_panel_diag(geom.p0, geom.w, geom.ld, &mut work.diag_orig)?;
+            self.apply_pending_updates(symbolic, geom, work, &mut flop_acc, control)?;
 
             cfg.c_start = geom.c0;
             cfg.w = geom.w;
@@ -267,7 +260,7 @@ impl NumericFactor {
                 &mut cfg,
             )?;
             flop_acc = flop_acc.saturating_add(flops_fac);
-            clear_row_map(&mut work.row_map, geom.c0, geom.w, off_rows);
+            work.clear_row_map(geom.c0, geom.w, off_rows);
             if singular {
                 return Ok(FactorStatus::Singular);
             }
@@ -326,7 +319,7 @@ impl NumericFactor {
     }
 
     /// Solves `(A D A^T + reg_d I) out = rhs` using supernodal `LDL^T` and optional dense SMW.
-    pub(super) fn solve(
+    fn solve(
         &self,
         std_lp: &StandardForm,
         symbolic: &SymbolicFactor,

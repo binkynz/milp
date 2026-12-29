@@ -5,7 +5,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::TableKind;
 use milp_core::util::f64_max;
 
-use super::dual_bounds::{
+use super::bounds::{
     BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, is_real_dual_feasible, place_nonbasics,
 };
 use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
@@ -22,18 +22,18 @@ const MIN_TOL_DENOM: f64 = 1e-12;
 
 /// Immutable dual phase and pricing rule context for leaving-row selection.
 #[derive(Clone, Copy)]
-pub(super) struct SelectLeavingEnv<'a> {
-    pub(super) ctx: SolveContext<'a>,
-    pub(super) state: &'a EngineState,
-    pub(super) weights: &'a EdgeWeightEngine<Position>,
-    pub(super) phase: DualPhase,
-    pub(super) rule: PricingRule,
+pub(crate) struct SelectLeavingEnv<'a> {
+    pub(crate) ctx: SolveContext<'a>,
+    pub(crate) state: &'a EngineState,
+    pub(crate) weights: &'a EdgeWeightEngine<Position>,
+    pub(crate) phase: DualPhase,
+    pub(crate) rule: PricingRule,
 }
 
 /// Selects the leaving primal-infeasible row from the indexed max-heap (skipping rejected rows),
 /// falling back to an unweighted max-infeasibility scan with multiplication comparisons
 /// (`infeas^2 > best_score * weight`) when large weights hide a truly infeasible row.
-pub(super) fn select_leaving_row(
+pub(crate) fn select_leaving_row(
     env: SelectLeavingEnv<'_>,
     row_heap: &mut InfeasibleRowHeap,
     control: &mut RunControl<'_>,
@@ -148,7 +148,7 @@ fn select_unweighted_fallback(
 }
 
 /// Rebuilds the indexed infeasible-row max-heap by scanning every basis slot.
-pub(super) fn enqueue_all_infeasible(
+pub(crate) fn enqueue_all_infeasible(
     ctx: SolveContext<'_>,
     state: &EngineState,
     weights: &EdgeWeightEngine<Position>,
@@ -357,7 +357,7 @@ pub(super) fn apply_dual_perturbation(
 /// Reapplies active cost shifts onto freshly recomputed duals and reduced costs by solving
 /// `B^T delta_y = shift_B`, updating `y += delta_y`, and setting
 /// `rc_N += shift_N - delta_y^T [A_N, -I_N]` so `rc_B` remains exactly `0.0`.
-pub(super) fn reapply_cost_shifts(
+pub(crate) fn reapply_cost_shifts(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &PerturbOverlay,

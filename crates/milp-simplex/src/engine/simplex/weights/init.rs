@@ -3,7 +3,7 @@
 use milp_core::index::{BitSet, TableKind};
 use milp_core::util::f64_max;
 
-use super::weights::{EdgeWeightEngine, WeightState, clamp_weight};
+use super::{EdgeWeightEngine, WeightState, clamp_weight};
 use crate::engine::basis::{Basis, Partition, Status};
 use crate::engine::lp::ScaledLp;
 use crate::engine::simplex::SimplexWorkspace;
@@ -26,7 +26,7 @@ const DSE_WINDOWS_U8: u8 = 3;
 /// (`tau = B^{-1} rho`) and approx Devex-style off-diagonal updates (while retaining exact
 /// `||rho||^2 / alpha_p^2` leaving-row refresh).
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct DseSwitch {
+pub(crate) struct DseSwitch {
     approx: bool,
     window_idx: usize,
     iters_in_window: u32,
@@ -63,7 +63,7 @@ impl DseSwitch {
         self.approx_updates = 0;
     }
 
-    pub(super) fn record_iter(&mut self, tau_w: u64, btran_w: u64, iter_w: u64) {
+    pub(crate) fn record_iter(&mut self, tau_w: u64, btran_w: u64, iter_w: u64) {
         if let Some(slot) = self.tau_work.get_mut(self.window_idx) {
             *slot = slot.saturating_add(tau_w);
         }
@@ -125,7 +125,7 @@ enum NormSq {
 impl EdgeWeightEngine<Position> {
     /// Initializes dual weights in O(nnz): exact `1.0` for all-logical bases,
     /// `max(1.0, 1 / ||a_{B_pos}||^2)` for non-logical bases, and basic membership for Devex.
-    pub(super) fn reset_dual(&mut self, lp: &ScaledLp, partition: &Partition) -> Result<(), Error> {
+    pub(crate) fn reset_dual(&mut self, lp: &ScaledLp, partition: &Partition) -> Result<(), Error> {
         let row_count = partition.row_count();
         self.col_cap = partition.col_count_u32();
         let all_logical = partition.is_all_logical();
@@ -163,7 +163,7 @@ impl EdgeWeightEngine<Position> {
 
     /// Preserves untouched dual steepest-edge slots after singular-slot repair, reinitializing
     /// only repaired positions with their exact Cauchy-Schwarz lower bound.
-    pub(super) fn repair_dual(
+    pub(crate) fn repair_dual(
         &mut self,
         lp: &ScaledLp,
         partition: &Partition,
@@ -195,7 +195,7 @@ impl EdgeWeightEngine<Position> {
 impl EdgeWeightEngine<Col> {
     /// Initializes primal column weights in O(nnz): exact `1 + ||a_j||^2` for all-logical bases,
     /// exact `FTRAN` for small non-logical bases, and nonbasic membership for Devex.
-    pub(super) fn reset_primal(
+    pub(crate) fn reset_primal(
         &mut self,
         lp: &ScaledLp,
         basis: &Basis,
@@ -290,7 +290,7 @@ impl EdgeWeightEngine<Col> {
     }
 
     /// Preserves untouched primal weights after singular-slot repair.
-    pub(super) fn repair_primal(
+    pub(crate) fn repair_primal(
         &mut self,
         partition: &Partition,
         repaired: &[(Position, Col, Status)],
