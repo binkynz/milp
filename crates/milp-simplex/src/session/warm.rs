@@ -13,7 +13,6 @@ use crate::lp::{Col, Position, ScaledLp, Scaling, WorkingView};
 use crate::policy::Policy;
 use crate::simplex::{
     EdgeWeightEngine, EngineState, Iterate, PhaseOutcome, SimplexWorkspace, SolveContext,
-    solve_dual, solve_primal,
 };
 
 /// Single-owner warm-start engine bundle hiding `EngineState` and both edge-weight engines so
@@ -246,7 +245,8 @@ impl WarmEngine {
         ws: &mut SimplexWorkspace,
         control: &mut RunControl<'_>,
     ) -> Result<PhaseOutcome, Error> {
-        solve_dual(ctx, &mut self.engine, &mut self.dual_weights, ws, control)
+        self.engine
+            .solve_dual(ctx, &mut self.dual_weights, ws, control)
     }
 
     /// Runs primal simplex preserving warm primal edge weights.
@@ -256,7 +256,22 @@ impl WarmEngine {
         ws: &mut SimplexWorkspace,
         control: &mut RunControl<'_>,
     ) -> Result<PhaseOutcome, Error> {
-        solve_primal(ctx, &mut self.engine, &mut self.primal_weights, ws, control)
+        self.engine
+            .solve_primal(ctx, &mut self.primal_weights, ws, control)
+    }
+
+    /// Dispatches to primal or dual simplex preserving warm edge weights.
+    pub(super) fn run(
+        &mut self,
+        engine: SimplexEngine,
+        ctx: SolveContext<'_>,
+        ws: &mut SimplexWorkspace,
+        control: &mut RunControl<'_>,
+    ) -> Result<PhaseOutcome, Error> {
+        match engine {
+            SimplexEngine::Dual => self.run_dual(ctx, ws, control),
+            SimplexEngine::Primal => self.run_primal(ctx, ws, control),
+        }
     }
 
     /// Lightweight primal-feasibility hint for engine dispatch when a factor is already loaded.

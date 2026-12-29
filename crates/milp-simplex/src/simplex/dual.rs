@@ -2,46 +2,22 @@
 //! Preserves [`EdgeWeightEngine<Position>`] across warm starts, checks objective cutoffs when
 //! unshifted and dual-feasible, and verifies iterates on a fresh factor before certifying.
 
-mod bounds;
-mod restore;
-mod row_heap;
-mod step;
+pub(super) mod bounds;
+pub(super) mod restore;
+pub(super) mod row_heap;
+pub(super) mod step;
 
 use milp_core::clock::RunControl;
 
-#[cfg(test)]
-pub(super) use self::bounds::{
-    BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, normalize_nonbasic_statuses,
-};
-#[cfg(not(test))]
 use self::bounds::{
     DualPhase, LeavingRow, build_farkas_hint, build_recession_ray_hint, is_real_dual_feasible,
     normalize_nonbasic_statuses, place_nonbasics, try_dual_cutoff,
 };
-#[cfg(test)]
-use self::bounds::{
-    build_farkas_hint, build_recession_ray_hint, is_real_dual_feasible, place_nonbasics,
-    try_dual_cutoff,
-};
-#[cfg(test)]
-pub(super) use self::restore::{
-    SelectLeavingEnv, enqueue_all_infeasible, reapply_cost_shifts, select_leaving_row,
-};
-#[cfg(test)]
-pub(super) use self::row_heap::InfeasibleRowHeap;
 use self::row_heap::InfeasibleRowHeap as DualRowHeap;
-#[cfg(test)]
-pub(super) use self::step::{
-    DualCommitReq, DualPrepReq, collect_dual_candidates_with_floor, commit_dual_pivot,
-    prepare_dual_pivot, select_dual_with_retry,
-};
-#[cfg(not(test))]
 use self::step::{
     DualCommitReq, DualPrepReq, is_pivot_row_consistent, is_primal_consistent,
     select_dual_with_retry,
 };
-#[cfg(test)]
-use self::step::{is_pivot_row_consistent, is_primal_consistent};
 use super::perturb::PerturbOverlay;
 use super::pricing::{effective_dual_tol, price_row_transpose};
 use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs};
@@ -57,44 +33,46 @@ const DUAL_PERTURB_SEED: u64 = 0x6475_616C;
 const STALL_GAIN: f64 = 1e-12;
 const MAX_REJECTED_STREAK: u32 = 8;
 
-/// Solves `ctx` using two-phase dual simplex (Phase-I recession boxes + Phase-II exact bounds),
-/// preserving `weights` across warm calls.
-/// # Errors
-/// Returns [`Error::DimensionMismatch`], [`Error::Capacity`], [`Error::InvalidModel`], or
-/// propagates unrecoverable numerical failures.
-pub(crate) fn solve_dual(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    weights: &mut EdgeWeightEngine<Position>,
-    ws: &mut SimplexWorkspace,
-    control: &mut RunControl<'_>,
-) -> Result<PhaseOutcome, Error> {
-    let row_count = ctx.lp.row_count_u32();
-    let col_count = ctx.lp.bounds().len();
-    if row_count == 0 {
-        return handle_empty_rows(ctx, state, control);
+impl EngineState {
+    /// Solves `ctx` using two-phase dual simplex (Phase-I recession boxes + Phase-II exact bounds),
+    /// preserving `weights` across warm calls.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::Capacity`], [`Error::InvalidModel`], or
+    /// propagates unrecoverable numerical failures.
+    pub(crate) fn solve_dual(
+        &mut self,
+        ctx: SolveContext<'_>,
+        weights: &mut EdgeWeightEngine<Position>,
+        ws: &mut SimplexWorkspace,
+        control: &mut RunControl<'_>,
+    ) -> Result<PhaseOutcome, Error> {
+        let row_count = ctx.lp.row_count_u32();
+        let col_count = ctx.lp.bounds().len();
+        if row_count == 0 {
+            return handle_empty_rows(ctx, self, control);
+        }
+        ws.ensure_dims(row_count, col_count)?;
+        ws.row_queue.clear();
+        let mut row_heap = DualRowHeap::new();
+        row_heap.ensure_dim(row_count)?;
+        let mut driver = DualDriver {
+            ctx,
+            state: self,
+            weights,
+            ws,
+            schedule: LoopSchedule::dual(),
+            overlay: PerturbOverlay::new(DUAL_PERTURB_SEED),
+            phase: DualPhase::phase_two(ctx.lp),
+            row_heap,
+            progress: DualProgress::default(),
+            rejected_streak: 0,
+        };
+        let outcome = driver.run(control);
+        if outcome.is_ok() && driver.phase.is_phase_one() {
+            normalize_nonbasic_statuses(ctx.lp, driver.state)?;
+        }
+        outcome
     }
-    ws.ensure_dims(row_count, col_count)?;
-    ws.row_queue.clear();
-    let mut row_heap = DualRowHeap::new();
-    row_heap.ensure_dim(row_count)?;
-    let mut driver = DualDriver {
-        ctx,
-        state,
-        weights,
-        ws,
-        schedule: LoopSchedule::dual(),
-        overlay: PerturbOverlay::new(DUAL_PERTURB_SEED),
-        phase: DualPhase::phase_two(ctx.lp),
-        row_heap,
-        progress: DualProgress::default(),
-        rejected_streak: 0,
-    };
-    let outcome = driver.run(control);
-    if outcome.is_ok() && driver.phase.is_phase_one() {
-        normalize_nonbasic_statuses(ctx.lp, driver.state)?;
-    }
-    outcome
 }
 
 /// Stack-local dual simplex driver holding at most 3 mutable borrows (`state`, `weights`, `ws`).

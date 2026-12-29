@@ -8,10 +8,80 @@ use super::{self as value, CertScalar, CertValue, ExactResiduals};
 use crate::error::{CertError, Error};
 use crate::lp::WorkingView;
 
+/// Exact certificate residual, objective, Farkas, and unbounded-ray verifier over a
+/// [`WorkingView`].
 #[derive(Clone, Copy)]
-struct Verifier<'a>(WorkingView<'a>);
+pub(super) struct Verifier<'a>(WorkingView<'a>);
 
-impl Verifier<'_> {
+impl<'a> Verifier<'a> {
+    #[must_use]
+    pub(super) const fn new(view: WorkingView<'a>) -> Self {
+        Self(view)
+    }
+
+    /// Evaluates the exact objective value in the model's original sense.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or [`Error::ExactOverflow`].
+    pub(super) fn objective(self, primal: &IndexVec<LpCol, CertValue>) -> Result<CertValue, Error> {
+        value::escalate(
+            || Ok(value::narrow_vec(primal)?.map(|p| self.eval_objective(&p))),
+            #[cfg(feature = "bigint")]
+            || self.eval_objective(&value::lift_vec(primal)?),
+        )
+    }
+
+    /// Computes exact residuals against `self.0`, attempting 384-bit
+    /// [`milp_exact::value::Value`] first and escalating to [`milp_exact::Rational`] strictly on
+    /// overflow under `feature = "bigint"`.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or [`Error::ExactOverflow`].
+    pub(super) fn residuals(
+        self,
+        primal: &IndexVec<LpCol, CertValue>,
+        dual: &IndexVec<LpRow, CertValue>,
+    ) -> Result<ExactResiduals, Error> {
+        value::escalate(
+            || {
+                Ok(
+                    match (value::narrow_vec(primal)?, value::narrow_vec(dual)?) {
+                        (Some(p), Some(d)) => Some(self.optimality(&p, &d)),
+                        _ => None,
+                    },
+                )
+            },
+            #[cfg(feature = "bigint")]
+            || self.optimality(&value::lift_vec(primal)?, &value::lift_vec(dual)?),
+        )
+    }
+
+    /// Verifies sparse `dual_ray` as an exact Farkas infeasibility proof.
+    pub(super) fn verify_farkas(self, dual_ray: &[(LpRow, CertValue)]) -> Result<CertValue, Error> {
+        value::escalate(
+            || Ok(value::narrow_pairs(dual_ray).map(|s| self.farkas(&s))),
+            #[cfg(feature = "bigint")]
+            || self.farkas(&value::lift_pairs(dual_ray)),
+        )
+    }
+
+    /// Verifies `(base_point, ray)` as an exact unboundedness proof.
+    pub(super) fn verify_unbounded(
+        self,
+        base_point: &IndexVec<LpCol, CertValue>,
+        ray: &[(LpCol, CertValue)],
+    ) -> Result<CertValue, Error> {
+        value::escalate(
+            || {
+                Ok(
+                    match (value::narrow_vec(base_point)?, value::narrow_pairs(ray)) {
+                        (Some(b), Some(r)) => Some(self.unbounded(&b, &r)),
+                        _ => None,
+                    },
+                )
+            },
+            #[cfg(feature = "bigint")]
+            || self.unbounded(&value::lift_vec(base_point)?, &value::lift_pairs(ray)),
+        )
+    }
     fn primal_activity<S: CertScalar>(
         self,
         primal: &IndexVec<LpCol, S>,
@@ -73,7 +143,10 @@ impl Verifier<'_> {
         Ok(acc)
     }
 
-    fn objective<S: CertScalar>(self, primal: &IndexVec<LpCol, S>) -> Result<CertValue, Error> {
+    fn eval_objective<S: CertScalar>(
+        self,
+        primal: &IndexVec<LpCol, S>,
+    ) -> Result<CertValue, Error> {
         let min_obj = self.min_objective(primal)?;
         Ok(orient_sense(self.0.sense(), &min_obj)?.to_cert_value())
     }
@@ -347,75 +420,4 @@ fn accumulate_dual_term<S: CertScalar>(
 
 fn violates_ray_bound<S: CertScalar>(dir: &S, iv: &Interval<Coeff>) -> bool {
     (dir.is_positive() && iv.upper().is_finite()) || (dir.is_negative() && iv.lower().is_finite())
-}
-
-/// Evaluates the exact objective value in the model's original sense.
-/// # Errors
-/// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or [`Error::ExactOverflow`].
-pub(crate) fn exact_objective(
-    view: WorkingView<'_>,
-    primal: &IndexVec<LpCol, CertValue>,
-) -> Result<CertValue, Error> {
-    let verifier = Verifier(view);
-    value::escalate(
-        || Ok(value::narrow_vec(primal)?.map(|p| verifier.objective(&p))),
-        #[cfg(feature = "bigint")]
-        || verifier.objective(&value::lift_vec(primal)?),
-    )
-}
-
-/// Computes exact residuals against `view`, attempting 384-bit [`milp_exact::value::Value`] first
-/// and escalating to [`milp_exact::Rational`] strictly on overflow under `feature = "bigint"`.
-/// # Errors
-/// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or [`Error::ExactOverflow`].
-pub(crate) fn exact_residuals(
-    view: WorkingView<'_>,
-    primal: &IndexVec<LpCol, CertValue>,
-    dual: &IndexVec<LpRow, CertValue>,
-) -> Result<ExactResiduals, Error> {
-    let verifier = Verifier(view);
-    value::escalate(
-        || {
-            Ok(
-                match (value::narrow_vec(primal)?, value::narrow_vec(dual)?) {
-                    (Some(p), Some(d)) => Some(verifier.optimality(&p, &d)),
-                    _ => None,
-                },
-            )
-        },
-        #[cfg(feature = "bigint")]
-        || verifier.optimality(&value::lift_vec(primal)?, &value::lift_vec(dual)?),
-    )
-}
-
-pub(super) fn verify_farkas(
-    view: WorkingView<'_>,
-    dual_ray: &[(LpRow, CertValue)],
-) -> Result<CertValue, Error> {
-    let verifier = Verifier(view);
-    value::escalate(
-        || Ok(value::narrow_pairs(dual_ray).map(|s| verifier.farkas(&s))),
-        #[cfg(feature = "bigint")]
-        || verifier.farkas(&value::lift_pairs(dual_ray)),
-    )
-}
-
-pub(super) fn verify_unbounded(
-    view: WorkingView<'_>,
-    base_point: &IndexVec<LpCol, CertValue>,
-    ray: &[(LpCol, CertValue)],
-) -> Result<CertValue, Error> {
-    let verifier = Verifier(view);
-    value::escalate(
-        || {
-            Ok(
-                match (value::narrow_vec(base_point)?, value::narrow_pairs(ray)) {
-                    (Some(b), Some(r)) => Some(verifier.unbounded(&b, &r)),
-                    _ => None,
-                },
-            )
-        },
-        #[cfg(feature = "bigint")]
-        || verifier.unbounded(&value::lift_vec(base_point)?, &value::lift_pairs(ray)),
-    )
 }

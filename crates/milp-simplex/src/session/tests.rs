@@ -12,7 +12,8 @@ use milp_core::invariant::{self, Origin};
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 
-use super::certify::{CertResolution, solve_basis_unbounded, try_exact_dual_bound};
+use super::certify::CertResolution;
+use super::certify::basis::{solve_basis_unbounded, try_exact_dual_bound};
 #[cfg(feature = "threads")]
 use super::concurrent::solve_concurrent;
 use super::concurrent::{
@@ -30,10 +31,7 @@ use crate::error::{Error, Stage};
 use crate::lp::{Col, Model, Position, ScaledLp, Scaling, SharedLpCore, WorkingView};
 use crate::policy::{EngineKind, Policy, PresolveMode, ScalingMode, SolveStrategy};
 use crate::presolve::{Orientation, PresolveResult, presolve};
-use crate::simplex::{
-    EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual,
-    solve_primal,
-};
+use crate::simplex::{EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext};
 
 fn iv(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
     let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
@@ -1225,7 +1223,9 @@ fn free_variable_unbounded_lp_certifies_all_modes() {
     let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ctrl = run_control_unbounded(&mut clock);
     let ctx = SolveContext::new(core.scaled(), view, &policy);
-    let d_out = solve_dual(ctx, &mut state, &mut dual_w, &mut ws, &mut ctrl).expect("dual");
+    let d_out = state
+        .solve_dual(ctx, &mut dual_w, &mut ws, &mut ctrl)
+        .expect("dual");
     assert!(matches!(d_out, PhaseOutcome::DualInfeasible { .. }));
     let box_col = Col::structural(z_box);
     let hi_col = Col::structural(z_hi);
@@ -1239,8 +1239,9 @@ fn free_variable_unbounded_lp_certifies_all_modes() {
         Some(Status::Nonbasic(NonbasicStatus::AtLower)),
         "(-inf, b] column must not exit Phase-I as Status::Nonbasic(NonbasicStatus::AtLower)"
     );
-    let p_out =
-        solve_primal(ctx, &mut state, &mut primal_w, &mut ws, &mut ctrl).expect("primal_handoff");
+    let p_out = state
+        .solve_primal(ctx, &mut primal_w, &mut ws, &mut ctrl)
+        .expect("primal_handoff");
     assert!(matches!(p_out, PhaseOutcome::DualInfeasible { .. }));
 }
 

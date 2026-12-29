@@ -17,9 +17,10 @@ use proptest::prelude::*;
 
 #[cfg(feature = "bigint")]
 use super::solve::run_bounded_exact;
+use super::verify::Verifier;
 use super::{
-    CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
-    reconstruct_f64, reconstruct_f64_cert, solve_basis_exact, solve_basis_pair, solve_farkas_basis,
+    BasisMatrix, CertValue, FarkasCertificate, OptimalityCertificate, ReconMode,
+    UnboundedRayCertificate, reconstruct_f64, reconstruct_f64_cert,
 };
 use crate::error::Error;
 use crate::lp::{Col, Model, WorkingView};
@@ -183,14 +184,15 @@ fn basis_solve_pair_and_non_unit_farkas_rhs() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
 
+    let mat = BasisMatrix::extract(view, &basis).unwrap_or_else(|_| panic!("extract"));
     let p_rhs = [CertValue::from_i64(5), CertValue::from_i64(3)];
     let d_rhs = [CertValue::from_i64(4), CertValue::from_i64(5)];
-    let Ok(x) = solve_basis_exact(view, &basis, &p_rhs, &mut ctrl) else {
+    let Ok(x) = mat.solve_primal(&p_rhs, &mut ctrl) else {
         panic!("solve_basis_exact");
     };
     assert_eq!(x, vec![CertValue::ONE, CertValue::from_i64(3)]);
 
-    let Ok((xp, yd)) = solve_basis_pair(view, &basis, &p_rhs, &d_rhs, &mut ctrl) else {
+    let Ok((xp, yd)) = mat.solve_pair(&p_rhs, &d_rhs, &mut ctrl) else {
         panic!("solve_basis_pair");
     };
     assert_eq!(xp, x);
@@ -198,7 +200,7 @@ fn basis_solve_pair_and_non_unit_farkas_rhs() {
 
     // Non-unit Farkas RHS: B^T y = [2, 3] => y0 = 1, y1 = 2 (both kept!).
     let f_rhs = [CertValue::from_i64(2), CertValue::from_i64(3)];
-    let Ok(farkas_vec) = solve_farkas_basis(view, &basis, &f_rhs, &mut ctrl) else {
+    let Ok(farkas_vec) = mat.solve_farkas(&f_rhs, &mut ctrl) else {
         panic!("solve_farkas_basis");
     };
     assert_eq!(
@@ -213,12 +215,11 @@ fn basis_solve_pair_and_non_unit_farkas_rhs() {
     let Ok(log0) = Col::logical(model.var_count(), LpRow::new(0)) else {
         panic!("log0");
     };
-    let Ok(sl) = solve_basis_exact(
-        view,
-        &[log0, Col::structural(x1)],
-        &[CertValue::from_i64(7), CertValue::from_i64(3)],
-        &mut ctrl,
-    ) else {
+    let Ok(log_mat) = BasisMatrix::extract(view, &[log0, Col::structural(x1)]) else {
+        panic!("log extract");
+    };
+    let Ok(sl) = log_mat.solve_primal(&[CertValue::from_i64(7), CertValue::from_i64(3)], &mut ctrl)
+    else {
         panic!("logical basis solve");
     };
     assert_eq!(sl, vec![CertValue::from_i64(-4), CertValue::from_i64(3)]);
@@ -315,7 +316,7 @@ fn overflow_without_bigint_reports_exact_overflow() {
     };
     let p = make_vec::<LpCol>(&[CertValue::from_value(w_min)]);
     assert_eq!(
-        super::exact_objective(WorkingView::from_model(&m), &p),
+        Verifier::new(WorkingView::from_model(&m)).objective(&p),
         Err(Error::ExactOverflow)
     );
 }
@@ -351,7 +352,7 @@ fn exact_objective_max_wide_min_escalates_and_hash_matches_eq() {
     let p = make_vec::<LpCol>(&[CertValue::from_value(w_min)]);
     let expected = CertValue::from_rational(-w_min.to_rational());
     assert_eq!(
-        super::exact_objective(WorkingView::from_model(&m), &p),
+        Verifier::new(WorkingView::from_model(&m)).objective(&p),
         Ok(expected)
     );
 }
@@ -393,12 +394,9 @@ fn value_to_rational_overflow_escalation() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     let half_big = CertValue::from_rational(big_r.mul_pow2(-1));
-    let Ok(sol) = solve_basis_exact(
-        WorkingView::from_model(&m),
-        &[Col::structural(x0)],
-        &[half_big],
-        &mut ctrl,
-    ) else {
+    let Ok(sol) = BasisMatrix::extract(WorkingView::from_model(&m), &[Col::structural(x0)])
+        .and_then(|mat| mat.solve_primal(&[half_big], &mut ctrl))
+    else {
         panic!("bigint escalated basis solve must succeed");
     };
     let expected = (&big_r / Rational::from(6_i64)).unwrap_or(Rational::ZERO);

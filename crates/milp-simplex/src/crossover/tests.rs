@@ -7,15 +7,12 @@ use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 use milp_exact::dyadic::mul_pow2;
 
-use super::{CrossoverCleanup, CrossoverDriver, CrossoverOutcome, crossover_from_barrier};
+use super::{Crossover, CrossoverCleanup, CrossoverOutcome};
 use crate::barrier::BarrierPoint;
 use crate::basis::{NonbasicStatus, RepairMode, Status};
 use crate::lp::{Col, Model, Position, ScaledLp, ScaledRange, Scaling, WorkingView};
 use crate::policy::{Policy, ScalingMode};
-use crate::simplex::{
-    EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual,
-    solve_primal,
-};
+use crate::simplex::{EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext};
 
 fn iv(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
     let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
@@ -97,7 +94,7 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
     let ctx = SolveContext::new(&lp, view, &policy).with_cost_exp(scaling.cost_exp());
     let mut ws = SimplexWorkspace::new();
     let (mut state, xover) =
-        crossover_from_barrier(ctx, &pt, &mut ws, &mut ctrl).expect("crossover");
+        Crossover::from_barrier(ctx, &pt, &mut ws, &mut ctrl).expect("crossover");
     let CrossoverOutcome::Ready(cleanup) = xover else {
         panic!("expected Ready crossover, got {xover:?}");
     };
@@ -122,7 +119,9 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
                 policy.min_edge_weight_checked(),
             )
             .expect("weights");
-            solve_primal(ctx, &mut state, &mut w, &mut ws, &mut ctrl).expect("primal")
+            state
+                .solve_primal(ctx, &mut w, &mut ws, &mut ctrl)
+                .expect("primal")
         }
         CrossoverCleanup::Dual => {
             let mut w = EdgeWeightEngine::<Position>::new(
@@ -132,7 +131,9 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
                 policy.min_edge_weight_checked(),
             )
             .expect("weights");
-            solve_dual(ctx, &mut state, &mut w, &mut ws, &mut ctrl).expect("dual")
+            state
+                .solve_dual(ctx, &mut w, &mut ws, &mut ctrl)
+                .expect("dual")
         }
     };
     let scaled_obj: f64 = (0..model.var_count())
@@ -240,12 +241,7 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
     ws.ensure_dims(1, 2).expect("dims");
     let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    let mut driver = CrossoverDriver {
-        ctx,
-        state: &mut state,
-        ws: &mut ws,
-        control: &mut ctrl,
-    };
+    let mut driver = Crossover::new(ctx, &mut state, &mut ws, &mut ctrl);
     driver
         .refresh_state(RepairMode::EjectToSuperBasic)
         .expect("refresh");
@@ -308,12 +304,7 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
             &mut ctrl,
         )
         .expect("duals");
-    let mut free_driver = CrossoverDriver {
-        ctx: ctx_free,
-        state: &mut free_state,
-        ws: &mut ws_free,
-        control: &mut ctrl,
-    };
+    let mut free_driver = Crossover::new(ctx_free, &mut free_state, &mut ws_free, &mut ctrl);
     let stop = free_driver.primal_push().expect("push");
     assert!(stop.is_none());
     assert!(

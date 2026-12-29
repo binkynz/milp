@@ -5,30 +5,16 @@
 //! verifies iterates on a fresh factorization before declaring `Optimal`, `PrimalInfeasible`, or
 //! `DualInfeasible`.
 
-mod phase;
-mod pricing;
+pub(super) mod phase;
+pub(super) mod pricing;
 
 use milp_core::clock::RunControl;
 use milp_core::index::{BitSet, IndexVec};
 
-pub(super) use self::phase::PrimalPhase;
-#[cfg(test)]
-pub(super) use self::phase::finish_primal_weights;
-#[cfg(not(test))]
-use self::phase::finish_primal_weights;
-#[cfg(not(test))]
+use self::phase::{PrimalPhase, finish_primal_weights};
 use self::pricing::{
     EnteringCol, PrimalPricingCtx, PrimalStepChoice, PrimalStepCtx, build_unbounded_ray_hint,
     choose_primal_step, entering_travel, refine_reduced_cost, select_entering,
-};
-#[cfg(test)]
-pub(super) use self::pricing::{
-    EnteringCol, PrimalStepChoice, PrimalStepCtx, choose_primal_step, collect_primal_breakpoints,
-};
-#[cfg(test)]
-use self::pricing::{
-    PrimalPricingCtx, build_unbounded_ray_hint, entering_travel, refine_reduced_cost,
-    select_entering,
 };
 use super::perturb::PerturbOverlay;
 use super::ratio::PrimalBreakpoint;
@@ -45,39 +31,41 @@ use crate::lp::{Col, Position};
 const PRIMAL_PERTURB_SEED: u64 = 0x7072_696D;
 const STALL_GAIN: f64 = 1e-12;
 
-/// Solves `ctx` using two-phase primal simplex (Phase-I piecewise-linear infeasibility
-/// minimization + Phase-II exact objective), preserving `weights` across warm calls.
-/// # Errors
-/// Returns [`Error::DimensionMismatch`], [`Error::Capacity`], [`Error::InvalidModel`], or
-/// propagates unrecoverable numerical failures.
-pub(crate) fn solve_primal(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    weights: &mut EdgeWeightEngine<Col>,
-    ws: &mut SimplexWorkspace,
-    control: &mut RunControl<'_>,
-) -> Result<PhaseOutcome, Error> {
-    let row_u32 = ctx.lp.row_count_u32();
-    let row_count = ctx.lp.row_count();
-    let col_count = ctx.lp.bounds().len();
-    if row_u32 == 0 {
-        return handle_empty_rows(ctx, state, control);
+impl EngineState {
+    /// Solves `ctx` using two-phase primal simplex (Phase-I piecewise-linear infeasibility
+    /// minimization + Phase-II exact objective), preserving `weights` across warm calls.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::Capacity`], [`Error::InvalidModel`], or
+    /// propagates unrecoverable numerical failures.
+    pub(crate) fn solve_primal(
+        &mut self,
+        ctx: SolveContext<'_>,
+        weights: &mut EdgeWeightEngine<Col>,
+        ws: &mut SimplexWorkspace,
+        control: &mut RunControl<'_>,
+    ) -> Result<PhaseOutcome, Error> {
+        let row_u32 = ctx.lp.row_count_u32();
+        let row_count = ctx.lp.row_count();
+        let col_count = ctx.lp.bounds().len();
+        if row_u32 == 0 {
+            return handle_empty_rows(ctx, self, control);
+        }
+        ws.ensure_dims(row_u32, col_count)?;
+        let rejected = BitSet::new(self.basis.partition().col_count_u32());
+        let mut driver = PrimalDriver {
+            ctx,
+            state: self,
+            weights,
+            ws,
+            schedule: LoopSchedule::primal(),
+            overlay: PerturbOverlay::new(PRIMAL_PERTURB_SEED),
+            phase: PrimalPhase::PhaseTwo,
+            phase_costs: IndexVec::try_constant(row_count, 0.0)?,
+            rejected,
+            price_cursor: 0,
+        };
+        driver.run(control)
     }
-    ws.ensure_dims(row_u32, col_count)?;
-    let rejected = BitSet::new(state.basis.partition().col_count_u32());
-    let mut driver = PrimalDriver {
-        ctx,
-        state,
-        weights,
-        ws,
-        schedule: LoopSchedule::primal(),
-        overlay: PerturbOverlay::new(PRIMAL_PERTURB_SEED),
-        phase: PrimalPhase::PhaseTwo,
-        phase_costs: IndexVec::try_constant(row_count, 0.0)?,
-        rejected,
-        price_cursor: 0,
-    };
-    driver.run(control)
 }
 
 /// Stack-local primal simplex driver holding at most 3 mutable borrows (`state`, `weights`, `ws`).

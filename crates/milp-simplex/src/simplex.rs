@@ -9,7 +9,7 @@
 mod dual;
 mod iterate;
 mod perturb;
-pub(crate) mod pricing;
+mod pricing;
 mod primal;
 mod ratio;
 mod schedule;
@@ -24,9 +24,8 @@ use milp_core::index::{CapacityError, TableKind, Worklist};
 use milp_core::sparse::Scattered;
 use milp_core::util::f64_max;
 
-pub(crate) use self::dual::solve_dual;
 pub(crate) use self::iterate::Iterate;
-pub(crate) use self::primal::solve_primal;
+pub(crate) use self::pricing::{price_row_transpose, resting_value};
 pub(crate) use self::ratio::RatioScratch;
 pub(crate) use self::weights::EdgeWeightEngine;
 use crate::basis::{Basis, LuWork, SolveScratch, Status};

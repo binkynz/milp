@@ -8,7 +8,7 @@
 mod solve;
 #[cfg(test)]
 mod tests;
-pub(crate) mod verify;
+mod verify;
 
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -25,10 +25,8 @@ use milp_exact::Rational;
 use milp_exact::dyadic::Dyadic;
 use milp_exact::value::Value;
 
-pub(crate) use self::solve::{
-    solve_basis_exact, solve_basis_pair, solve_basis_transpose_exact, solve_farkas_basis,
-};
-pub(crate) use self::verify::{exact_objective, exact_residuals};
+pub(crate) use self::solve::BasisMatrix;
+use self::verify::Verifier;
 use crate::error::{CertError, Error};
 use crate::lp::WorkingView;
 
@@ -143,7 +141,8 @@ impl OptimalityCertificate {
         primal: IndexVec<LpCol, CertValue>,
         dual: IndexVec<LpRow, CertValue>,
     ) -> Result<Self, Error> {
-        let residuals = exact_residuals(view, &primal, &dual)?;
+        let verifier = Verifier::new(view);
+        let residuals = verifier.residuals(&primal, &dual)?;
         if !residuals.is_primal_feasible() {
             return Err(Error::InvalidCertificate(CertError::PrimalInfeasible));
         }
@@ -153,7 +152,7 @@ impl OptimalityCertificate {
         if !residuals.duality_gap.is_zero() {
             return Err(Error::InvalidCertificate(CertError::NonzeroGap));
         }
-        let objective = exact_objective(view, &primal)?;
+        let objective = verifier.objective(&primal)?;
         Ok(Self {
             primal,
             dual,
@@ -229,7 +228,7 @@ impl FarkasCertificate {
     /// Returns [`Error::DimensionMismatch`], [`Error::ExactOverflow`], or
     /// [`Error::InvalidCertificate`].
     pub fn verify(view: WorkingView<'_>, dual_ray: Vec<(LpRow, CertValue)>) -> Result<Self, Error> {
-        let margin = self::verify::verify_farkas(view, &dual_ray)?;
+        let margin = Verifier::new(view).verify_farkas(&dual_ray)?;
         Ok(Self { dual_ray, margin })
     }
 
@@ -237,7 +236,7 @@ impl FarkasCertificate {
     /// # Errors
     /// Returns [`Error`] if verification fails against `view`.
     pub fn verify_against(&self, view: WorkingView<'_>) -> Result<(), Error> {
-        if self::verify::verify_farkas(view, &self.dual_ray)? != self.margin {
+        if Verifier::new(view).verify_farkas(&self.dual_ray)? != self.margin {
             return Err(Error::InvalidCertificate(CertError::FarkasMarginMismatch));
         }
         Ok(())
@@ -289,7 +288,7 @@ impl UnboundedRayCertificate {
         base_point: IndexVec<LpCol, CertValue>,
         ray: Vec<(LpCol, CertValue)>,
     ) -> Result<Self, Error> {
-        let objective_rate = self::verify::verify_unbounded(view, &base_point, &ray)?;
+        let objective_rate = Verifier::new(view).verify_unbounded(&base_point, &ray)?;
         Ok(Self {
             base_point,
             ray,
@@ -301,7 +300,7 @@ impl UnboundedRayCertificate {
     /// # Errors
     /// Returns [`Error`] if verification fails against `view`.
     pub fn verify_against(&self, view: WorkingView<'_>) -> Result<(), Error> {
-        if self::verify::verify_unbounded(view, &self.base_point, &self.ray)? != self.objective_rate
+        if Verifier::new(view).verify_unbounded(&self.base_point, &self.ray)? != self.objective_rate
         {
             return Err(Error::InvalidCertificate(CertError::UnboundedRateMismatch));
         }

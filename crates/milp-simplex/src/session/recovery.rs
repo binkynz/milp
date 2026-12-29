@@ -7,14 +7,14 @@ use milp_core::units::{FiniteF64, Peak, finite_f64};
 use milp_core::util::{f64_max, f64_min, i64_to_f64, usize_to_u64};
 
 use super::LpOutcome;
-use super::certify::{CertResolution, certify_phase_outcome};
+use super::certify::{CertResolution, Certifier};
 use super::concurrent::SimplexEngine;
 use super::warm::WarmEngine;
 use crate::basis::{Basis, FactorPrecision, Partition};
 use crate::error::{Error, Stage};
 use crate::lp::{Col, ScaledLp, Scaling, WorkingView};
 use crate::policy::Policy;
-use crate::simplex::{PhaseOutcome, SimplexWorkspace, SolveContext};
+use crate::simplex::{SimplexWorkspace, SolveContext};
 
 const DUAL_TOL_TIGHT: FiniteF64 = finite_f64!(1e-9);
 const DUAL_TOL_ULTRA_TIGHT: FiniteF64 = finite_f64!(1e-12);
@@ -289,14 +289,9 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
         policy: &Policy,
     ) -> Result<CertResolution, Error> {
         let next_ctx = self.frame.with_policy(policy);
-        let phase = run_engine(engine, next_ctx, self.warm, self.ws, self.control)?;
-        certify_phase_outcome(
-            self.frame.ctx.view,
-            self.frame.scaling,
-            self.warm.engine(),
-            phase,
-            self.control,
-        )
+        let phase = self.warm.run(engine, next_ctx, self.ws, self.control)?;
+        Certifier::new(self.frame.ctx.view, self.frame.scaling, self.warm.engine())
+            .certify(phase, self.control)
     }
 
     /// Restarts from a fresh logical basis in [`FactorPrecision::F64`] as a clean last-resort run.
@@ -305,20 +300,9 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
         engine: SimplexEngine,
     ) -> Result<CertResolution, Error> {
         let mut cold_warm = WarmEngine::logical(self.frame.ctx.view, self.frame.ctx.policy)?;
-        let phase = run_engine(
-            engine,
-            self.frame.ctx,
-            &mut cold_warm,
-            self.ws,
-            self.control,
-        )?;
-        let res = certify_phase_outcome(
-            self.frame.ctx.view,
-            self.frame.scaling,
-            cold_warm.engine(),
-            phase,
-            self.control,
-        )?;
+        let phase = cold_warm.run(engine, self.frame.ctx, self.ws, self.control)?;
+        let res = Certifier::new(self.frame.ctx.view, self.frame.scaling, cold_warm.engine())
+            .certify(phase, self.control)?;
         if matches!(&res, CertResolution::Done(_)) {
             self.warm.replace_with(cold_warm);
         }
@@ -352,14 +336,9 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
             polish_warm.iterate_mut(),
         )?;
         let polish_ctx = SolveContext::new(&id_lp, self.frame.ctx.view, policy);
-        let phase = run_engine(engine, polish_ctx, &mut polish_warm, self.ws, self.control)?;
-        let res = certify_phase_outcome(
-            self.frame.ctx.view,
-            &id_scaling,
-            polish_warm.engine(),
-            phase,
-            self.control,
-        )?;
+        let phase = polish_warm.run(engine, polish_ctx, self.ws, self.control)?;
+        let res = Certifier::new(self.frame.ctx.view, &id_scaling, polish_warm.engine())
+            .certify(phase, self.control)?;
         if matches!(&res, CertResolution::Done(_)) {
             let next_ctx = self.frame.with_policy(policy);
             self.warm.install_polished(
@@ -371,19 +350,6 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
             )?;
         }
         Ok(res)
-    }
-}
-
-pub(super) fn run_engine(
-    engine: SimplexEngine,
-    ctx: SolveContext<'_>,
-    warm: &mut WarmEngine,
-    ws: &mut SimplexWorkspace,
-    control: &mut RunControl<'_>,
-) -> Result<PhaseOutcome, Error> {
-    match engine {
-        SimplexEngine::Dual => warm.run_dual(ctx, ws, control),
-        SimplexEngine::Primal => warm.run_primal(ctx, ws, control),
     }
 }
 

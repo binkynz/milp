@@ -10,19 +10,24 @@ use milp_core::sparse::Scattered;
 use milp_core::units::PositiveFiniteF64;
 use proptest::prelude::*;
 
-use super::dual::{
-    BoxBounds, DualCommitReq, DualPhase, DualPrepReq, InfeasibleRowHeap, LeavingRow,
-    SelectLeavingEnv, collect_dual_candidates_with_floor, commit_dual_pivot,
-    enqueue_all_infeasible, inspect_leaving_row, normalize_nonbasic_statuses, prepare_dual_pivot,
-    reapply_cost_shifts, select_dual_with_retry, select_leaving_row,
+use super::dual::bounds::{
+    BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, normalize_nonbasic_statuses,
+};
+use super::dual::restore::{
+    SelectLeavingEnv, enqueue_all_infeasible, reapply_cost_shifts, select_leaving_row,
+};
+use super::dual::row_heap::InfeasibleRowHeap;
+use super::dual::step::{
+    DualCommitReq, DualPrepReq, collect_dual_candidates_with_floor, commit_dual_pivot,
+    prepare_dual_pivot, select_dual_with_retry,
 };
 use super::perturb::PerturbOverlay;
 use super::pricing::{
     is_genuine_row_entry, pivots_agree, price_row_transpose, unscale_safe_min_lower_bound,
 };
-use super::primal::{
-    EnteringCol, PrimalPhase, PrimalStepChoice, PrimalStepCtx, choose_primal_step,
-    collect_primal_breakpoints, finish_primal_weights,
+use super::primal::phase::{PrimalPhase, finish_primal_weights};
+use super::primal::pricing::{
+    EnteringCol, PrimalStepChoice, PrimalStepCtx, choose_primal_step, collect_primal_breakpoints,
 };
 use super::ratio::{DualCandidate, PrimalBreakpoint, RatioScratch};
 use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs, PricingRule};
@@ -31,14 +36,14 @@ use super::weights::{
 };
 use super::{
     EngineState, PhaseOutcome, PivotOutcome as TxPivotOutcome, PivotRequest, SimplexWorkspace,
-    SolveContext, apply_pivot_tx, solve_dual, solve_primal,
+    SolveContext, apply_pivot_tx,
 };
 use crate::basis::{
     Basis, NonbasicStatus, Partition, PivotOutcome, PivotSpec, RefactorReason, RepairMode, Status,
 };
 use crate::cert::{
-    CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
-    reconstruct_f64_cert, solve_basis_pair, solve_farkas_basis,
+    BasisMatrix, CertValue, FarkasCertificate, OptimalityCertificate, ReconMode,
+    UnboundedRayCertificate, reconstruct_f64_cert,
 };
 use crate::error::{Error, Stage};
 use crate::lp::{BoundOverlay, Col, Model, Position, ScaledLp, Scaling, WorkingView};
@@ -86,7 +91,9 @@ fn run_dual(
     let mut clock = make_clock();
     let mut control = RunControl::new(&mut clock, limits);
     let ctx = SolveContext::new(&lp, view, policy).with_cost_exp(scaling.cost_exp());
-    let outcome = solve_dual(ctx, &mut state, &mut weights, &mut ws, &mut control).expect("dual");
+    let outcome = state
+        .solve_dual(ctx, &mut weights, &mut ws, &mut control)
+        .expect("dual");
     let iters = control.tallies().iterations;
     (outcome, state, scaling, iters)
 }
@@ -118,8 +125,9 @@ fn run_primal(
     let mut clock = make_clock();
     let mut control = RunControl::new(&mut clock, limits);
     let ctx = SolveContext::new(&lp, view, policy).with_cost_exp(scaling.cost_exp());
-    let outcome =
-        solve_primal(ctx, &mut state, &mut weights, &mut ws, &mut control).expect("primal");
+    let outcome = state
+        .solve_primal(ctx, &mut weights, &mut ws, &mut control)
+        .expect("primal");
     let iters = control.tallies().iterations;
     (outcome, state, scaling, iters)
 }
@@ -220,9 +228,9 @@ fn certify_optimal(view: WorkingView<'_>, state: &EngineState) -> OptimalityCert
         primal_rhs,
         dual_rhs,
     } = build_basis_rhs(view, state);
-    let (basic_primal, dual_vec) =
-        solve_basis_pair(view, &basis_cols, &primal_rhs, &dual_rhs, &mut control)
-            .expect("exact basis pair");
+    let (basic_primal, dual_vec) = BasisMatrix::extract(view, &basis_cols)
+        .and_then(|mat| mat.solve_pair(&primal_rhs, &dual_rhs, &mut control))
+        .expect("exact basis pair");
     let mut primal = IndexVec::try_constant(model.var_count(), CertValue::ZERO).expect("p");
     for (col, val) in nonbasic {
         if col.index() < model.var_count() {
@@ -280,7 +288,9 @@ fn certify_farkas_hint(
         if let Some(slot) = rhs.get_mut(r.index().min(last_idx)) {
             *slot = CertValue::from_i64(if y.total_cmp(&0.0).is_ge() { 1 } else { -1 });
         }
-        if let Ok(pairs) = solve_farkas_basis(view, &basis_cols, &rhs, &mut control) {
+        if let Ok(pairs) = BasisMatrix::extract(view, &basis_cols)
+            .and_then(|mat| mat.solve_farkas(&rhs, &mut control))
+        {
             if let Ok(cert) = FarkasCertificate::verify(view, pairs.clone()) {
                 return cert;
             }
@@ -326,9 +336,9 @@ fn certify_unbounded_hint(
     } = build_basis_rhs(view, state);
     let mut clock = make_clock();
     let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
-    let (basic_primal, _) =
-        solve_basis_pair(view, &basis_cols, &primal_rhs, &dual_rhs, &mut control)
-            .expect("base point");
+    let (basic_primal, _) = BasisMatrix::extract(view, &basis_cols)
+        .and_then(|mat| mat.solve_pair(&primal_rhs, &dual_rhs, &mut control))
+        .expect("base point");
     let mut base = IndexVec::try_constant(model.var_count(), CertValue::ZERO).expect("base");
     for (col, val) in nonbasic {
         if col.index() < model.var_count() {
@@ -852,14 +862,14 @@ fn warm_start_bound_tightening_masked_view_and_limits() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     assert_eq!(
-        solve_dual(
-            SolveContext::new(&lp, view, &policy),
-            &mut state,
-            &mut weights,
-            &mut ws,
-            &mut ctrl,
-        )
-        .expect("solve1"),
+        state
+            .solve_dual(
+                SolveContext::new(&lp, view, &policy),
+                &mut weights,
+                &mut ws,
+                &mut ctrl,
+            )
+            .expect("solve1"),
         PhaseOutcome::Solved(())
     );
     let _ = certify_optimal(view, &state);
@@ -883,14 +893,14 @@ fn warm_start_bound_tightening_masked_view_and_limits() {
     }
     let mut ctrl2 = RunControl::new(&mut clock, RunLimits::unbounded());
     assert_eq!(
-        solve_dual(
-            SolveContext::new(&lp2, view2, &policy),
-            &mut state,
-            &mut weights,
-            &mut ws,
-            &mut ctrl2,
-        )
-        .expect("solve2"),
+        state
+            .solve_dual(
+                SolveContext::new(&lp2, view2, &policy),
+                &mut weights,
+                &mut ws,
+                &mut ctrl2,
+            )
+            .expect("solve2"),
         PhaseOutcome::Solved(())
     );
     let _ = certify_optimal(view2, &state);
@@ -950,14 +960,14 @@ fn primal_warm_start_preserves_weights() {
     .expect("pw");
     let mut ctrl1 = RunControl::new(&mut clock, RunLimits::unbounded());
     assert_eq!(
-        solve_primal(
-            SolveContext::new(&lp, view, &policy),
-            &mut state,
-            &mut weights,
-            &mut ws,
-            &mut ctrl1,
-        )
-        .expect("p_solve1"),
+        state
+            .solve_primal(
+                SolveContext::new(&lp, view, &policy),
+                &mut weights,
+                &mut ws,
+                &mut ctrl1,
+            )
+            .expect("p_solve1"),
         PhaseOutcome::Solved(())
     );
     let sentinel = 11.5_f64;
@@ -966,14 +976,14 @@ fn primal_warm_start_preserves_weights() {
     }
     let mut ctrl2 = RunControl::new(&mut clock, RunLimits::unbounded());
     assert_eq!(
-        solve_primal(
-            SolveContext::new(&lp, view, &policy),
-            &mut state,
-            &mut weights,
-            &mut ws,
-            &mut ctrl2,
-        )
-        .expect("p_solve2"),
+        state
+            .solve_primal(
+                SolveContext::new(&lp, view, &policy),
+                &mut weights,
+                &mut ws,
+                &mut ctrl2,
+            )
+            .expect("p_solve2"),
         PhaseOutcome::Solved(())
     );
     assert!(
@@ -1017,9 +1027,8 @@ fn dual_warm_start_weights_and_perturbed_shift_reapply() {
         .expect("w");
         let mut c1 = RunControl::new(&mut clock, RunLimits::unbounded());
         assert_eq!(
-            solve_dual(
+            st.solve_dual(
                 SolveContext::new(&lp1, v1, &policy),
-                &mut st,
                 &mut w,
                 &mut ws,
                 &mut c1,
@@ -1036,9 +1045,8 @@ fn dual_warm_start_weights_and_perturbed_shift_reapply() {
         }
         let mut c2 = RunControl::new(&mut clock, RunLimits::unbounded());
         assert_eq!(
-            solve_dual(
+            st.solve_dual(
                 SolveContext::new(&lp1, v1, &policy),
-                &mut st,
                 &mut w,
                 &mut ws,
                 &mut c2,
@@ -2153,12 +2161,16 @@ fn pivot_work_limit_keeps_basis_iterate_and_weights_consistent() {
         &mut c_stop,
         RunLimits::unbounded().with_budget_deadline(Deadline::at(WorkMark::new(150))),
     );
-    let stopped = solve_dual(ctx, &mut st2, &mut w2, &mut ws2, &mut ctrl_stop).expect("dual");
+    let stopped = st2
+        .solve_dual(ctx, &mut w2, &mut ws2, &mut ctrl_stop)
+        .expect("dual");
     assert_eq!(stopped, PhaseOutcome::Stopped(StopKind::WorkBudget));
     st2.basis.partition().validate().expect("valid partition");
     let mut c_finish = make_clock();
     let mut ctrl_finish = RunControl::new(&mut c_finish, RunLimits::unbounded());
-    let done = solve_dual(ctx, &mut st2, &mut w2, &mut ws2, &mut ctrl_finish).expect("warm");
+    let done = st2
+        .solve_dual(ctx, &mut w2, &mut ws2, &mut ctrl_finish)
+        .expect("warm");
     assert_eq!(done, PhaseOutcome::Solved(()));
 }
 
@@ -2211,7 +2223,9 @@ fn primal_small_blocking_entry_reports_breakdown_not_dual_infeasible() {
     let mut ws = SimplexWorkspace::new();
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    let outcome = solve_primal(ctx, &mut state, &mut weights, &mut ws, &mut ctrl).expect("primal");
+    let outcome = state
+        .solve_primal(ctx, &mut weights, &mut ws, &mut ctrl)
+        .expect("primal");
     assert_eq!(outcome, PhaseOutcome::Breakdown(Stage::Solve));
 
     // Also test collect_primal_breakpoints directly on 1e-10 * x <= 1, min -x, x >= 0.
@@ -2518,7 +2532,9 @@ fn primal_reset_after_stopped_pivot_invalidates_weights() {
     // Warm-starting solve_primal after invalidation must succeed to optimality.
     let mut c_warm = make_clock();
     let mut ctrl_warm = RunControl::new(&mut c_warm, RunLimits::unbounded());
-    let outcome = solve_primal(ctx, &mut st, &mut pw, &mut ws, &mut ctrl_warm).expect("warm");
+    let outcome = st
+        .solve_primal(ctx, &mut pw, &mut ws, &mut ctrl_warm)
+        .expect("warm");
     assert_eq!(outcome, PhaseOutcome::Solved(()));
 
     // Calling reset_primal directly on a non-logical freshly factored basis with a stopped

@@ -1,6 +1,6 @@
 //! Barrier-to-simplex crossover converting a [`BarrierPoint`] into a clean vertex
 //! [`EngineState`] via batched primal push and dual push, reusing live [`Basis`] and
-//! `crate::simplex::pivot::apply_pivot_tx` with zero duplicate pivot or cleanup simplex logic.
+//! [`crate::simplex::apply_pivot_tx`] with zero duplicate pivot or cleanup simplex logic.
 
 mod dual;
 mod push;
@@ -15,8 +15,7 @@ use crate::barrier::BarrierPoint;
 use crate::basis::{Basis, NonbasicStatus, Partition, RepairMode, Status};
 use crate::error::{Error, Stage};
 use crate::lp::{Col, ScaledRange};
-use crate::simplex::pricing::resting_value;
-use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
+use crate::simplex::{EngineState, SimplexWorkspace, SolveContext, resting_value};
 
 const BOUND_PUSH_REL: f64 = 1e-5;
 const COMP_NEAR_CAP: f64 = 1e-2;
@@ -44,7 +43,7 @@ pub(crate) enum CrossoverCleanup {
     Dual,
 }
 
-/// Outcome returned by [`crossover`] and [`crossover_from_barrier`].
+/// Outcome returned by [`Crossover::from_barrier`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CrossoverOutcome {
     /// Clean vertex partition ready for simplex cleanup to exact working tolerances.
@@ -55,37 +54,60 @@ pub(crate) enum CrossoverOutcome {
     Breakdown(Stage),
 }
 
-/// Builds a fresh [`EngineState`] from `point` and runs batched primal and dual crossover pushes.
-///
-/// # Errors
-///
-/// Propagates non-recoverable structural errors (`DimensionMismatch`, `Capacity`, `InvalidModel`).
-pub(crate) fn crossover_from_barrier(
-    ctx: SolveContext<'_>,
-    point: &BarrierPoint,
-    ws: &mut SimplexWorkspace,
-    control: &mut RunControl<'_>,
-) -> Result<(EngineState, CrossoverOutcome), Error> {
-    let mut state = EngineState::logical(ctx.view, ctx.policy)?;
-    let outcome = crossover(ctx, point, &mut state, ws, control)?;
-    Ok((state, outcome))
-}
-
-/// Converts interior-point iterate `point` into a vertex basis inside `state` using batched
-/// primal push (eliminating superbasic variables) and dual push (reducing nonbasic dual
-/// violations), reusing [`Basis`] and transactional basis pivoting.
-///
-/// # Errors
-///
-/// Propagates non-recoverable structural errors (`DimensionMismatch`, `Capacity`, `InvalidModel`).
-struct CrossoverDriver<'a, 'b, 'c> {
+/// Converts an interior-point iterate into a vertex basis inside `state` using batched primal push
+/// (eliminating superbasic variables) and dual push (reducing nonbasic dual violations), reusing
+/// [`Basis`] and transactional basis pivoting.
+pub(crate) struct Crossover<'a, 'b, 'c> {
     ctx: SolveContext<'a>,
     state: &'b mut EngineState,
     ws: &'b mut SimplexWorkspace,
     control: &'b mut RunControl<'c>,
 }
 
-impl CrossoverDriver<'_, '_, '_> {
+impl Crossover<'_, '_, '_> {
+    /// Builds a fresh [`EngineState`] from `point` and runs batched primal and dual crossover
+    /// pushes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates non-recoverable structural errors (`DimensionMismatch`, `Capacity`,
+    /// `InvalidModel`).
+    pub(crate) fn from_barrier(
+        ctx: SolveContext<'_>,
+        point: &BarrierPoint,
+        ws: &mut SimplexWorkspace,
+        control: &mut RunControl<'_>,
+    ) -> Result<(EngineState, CrossoverOutcome), Error> {
+        let mut state = EngineState::logical(ctx.view, ctx.policy)?;
+        let outcome = Crossover {
+            ctx,
+            state: &mut state,
+            ws,
+            control,
+        }
+        .run(point)?;
+        Ok((state, outcome))
+    }
+}
+
+#[cfg(test)]
+impl<'a, 'b, 'c> Crossover<'a, 'b, 'c> {
+    pub(super) fn new(
+        ctx: SolveContext<'a>,
+        state: &'b mut EngineState,
+        ws: &'b mut SimplexWorkspace,
+        control: &'b mut RunControl<'c>,
+    ) -> Self {
+        Self {
+            ctx,
+            state,
+            ws,
+            control,
+        }
+    }
+}
+
+impl Crossover<'_, '_, '_> {
     fn run(&mut self, point: &BarrierPoint) -> Result<CrossoverOutcome, Error> {
         let lp = self.ctx.lp;
         let var_count = lp.var_count();
@@ -344,22 +366,6 @@ impl CrossoverDriver<'_, '_, '_> {
         }
         true
     }
-}
-
-pub(crate) fn crossover(
-    ctx: SolveContext<'_>,
-    point: &BarrierPoint,
-    state: &mut EngineState,
-    ws: &mut SimplexWorkspace,
-    control: &mut RunControl<'_>,
-) -> Result<CrossoverOutcome, Error> {
-    CrossoverDriver {
-        ctx,
-        state,
-        ws,
-        control,
-    }
-    .run(point)
 }
 
 /// Dimensionless scale-invariant complementarity variable-fixing pre-pass:

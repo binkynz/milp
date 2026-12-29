@@ -11,10 +11,11 @@ use milp_core::index::{IndexVec, Key};
 use milp_exact::dyadic::mul_pow2;
 
 use super::LpOutcome;
-mod basis;
+pub(super) mod basis;
 
-use self::basis::{solve_basis_farkas, solve_basis_optimal};
-pub(super) use self::basis::{solve_basis_unbounded, try_exact_dual_bound};
+use self::basis::{
+    solve_basis_farkas, solve_basis_optimal, solve_basis_unbounded, try_exact_dual_bound,
+};
 use crate::basis::{NonbasicStatus, Status};
 use crate::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
@@ -24,7 +25,7 @@ use crate::error::{Error, Stage};
 use crate::lp::{Col, Scaling, WorkingView};
 use crate::simplex::{EngineState, PhaseOutcome};
 
-/// Internal classification returned by [`certify_phase_outcome`].
+/// Internal classification returned by [`Certifier::certify`].
 pub(super) enum CertResolution {
     /// Terminal outcome ready to return directly to the caller.
     Done(LpOutcome),
@@ -36,36 +37,6 @@ pub(super) enum CertResolution {
     Breakdown(Stage),
     /// Fixed-width exact arithmetic overflowed without arbitrary-precision support.
     ExactOverflow,
-}
-
-/// Certifies `phase` against `view`, `scaling`, and `state`.
-/// # Errors
-/// Propagates non-recoverable structural errors (`Invariant`, `DimensionMismatch`, `Capacity`).
-pub(super) fn certify_phase_outcome(
-    view: WorkingView<'_>,
-    scaling: &Scaling,
-    state: &EngineState,
-    phase: PhaseOutcome,
-    control: &mut RunControl<'_>,
-) -> Result<CertResolution, Error> {
-    let certifier = Certifier {
-        view,
-        scaling,
-        state,
-    };
-    match phase {
-        PhaseOutcome::Solved(()) => certifier.certify_optimal(control),
-        PhaseOutcome::PrimalInfeasible { ray_hint } => {
-            certifier.certify_infeasible(ray_hint.as_deref(), control)
-        }
-        PhaseOutcome::DualInfeasible { ray_hint } => {
-            certifier.certify_unbounded(ray_hint.as_deref(), control)
-        }
-        PhaseOutcome::Stopped(kind) => Ok(CertResolution::Done(
-            certifier.build_stopped(kind, control)?,
-        )),
-        PhaseOutcome::Breakdown(brk_stage) => Ok(CertResolution::Breakdown(brk_stage)),
-    }
 }
 
 pub(super) fn reconstruct_vec<K: Key>(
@@ -95,13 +66,50 @@ pub(super) fn nonbasic_exact_value(bounds: Interval<Coeff>, status: Status) -> C
     }
 }
 
-struct Certifier<'a> {
+/// Exact certification runner converting uncertified simplex outcomes into proof certificates.
+pub(super) struct Certifier<'a> {
     view: WorkingView<'a>,
     scaling: &'a Scaling,
     state: &'a EngineState,
 }
 
-impl Certifier<'_> {
+impl<'a> Certifier<'a> {
+    /// Creates a certifier borrowed over `view`, `scaling`, and `state`.
+    #[must_use]
+    pub(super) const fn new(
+        view: WorkingView<'a>,
+        scaling: &'a Scaling,
+        state: &'a EngineState,
+    ) -> Self {
+        Self {
+            view,
+            scaling,
+            state,
+        }
+    }
+
+    /// Certifies `phase` against `self.view`, `self.scaling`, and `self.state`.
+    /// # Errors
+    /// Propagates non-recoverable structural errors (`Invariant`, `DimensionMismatch`, `Capacity`).
+    pub(super) fn certify(
+        &self,
+        phase: PhaseOutcome,
+        control: &mut RunControl<'_>,
+    ) -> Result<CertResolution, Error> {
+        match phase {
+            PhaseOutcome::Solved(()) => self.certify_optimal(control),
+            PhaseOutcome::PrimalInfeasible { ray_hint } => {
+                self.certify_infeasible(ray_hint.as_deref(), control)
+            }
+            PhaseOutcome::DualInfeasible { ray_hint } => {
+                self.certify_unbounded(ray_hint.as_deref(), control)
+            }
+            PhaseOutcome::Stopped(kind) => {
+                Ok(CertResolution::Done(self.build_stopped(kind, control)?))
+            }
+            PhaseOutcome::Breakdown(brk_stage) => Ok(CertResolution::Breakdown(brk_stage)),
+        }
+    }
     fn build_stopped(
         &self,
         kind: StopKind,

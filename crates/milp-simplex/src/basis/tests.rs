@@ -11,10 +11,9 @@ use milp_core::util::{f64_max, u32_to_usize};
 use proptest::prelude::*;
 
 use super::eta::EtaArena;
-use super::lu::{
-    Active, DegreeList, DenseLimits, DensePivot, DenseSink, DenseTrailingLu, FactorResult,
-    Factorization, LoadScratch, LuWork, RawLines,
-};
+use super::lu::active::{Active, DegreeList, LoadScratch};
+use super::lu::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu};
+use super::lu::{FactorResult, Factorization, LuWork, RawLines};
 
 fn factorize_basis(
     dim: usize,

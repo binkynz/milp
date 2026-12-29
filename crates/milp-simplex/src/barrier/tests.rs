@@ -11,9 +11,10 @@ use milp_core::util::f64_max;
 use milp_exact::dyadic::mul_pow2;
 
 use super::cholesky::{CholeskySolver, FactorCtx, FactorParams, FactorStatus};
+use super::ordering::cost::{estimate_ordering_cost, postorder_tree};
+use super::ordering::nd::compute_nd_ordering;
 use super::ordering::{
     Adjacency, DenseSplit, Ordering, compute_amd_ordering, compute_amf_ordering,
-    compute_nd_ordering, estimate_ordering_cost, postorder_tree, select_best_ordering,
 };
 use super::space::{HsdPoint, HsdResiduals, apply_normal_op};
 use super::standard::{StandardForm, StandardResult};
@@ -733,7 +734,7 @@ fn ordering_tournament_and_column_count_estimator_match_symbolic_and_beat_identi
     let amd = compute_amd_ordering(&adj, &mut ctrl).expect("amd");
     let amf = compute_amf_ordering(&adj, &mut ctrl).expect("amf");
     let nd = compute_nd_ordering(&adj, &mut ctrl).expect("nd");
-    let best = select_best_ordering(&adj, &mut ctrl).expect("tournament");
+    let best = Ordering::select_best(&adj, &mut ctrl).expect("tournament");
 
     let cost_id = estimate_ordering_cost(&adj, &id, &mut ctrl).expect("id");
     let cost_deg = estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("amd");

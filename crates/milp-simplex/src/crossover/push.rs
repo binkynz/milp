@@ -4,12 +4,11 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::{f64_max, f64_min};
 
-use super::{CrossoverDriver, CrossoverOutcome};
+use super::{Crossover, CrossoverOutcome};
 use crate::basis::{Basis, NonbasicStatus, RepairMode, Status};
 use crate::error::Error;
 use crate::lp::{Col, Position, ScaledRange};
-use crate::simplex::pricing::price_row_transpose;
-use crate::simplex::{PivotOutcome, PivotRequest, apply_pivot_tx};
+use crate::simplex::{PivotOutcome, PivotRequest, apply_pivot_tx, price_row_transpose};
 
 struct PushLeave {
     pos: Position,
@@ -29,7 +28,7 @@ struct PushPlan {
     target: PushTarget,
 }
 
-impl CrossoverDriver<'_, '_, '_> {
+impl Crossover<'_, '_, '_> {
     /// Pushes every `SuperBasic` column toward its nearest bound, pivoting out blocking basic
     /// variables (or fixed logicals immediately) via [`apply_pivot_tx`].
     pub(super) fn primal_push(&mut self) -> Result<Option<CrossoverOutcome>, Error> {

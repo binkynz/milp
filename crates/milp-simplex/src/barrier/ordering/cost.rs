@@ -255,44 +255,46 @@ fn has_budget_for_candidate(control: &RunControl<'_>, amd_work: u64, dim: usize)
     }
 }
 
-/// Runs the deterministic ordering tournament (AMD, AMF, and level-set Nested Dissection),
-/// selecting the candidate with minimum `(flop_count, l_nnz, candidate_rank)`.
-///
-/// # Errors
-///
-/// Returns [`Error::DimensionMismatch`] on malformed adjacency indices or [`Error::LimitReached`]
-/// when `control` stops.
-pub(crate) fn select_best_ordering(
-    adj: &Adjacency,
-    control: &mut RunControl<'_>,
-) -> Result<Ordering, Error> {
-    let dim = adj.dim();
-    if dim <= 2 {
-        return Ok(Ordering::identity(dim));
-    }
-
-    let start_work = control.clock().now().get();
-    let amd = compute_amd_ordering(adj, control)?;
-    let mut best_cost = estimate_ordering_cost(adj, &amd, control)?;
-    let mut best = amd;
-    let amd_work = control.clock().now().get().saturating_sub(start_work);
-
-    if has_budget_for_candidate(control, amd_work, dim) {
-        let amf = compute_amf_ordering(adj, control)?;
-        let cost = estimate_ordering_cost(adj, &amf, control)?;
-        if (cost.flop_count, cost.l_nnz) < (best_cost.flop_count, best_cost.l_nnz) {
-            best_cost = cost;
-            best = amf;
+impl Ordering {
+    /// Runs the deterministic ordering tournament (AMD, AMF, and level-set Nested Dissection),
+    /// selecting the candidate with minimum `(flop_count, l_nnz, candidate_rank)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] on malformed adjacency indices or
+    /// [`Error::LimitReached`] when `control` stops.
+    pub(crate) fn select_best(
+        adj: &Adjacency,
+        control: &mut RunControl<'_>,
+    ) -> Result<Self, Error> {
+        let dim = adj.dim();
+        if dim <= 2 {
+            return Ok(Self::identity(dim));
         }
-    }
 
-    if dim >= ND_MIN_DIM_FOR_TOURNAMENT && has_budget_for_candidate(control, amd_work, dim) {
-        let nd = compute_nd_ordering(adj, control)?;
-        let cost = estimate_ordering_cost(adj, &nd, control)?;
-        if (cost.flop_count, cost.l_nnz) < (best_cost.flop_count, best_cost.l_nnz) {
-            best = nd;
+        let start_work = control.clock().now().get();
+        let amd = compute_amd_ordering(adj, control)?;
+        let mut best_cost = estimate_ordering_cost(adj, &amd, control)?;
+        let mut best = amd;
+        let amd_work = control.clock().now().get().saturating_sub(start_work);
+
+        if has_budget_for_candidate(control, amd_work, dim) {
+            let amf = compute_amf_ordering(adj, control)?;
+            let cost = estimate_ordering_cost(adj, &amf, control)?;
+            if (cost.flop_count, cost.l_nnz) < (best_cost.flop_count, best_cost.l_nnz) {
+                best_cost = cost;
+                best = amf;
+            }
         }
-    }
 
-    Ok(best)
+        if dim >= ND_MIN_DIM_FOR_TOURNAMENT && has_budget_for_candidate(control, amd_work, dim) {
+            let nd = compute_nd_ordering(adj, control)?;
+            let cost = estimate_ordering_cost(adj, &nd, control)?;
+            if (cost.flop_count, cost.l_nnz) < (best_cost.flop_count, best_cost.l_nnz) {
+                best = nd;
+            }
+        }
+
+        Ok(best)
+    }
 }

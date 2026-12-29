@@ -21,12 +21,20 @@ use super::CertValue;
 use crate::error::{Error, Stage};
 use crate::lp::{Col, ColumnKind, WorkingView};
 
-struct BasisMatrix {
+/// Extracted sparse `i64` basis matrix supporting exact primal, transpose, paired, and Farkas
+/// linear solves.
+pub(crate) struct BasisMatrix {
     rows: Vec<Vec<(usize, i64)>>,
 }
 
 impl BasisMatrix {
-    fn extract(view: WorkingView<'_>, basis: &[Col]) -> Result<Self, Error> {
+    /// Extracts the sparse basis matrix corresponding to `basis` from `view`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `basis` length does not match `view` row count or
+    /// any column index is invalid.
+    pub(crate) fn extract(view: WorkingView<'_>, basis: &[Col]) -> Result<Self, Error> {
         let model = view.model();
         let (dim, var_count) = (model.row_count(), model.var_count());
         if basis.len() != dim || dim == 0 {
@@ -178,119 +186,111 @@ impl BasisMatrix {
             unscale_solution(&solved.solution.dual, &d_denom)?,
         ))
     }
-}
-
-/// Solves `B x = rhs` exactly against `view` and `basis`.
-/// # Errors
-/// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
-/// [`Error::LimitReached`].
-pub(crate) fn solve_basis_exact(
-    view: WorkingView<'_>,
-    basis: &[Col],
-    rhs: &[CertValue],
-    control: &mut RunControl<'_>,
-) -> Result<Vec<CertValue>, Error> {
-    let mat = BasisMatrix::extract(view, basis)?;
-    if rhs.len() != mat.dim() {
-        return Err(Error::DimensionMismatch);
+    /// Solves `B x = rhs` exactly.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
+    /// [`Error::LimitReached`].
+    pub(crate) fn solve_primal(
+        &self,
+        rhs: &[CertValue],
+        control: &mut RunControl<'_>,
+    ) -> Result<Vec<CertValue>, Error> {
+        if rhs.len() != self.dim() {
+            return Err(Error::DimensionMismatch);
+        }
+        control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
+        self.solve(rhs, control)
     }
-    control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
-    mat.solve(rhs, control)
-}
 
-/// Solves `B^T y = rhs` exactly against `view` and `basis`.
-/// # Errors
-/// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
-/// [`Error::LimitReached`].
-pub(crate) fn solve_basis_transpose_exact(
-    view: WorkingView<'_>,
-    basis: &[Col],
-    rhs: &[CertValue],
-    control: &mut RunControl<'_>,
-) -> Result<Vec<CertValue>, Error> {
-    let mat = BasisMatrix::extract(view, basis)?.transpose()?;
-    if rhs.len() != mat.dim() {
-        return Err(Error::DimensionMismatch);
+    /// Solves `B^T y = rhs` exactly.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
+    /// [`Error::LimitReached`].
+    pub(crate) fn solve_transpose(
+        &self,
+        rhs: &[CertValue],
+        control: &mut RunControl<'_>,
+    ) -> Result<Vec<CertValue>, Error> {
+        if rhs.len() != self.dim() {
+            return Err(Error::DimensionMismatch);
+        }
+        let mat_t = self.transpose()?;
+        control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
+        mat_t.solve(rhs, control)
     }
-    control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
-    mat.solve(rhs, control)
-}
 
-/// Solves both `B x = primal_rhs` and `B^T y = dual_rhs` exactly, sharing one modular
-/// factorization under `feature = "bigint"`.
-/// # Errors
-/// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
-/// [`Error::LimitReached`].
-pub(crate) fn solve_basis_pair(
-    view: WorkingView<'_>,
-    basis: &[Col],
-    primal_rhs: &[CertValue],
-    dual_rhs: &[CertValue],
-    control: &mut RunControl<'_>,
-) -> Result<(Vec<CertValue>, Vec<CertValue>), Error> {
-    let mat = BasisMatrix::extract(view, basis)?;
-    let dim = mat.dim();
-    if primal_rhs.len() != dim || dual_rhs.len() != dim {
-        return Err(Error::DimensionMismatch);
-    }
-    control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
-    if let (Some(p), Some(d)) = (
-        CertValue::narrow_slice(primal_rhs),
-        CertValue::narrow_slice(dual_rhs),
-    ) {
-        match mat.solve_elim_value(&p, control) {
-            Ok(x) => match mat.transpose()?.solve_elim_value(&d, control) {
-                Ok(y) => {
-                    return Ok((
-                        x.into_iter().map(CertValue::from_value).collect(),
-                        y.into_iter().map(CertValue::from_value).collect(),
-                    ));
-                }
+    /// Solves both `B x = primal_rhs` and `B^T y = dual_rhs` exactly, sharing one modular
+    /// factorization under `feature = "bigint"`.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
+    /// [`Error::LimitReached`].
+    pub(crate) fn solve_pair(
+        &self,
+        primal_rhs: &[CertValue],
+        dual_rhs: &[CertValue],
+        control: &mut RunControl<'_>,
+    ) -> Result<(Vec<CertValue>, Vec<CertValue>), Error> {
+        let dim = self.dim();
+        if primal_rhs.len() != dim || dual_rhs.len() != dim {
+            return Err(Error::DimensionMismatch);
+        }
+        control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
+        if let (Some(p), Some(d)) = (
+            CertValue::narrow_slice(primal_rhs),
+            CertValue::narrow_slice(dual_rhs),
+        ) {
+            match self.solve_elim_value(&p, control) {
+                Ok(x) => match self.transpose()?.solve_elim_value(&d, control) {
+                    Ok(y) => {
+                        return Ok((
+                            x.into_iter().map(CertValue::from_value).collect(),
+                            y.into_iter().map(CertValue::from_value).collect(),
+                        ));
+                    }
+                    Err(Error::ExactOverflow) => {}
+                    Err(err) => return Err(err),
+                },
                 Err(Error::ExactOverflow) => {}
                 Err(err) => return Err(err),
-            },
-            Err(Error::ExactOverflow) => {}
-            Err(err) => return Err(err),
+            }
+        }
+        #[cfg(feature = "bigint")]
+        {
+            self.solve_pair_bigint(primal_rhs, dual_rhs, control)
+        }
+        #[cfg(not(feature = "bigint"))]
+        {
+            Err(Error::ExactOverflow)
         }
     }
-    #[cfg(feature = "bigint")]
-    {
-        mat.solve_pair_bigint(primal_rhs, dual_rhs, control)
-    }
-    #[cfg(not(feature = "bigint"))]
-    {
-        Err(Error::ExactOverflow)
-    }
-}
 
-/// Solves `B^T y = rhs` and returns all nonzero `(LpRow, CertValue)` entries suitable for
-/// [`super::FarkasCertificate::verify`].
-/// # Errors
-/// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
-/// [`Error::LimitReached`].
-pub(crate) fn solve_farkas_basis(
-    view: WorkingView<'_>,
-    basis: &[Col],
-    rhs: &[CertValue],
-    control: &mut RunControl<'_>,
-) -> Result<Vec<(LpRow, CertValue)>, Error> {
-    let mat = BasisMatrix::extract(view, basis)?;
-    if rhs.len() != mat.dim() {
-        return Err(Error::DimensionMismatch);
+    /// Solves `B^T y = rhs` and returns all nonzero `(LpRow, CertValue)` entries suitable for
+    /// [`super::FarkasCertificate::verify`].
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
+    /// [`Error::LimitReached`].
+    pub(crate) fn solve_farkas(
+        &self,
+        rhs: &[CertValue],
+        control: &mut RunControl<'_>,
+    ) -> Result<Vec<(LpRow, CertValue)>, Error> {
+        if rhs.len() != self.dim() {
+            return Err(Error::DimensionMismatch);
+        }
+        let mat_t = self.transpose()?;
+        control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
+        mat_t
+            .solve(rhs, control)?
+            .into_iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_zero())
+            .map(|(i, v)| {
+                u32::try_from(i)
+                    .map(|r| (LpRow::new(r), v))
+                    .map_err(|_| Error::DimensionMismatch)
+            })
+            .collect()
     }
-    let mat_t = mat.transpose()?;
-    control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
-    mat_t
-        .solve(rhs, control)?
-        .into_iter()
-        .enumerate()
-        .filter(|(_, v)| !v.is_zero())
-        .map(|(i, v)| {
-            u32::try_from(i)
-                .map(|r| (LpRow::new(r), v))
-                .map_err(|_| Error::DimensionMismatch)
-        })
-        .collect()
 }
 
 #[cfg(feature = "bigint")]

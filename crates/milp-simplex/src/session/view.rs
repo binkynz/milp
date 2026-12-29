@@ -10,8 +10,7 @@ use milp_exact::dyadic::mul_pow2;
 
 use crate::basis::{Basis, BasisSnapshot, SolveScratch, Status};
 use crate::cert::{
-    CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate,
-    solve_basis_transpose_exact,
+    BasisMatrix, CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate,
 };
 use crate::error::Error;
 use crate::lp::{Col, ColumnKind, Position, ScaledLp, SharedLpCore, TrailMark, WorkingView};
@@ -348,12 +347,8 @@ impl TableauView<'_> {
         let mut rhs = vec![CertValue::from_i64(0); dim];
         *rhs.get_mut(pos.index()).ok_or(Error::DimensionMismatch)? = CertValue::from_i64(1);
         let view = WorkingView::from_model(model);
-        let y = solve_basis_transpose_exact(
-            view,
-            self.state.basis.partition().basic_cols().as_slice(),
-            &rhs,
-            control,
-        )?;
+        let y = BasisMatrix::extract(view, self.state.basis.partition().basic_cols().as_slice())?
+            .solve_transpose(&rhs, control)?;
         let mut row_entries = Vec::new();
         for (col, &status) in self.state.basis.partition().col_status().iter() {
             if status.is_basic() {

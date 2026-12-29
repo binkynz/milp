@@ -4,12 +4,11 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::f64_max;
 
-use super::{BOUND_PUSH_REL, CrossoverDriver, CrossoverOutcome};
+use super::{BOUND_PUSH_REL, Crossover, CrossoverOutcome};
 use crate::basis::{Basis, NonbasicStatus, RepairMode, Status};
 use crate::error::Error;
 use crate::lp::{Col, ColumnKind, Position, ScaledRange};
-use crate::simplex::pricing::price_row_transpose;
-use crate::simplex::{PivotOutcome, PivotRequest, apply_pivot_tx};
+use crate::simplex::{PivotOutcome, PivotRequest, apply_pivot_tx, price_row_transpose};
 
 const DUAL_PUSH_REL: f64 = 1e-5;
 const MAX_DUAL_PUSH_PASSES: usize = 2;
@@ -36,7 +35,7 @@ impl LeaveCandidate {
     }
 }
 
-impl CrossoverDriver<'_, '_, '_> {
+impl Crossover<'_, '_, '_> {
     /// Swaps basic fixed logical rows out of the basis against nonbasic structural columns.
     pub(super) fn swap_fixed_logicals(&mut self) -> Result<Option<CrossoverOutcome>, Error> {
         let lp = self.ctx.lp;

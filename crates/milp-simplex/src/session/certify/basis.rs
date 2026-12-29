@@ -10,8 +10,8 @@ use milp_exact::dyadic::mul_pow2;
 use super::{nonbasic_exact_value, reconstruct_vec};
 use crate::basis::{NonbasicStatus, Partition, Status};
 use crate::cert::{
-    CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
-    solve_basis_exact, solve_basis_pair, solve_farkas_basis,
+    BasisMatrix, CertValue, FarkasCertificate, OptimalityCertificate, ReconMode,
+    UnboundedRayCertificate,
 };
 use crate::error::Error;
 use crate::lp::{Col, ColumnKind, Scaling, WorkingView};
@@ -87,9 +87,7 @@ pub(super) fn solve_basis_optimal(
         dual_rhs,
         mut primal,
     } = assemble_basis_rhs(view, partition)?;
-    let (x_b, y_vec) = solve_basis_pair(
-        view,
-        partition.basic_cols().as_slice(),
+    let (x_b, y_vec) = BasisMatrix::extract(view, partition.basic_cols().as_slice())?.solve_pair(
         &primal_rhs,
         &dual_rhs,
         control,
@@ -147,10 +145,11 @@ pub(super) fn solve_basis_farkas(
         }
     }
     cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mat = BasisMatrix::extract(view, partition.basic_cols().as_slice())?;
     for (_, pos, sign) in cands.into_iter().take(MAX_FARKAS_BASIS_CANDIDATES) {
         let mut rhs = vec![CertValue::ZERO; row_count];
         *rhs.get_mut(pos.index()).ok_or(Error::DimensionMismatch)? = CertValue::from_i64(sign);
-        let ray = solve_farkas_basis(view, partition.basic_cols().as_slice(), &rhs, control)?;
+        let ray = mat.solve_farkas(&rhs, control)?;
         match FarkasCertificate::verify(view, ray) {
             Ok(cert) => return Ok(Some(cert)),
             Err(Error::InvalidCertificate(_)) => {}
@@ -172,12 +171,8 @@ pub(crate) fn solve_basis_unbounded(
         dual_rhs: _,
         primal: mut base_point,
     } = assemble_basis_rhs(view, partition)?;
-    let x_b = solve_basis_exact(
-        view,
-        partition.basic_cols().as_slice(),
-        &primal_rhs,
-        control,
-    )?;
+    let mat = BasisMatrix::extract(view, partition.basic_cols().as_slice())?;
+    let x_b = mat.solve_primal(&primal_rhs, control)?;
     for ((_, &col), val) in partition.basic_cols().iter().zip(x_b) {
         if let Some(ColumnKind::Structural(lp_col)) = col.classify(var_count, row_count) {
             *base_point.get_mut(lp_col).ok_or(Error::DimensionMismatch)? = val;
@@ -210,7 +205,7 @@ pub(crate) fn solve_basis_unbounded(
             let signed = if sign > 0 { -coeff.get() } else { coeff.get() };
             *slot = CertValue::from_i64(signed);
         }
-        let d_b = solve_basis_exact(view, partition.basic_cols().as_slice(), &rhs, control)?;
+        let d_b = mat.solve_primal(&rhs, control)?;
         let mut ray = Vec::with_capacity(d_b.len().saturating_add(1));
         ray.push((enter_col, CertValue::from_i64(sign)));
         for ((_, &col), val) in partition.basic_cols().iter().zip(d_b) {
@@ -270,10 +265,11 @@ fn probe_logical_unbounded(
             probes.push((row, sign));
         }
     }
+    let mat = BasisMatrix::extract(view, partition.basic_cols().as_slice())?;
     for (row, sign) in probes.into_iter().take(MAX_UNBOUNDED_BASIS_CANDIDATES) {
         let mut rhs = vec![CertValue::ZERO; row_count];
         *rhs.get_mut(row.index()).ok_or(Error::DimensionMismatch)? = CertValue::from_i64(sign);
-        let d_b = solve_basis_exact(view, partition.basic_cols().as_slice(), &rhs, control)?;
+        let d_b = mat.solve_primal(&rhs, control)?;
         let mut ray = Vec::with_capacity(d_b.len());
         for ((_, &col), val) in partition.basic_cols().iter().zip(d_b) {
             if !val.is_zero()
@@ -323,12 +319,8 @@ pub(crate) fn try_exact_dual_bound(
         Err(err) => return Err(err),
     };
     let sparse_y = control.with_unbounded_iters(|sub_ctrl| {
-        solve_farkas_basis(
-            view,
-            state.basis.partition().basic_cols().as_slice(),
-            &rhs.dual_rhs,
-            sub_ctrl,
-        )
+        BasisMatrix::extract(view, state.basis.partition().basic_cols().as_slice())?
+            .solve_farkas(&rhs.dual_rhs, sub_ctrl)
     });
     let sparse_y = match sparse_y {
         Ok(y) => y,

@@ -17,9 +17,9 @@ use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::exec::Execution;
 
 use self::active_problem::ActiveProblem;
-use self::certify::{CertResolution, certify_phase_outcome};
+use self::certify::{CertResolution, Certifier};
 use self::concurrent::{LpProfile, SimplexEngine, SolvePlan};
-use self::recovery::{ProblemFrame, RecoveryRunner, RecoveryStart, RecoveryTrigger, run_engine};
+use self::recovery::{ProblemFrame, RecoveryRunner, RecoveryStart, RecoveryTrigger};
 use self::view::sense_oriented_dual_bound;
 pub use self::view::{
     LpOutcome, LpRowSource, LpStats, ProbeBound, ProbeCheckpoint, ProbeScratch, TableauView,
@@ -27,7 +27,7 @@ pub use self::view::{
 use self::warm::WarmEngine;
 use crate::barrier::{BarrierOutcome, solve_barrier};
 use crate::basis::BasisSnapshot;
-use crate::crossover::{CrossoverCleanup, CrossoverOutcome, crossover_from_barrier};
+use crate::crossover::{Crossover, CrossoverCleanup, CrossoverOutcome};
 use crate::error::{Error, Stage};
 use crate::lp::{Model, TrailMark, WorkingView};
 use crate::policy::{EngineKind, Policy, PresolveMode};
@@ -363,7 +363,7 @@ impl Session {
         let ctx = SolveContext::new(self.problem.active_lp(), view, &self.policy)
             .with_cost_exp(core.scaling().cost_exp());
         let phase = self.warm.run_dual(ctx, &mut scratch.ws, control)?;
-        match certify_phase_outcome(view, core.scaling(), self.warm.engine(), phase, control)? {
+        match Certifier::new(view, core.scaling(), self.warm.engine()).certify(phase, control)? {
             CertResolution::Done(out) => Ok(out),
             CertResolution::DualInfeasibleUncertified => Ok(LpOutcome::DualInfeasible),
             CertResolution::OptimalCertFailed => match control.stop_reason() {
@@ -487,12 +487,12 @@ impl Session {
         );
         let ctx = SolveContext::new(self.problem.active_lp(), view, &self.policy)
             .with_cost_exp(core.scaling().cost_exp());
-        let phase = run_engine(engine, ctx, &mut self.warm, &mut self.ws, control)?;
+        let phase = self.warm.run(engine, ctx, &mut self.ws, control)?;
         let frame = ProblemFrame {
             ctx,
             scaling: core.scaling(),
         };
-        match certify_phase_outcome(view, core.scaling(), self.warm.engine(), phase, control)? {
+        match Certifier::new(view, core.scaling(), self.warm.engine()).certify(phase, control)? {
             CertResolution::Done(outcome) => Ok(outcome),
             CertResolution::ExactOverflow => Err(Error::ExactOverflow),
             CertResolution::OptimalCertFailed => {
@@ -522,7 +522,7 @@ impl Session {
         }
     }
 
-    /// Runs `solve_barrier -> crossover -> cleanup simplex -> certify_phase_outcome`, falling back
+    /// Runs `solve_barrier -> crossover -> cleanup simplex -> Certifier::certify`, falling back
     /// cleanly to dual simplex on breakdown or uncertified outcomes.
     fn solve_with_barrier(&mut self, control: &mut RunControl<'_>) -> Result<LpOutcome, Error> {
         let barrier_outcome = solve_barrier(self.problem.active_lp(), &self.policy, control)?;
@@ -537,7 +537,7 @@ impl Session {
                 );
                 let ctx = SolveContext::new(self.problem.active_lp(), view, &self.policy)
                     .with_cost_exp(core.scaling().cost_exp());
-                let (state, xover) = crossover_from_barrier(ctx, &point, &mut self.ws, control)?;
+                let (state, xover) = Crossover::from_barrier(ctx, &point, &mut self.ws, control)?;
                 match xover {
                     CrossoverOutcome::Ready(cleanup) => {
                         self.warm.install_engine(state);
@@ -575,7 +575,7 @@ impl Session {
             ext_bounds.as_ref(),
             self.problem.obj_override(),
         );
-        match certify_phase_outcome(view, core.scaling(), self.warm.engine(), phase, control)? {
+        match Certifier::new(view, core.scaling(), self.warm.engine()).certify(phase, control)? {
             CertResolution::Done(outcome) => Ok(outcome),
             CertResolution::ExactOverflow => Err(Error::ExactOverflow),
             CertResolution::OptimalCertFailed

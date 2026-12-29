@@ -5,7 +5,7 @@ use milp_core::domain::BoundSide;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
-use super::primal::PrimalPhase;
+use super::primal::phase::PrimalPhase;
 use super::schedule::PricingRule;
 use crate::error::{Error, Stage};
 use crate::lp::{Col, Position};

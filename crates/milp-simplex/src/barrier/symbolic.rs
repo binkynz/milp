@@ -5,7 +5,7 @@
 use milp_core::clock::{CounterFamily, Ops, RunControl};
 use milp_core::util::usize_to_u64;
 
-use super::ordering::{Adjacency, DenseSplit, Ordering, select_best_ordering};
+use super::ordering::{Adjacency, DenseSplit, Ordering};
 use super::standard::StandardForm;
 use super::supernode::SupernodePattern;
 use crate::error::{Error, FACTOR_BLOCK_FLOPS};
@@ -101,7 +101,7 @@ impl SymbolicFactor {
         control: &mut RunControl<'_>,
     ) -> Result<Self, Error> {
         let adj = build_adjacency_graph(std_lp, &dense, control)?;
-        let ordering = select_best_ordering(&adj, control)?;
+        let ordering = Ordering::select_best(&adj, control)?;
         Self::from_ordering(std_lp, ordering, dense, control)
     }
 
