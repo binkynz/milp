@@ -27,7 +27,7 @@ milp-format        milp-simplex   (exact-certified LP engine & certs)         [i
 Supporting unpublished crates and standalone sub-projects:
 
 - `dev/milp-testkit` — shared IEEE-754 edge alphabets and deterministic multi-scale LP generators (dev-only) [implemented].
-- `dev/milp-bench` — benchmark harness CLI [planned skeleton].
+- `dev/milp-bench` — deterministic benchmark, verification, and regression harness CLI [implemented].
 - `fuzz/` — independent `cargo-fuzz` workspace targeting MPS parsing/scaling and VIPR checking.
 - `tools/dylint/` — 11 general, `dylint.toml`-driven Dylint lints enforcing architectural and invariant rules.
 - `examples/wasm/` — browser/WebAssembly demo targeting `wasm32-unknown-unknown` [skeleton].

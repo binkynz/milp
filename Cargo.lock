@@ -423,11 +423,14 @@ name = "milp-bench"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "flate2",
  "milp",
  "milp-core",
+ "milp-exact",
  "milp-format",
  "milp-simplex",
- "thiserror",
+ "num-bigint",
+ "sha2",
 ]
 
 [[package]]

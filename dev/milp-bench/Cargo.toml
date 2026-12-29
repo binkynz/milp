@@ -6,15 +6,26 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Internal benchmark and regression harness for the milp workspace"
+description = "Internal deterministic benchmark and regression harness for the milp workspace"
+
+[lib]
+name = "milp_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "milp-bench"
+path = "src/main.rs"
 
 [dependencies]
+milp-exact = { workspace = true, features = ["bigint"] }
 milp-core = { workspace = true, features = ["threads"] }
-milp-format = { workspace = true, features = ["fs", "mps", "vipr"] }
+milp-format = { workspace = true, features = ["fs", "mps"] }
 milp-simplex = { workspace = true, features = ["threads", "bigint"] }
 milp = { workspace = true, features = ["threads"] }
 clap = { workspace = true }
-thiserror = { workspace = true }
+flate2 = { workspace = true }
+num-bigint = { workspace = true }
+sha2 = { workspace = true }
 
 [lints]
 workspace = true
