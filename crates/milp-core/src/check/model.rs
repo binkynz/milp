@@ -7,8 +7,8 @@ use milp_exact::Rational;
 use super::Error;
 use crate::coord::{OrigCol, OrigRow};
 use crate::domain::{BoundSide, Endpoint, Interval, ObjSense, VarKind};
-use crate::problem::Problem;
-use crate::raw::RawProblem;
+use crate::problem::{Constraint, Problem};
+use crate::raw::{RawProblem, RawRow};
 
 /// Model that a point or certificate is checked against.
 #[derive(Clone, Copy, Debug)]
@@ -117,27 +117,11 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Iterates over the rows in order.
-    pub(super) fn rows(self) -> Box<dyn Iterator<Item = Line<'a>> + 'a> {
+    /// Iterates over the rows in order without heap-allocating a trait object.
+    pub(super) fn rows(self) -> RowsIter<'a> {
         match self {
-            Model::Raw(raw) => Box::new(raw.rows.iter().map(|(id, row)| {
-                let (lower, upper) = row.constraint.sides();
-                Line {
-                    row: id,
-                    terms: Model::borrowed(&row.terms),
-                    lower: lower.map(Cow::Borrowed),
-                    upper: upper.map(Cow::Borrowed),
-                }
-            })),
-            Model::Grid(problem) => Box::new(problem.rows().iter().map(|(id, row)| {
-                let (lower, upper) = row.kind.sides();
-                Line {
-                    row: id,
-                    terms: Model::widened(&row.terms),
-                    lower: lower.map(|v| Cow::Owned(Rational::from(v))),
-                    upper: upper.map(|v| Cow::Owned(Rational::from(v))),
-                }
-            })),
+            Model::Raw(raw) => RowsIter::Raw(raw.rows.as_slice().iter(), 0),
+            Model::Grid(problem) => RowsIter::Grid(problem.rows().as_slice().iter(), 0),
         }
     }
 
@@ -153,6 +137,45 @@ impl<'a> Model<'a> {
                 offset: &objective.offset,
                 terms: Model::widened(&objective.terms),
             }),
+        }
+    }
+}
+
+/// Static iterator over raw or grid constraint rows.
+pub(super) enum RowsIter<'a> {
+    Raw(std::slice::Iter<'a, RawRow>, u32),
+    Grid(std::slice::Iter<'a, Constraint>, u32),
+}
+
+impl<'a> Iterator for RowsIter<'a> {
+    type Item = Line<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            RowsIter::Raw(iter, next_id) => {
+                let row = iter.next()?;
+                let id = OrigRow::new(*next_id);
+                *next_id = next_id.saturating_add(1);
+                let (lower, upper) = row.constraint.sides();
+                Some(Line {
+                    row: id,
+                    terms: Model::borrowed(&row.terms),
+                    lower: lower.map(Cow::Borrowed),
+                    upper: upper.map(Cow::Borrowed),
+                })
+            }
+            RowsIter::Grid(iter, next_id) => {
+                let row = iter.next()?;
+                let id = OrigRow::new(*next_id);
+                *next_id = next_id.saturating_add(1);
+                let (lower, upper) = row.kind.sides();
+                Some(Line {
+                    row: id,
+                    terms: Model::widened(&row.terms),
+                    lower: lower.map(|v| Cow::Owned(Rational::from(v))),
+                    upper: upper.map(|v| Cow::Owned(Rational::from(v))),
+                })
+            }
         }
     }
 }

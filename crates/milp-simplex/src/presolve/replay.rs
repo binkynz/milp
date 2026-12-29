@@ -12,7 +12,7 @@ use super::replay_ext::{
     split_parallel_col_exact,
 };
 use super::{Postsolve, RawFarkas, RawRay, RawSolution};
-use crate::cert::{CertScalar, CertValue};
+use crate::cert::{CertScalar, CertValue, value};
 use crate::types::{Coeff, Error, LpCol, LpRow};
 
 #[derive(Clone, Copy)]
@@ -317,7 +317,7 @@ pub(super) fn map_cert_vec<K: Key, S: CertScalar>(
 
 impl Postsolve {
     pub(super) fn postsolve_terminal_solution(&self) -> Result<RawSolution, Error> {
-        CertValue::escalate(
+        value::escalate(
             || Ok(Some(self.terminal_solution_with::<Value>())),
             #[cfg(feature = "bigint")]
             || self.terminal_solution_with::<Rational>(),
@@ -336,7 +336,7 @@ impl Postsolve {
         &self,
         orig_ray: &[(LpRow, i64)],
     ) -> Result<RawFarkas, Error> {
-        CertValue::escalate(
+        value::escalate(
             || Ok(Some(self.terminal_farkas_with::<Value>(orig_ray))),
             #[cfg(feature = "bigint")]
             || self.terminal_farkas_with::<Rational>(orig_ray),
@@ -367,7 +367,7 @@ impl Postsolve {
         col: LpCol,
         dir: i64,
     ) -> Result<RawRay, Error> {
-        CertValue::escalate(
+        value::escalate(
             || {
                 Ok(Some(
                     self.terminal_unbounded_with::<Value>(orig_base, col, dir),

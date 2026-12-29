@@ -751,3 +751,42 @@ proptest! {
         prop_assert!((1.0..=5.0).contains(&roi));
     }
 }
+
+#[test]
+fn coeff_key_range_macros_and_total_eq_slice() {
+    use milp_core::domain::{Coeff, MinIntError};
+    use milp_core::index::{Key, KeyRange};
+    use milp_core::units::{ge_one_f64, open_unit_f64, positive_finite_f64};
+    use milp_core::util::total_eq_slice;
+
+    assert_eq!(Coeff::new(i64::MIN), Err(MinIntError));
+    assert_eq!(Coeff::from_non_min(i64::MIN), None);
+    assert_eq!(Coeff::from_i128(i128::from(i64::MIN)), None);
+    let c = Coeff::new(-7).expect("non-min");
+    assert_eq!((-c).get(), 7);
+    assert_eq!(c.abs(), 7);
+    assert_eq!(
+        Coeff::from_interval(Interval::point(-5)).map(|i| *i.lower()),
+        Ok(Endpoint::Finite(Coeff::new(-5).unwrap()))
+    );
+
+    let range: Vec<LpCol> = LpCol::range(4).collect();
+    assert_eq!(
+        range,
+        vec![LpCol::new(0), LpCol::new(1), LpCol::new(2), LpCol::new(3)]
+    );
+    let rev: Vec<LpRow> = KeyRange::new(1, 4).rev().collect();
+    assert_eq!(rev, vec![LpRow::new(3), LpRow::new(2), LpRow::new(1)]);
+    assert_eq!(KeyRange::<LpCol>::new(5, 2).len(), 0);
+
+    assert!(open_unit_f64!(0.25).get().total_cmp(&0.25).is_eq());
+    assert!(positive_finite_f64!(1e-6).get().total_cmp(&1e-6).is_eq());
+    assert!(ge_one_f64!(1.0).get().total_cmp(&1.0).is_eq());
+
+    assert!(total_eq_slice(
+        &[1.0, f64::NAN, -0.0],
+        &[1.0, f64::NAN, -0.0]
+    ));
+    assert!(!total_eq_slice(&[-0.0], &[0.0]));
+    assert!(!total_eq_slice(&[1.0], &[1.0, 2.0]));
+}

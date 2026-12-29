@@ -2,6 +2,7 @@
 
 use milp_core::index::IndexVec;
 use milp_core::sparse::Scattered;
+use milp_core::util::total_eq_slice;
 use milp_exact::dyadic::mul_pow2;
 
 use crate::basis::{BasisSnapshot, SolveScratch, Status};
@@ -87,14 +88,7 @@ impl LpOutcome {
 fn eq_opt_primal(a: Option<&IndexVec<LpCol, f64>>, b: Option<&IndexVec<LpCol, f64>>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(va), Some(vb)) => {
-            va.len() == vb.len()
-                && va
-                    .as_slice()
-                    .iter()
-                    .zip(vb.as_slice())
-                    .all(|(xa, xb)| xa.total_cmp(xb).is_eq())
-        }
+        (Some(va), Some(vb)) => total_eq_slice(va.as_slice(), vb.as_slice()),
         (Some(_), None) | (None, Some(_)) => false,
     }
 }

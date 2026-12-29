@@ -13,7 +13,7 @@ use milp_core::sparse::Lines;
 
 #[cfg(feature = "bigint")]
 use crate::types::BoundError;
-use crate::types::{Coeff, Error, LpCol, LpRow, ModelError};
+use crate::types::{Coeff, Error, LpCol, LpRow, ModelError, parse_coeff, parse_interval};
 
 /// Validates, sorts by column, rejects duplicates (including zero-coeff duplicates), and drops zeros.
 pub(super) fn normalize_coeff_row_entries(
@@ -45,7 +45,7 @@ pub(super) fn normalize_row_entries(
 ) -> Result<Vec<(LpCol, Coeff)>, Error> {
     let mut converted = Vec::with_capacity(entries.len());
     for &(col, coeff) in entries {
-        converted.push((col, Coeff::new(coeff)?));
+        converted.push((col, parse_coeff(coeff)?));
     }
     normalize_coeff_row_entries(var_count, &converted)
 }
@@ -93,7 +93,7 @@ impl Model {
         builder.set_obj_offset(offset)?;
         let mut costs = BTreeMap::new();
         for &(col, coeff) in &objective.terms {
-            let _ = Coeff::new(coeff)?;
+            let _ = parse_coeff(coeff)?;
             if costs.insert(col, coeff).is_some() {
                 return Err(Error::InvalidModel(ModelError::DuplicateObjEntry));
             }
@@ -255,7 +255,7 @@ impl ModelBuilder {
     /// # Errors
     /// Returns [`Error::InvalidModel`] when `offset` is rejected by [`Coeff::new`].
     pub fn set_obj_offset(&mut self, offset: i64) -> Result<(), Error> {
-        self.set_obj_offset_coeff(Coeff::new(offset)?);
+        self.set_obj_offset_coeff(parse_coeff(offset)?);
         Ok(())
     }
     /// Sets the validated constant objective offset directly without `i64` round-trip.
@@ -277,7 +277,7 @@ impl ModelBuilder {
     /// # Errors
     /// Returns [`Error::InvalidBound`], [`Error::InvalidModel`], or [`Error::Capacity`].
     pub fn add_var(&mut self, bounds: Interval<i64>, obj: i64) -> Result<LpCol, Error> {
-        self.add_var_coeff(Coeff::from_interval(bounds)?, Coeff::new(obj)?)
+        self.add_var_coeff(parse_interval(bounds)?, parse_coeff(obj)?)
     }
 
     /// Adds a structural variable using pre-validated [`Coeff`] bounds and objective.
@@ -297,7 +297,7 @@ impl ModelBuilder {
     /// # Errors
     /// Returns [`Error::InvalidBound`] or [`Error::Capacity`].
     pub fn add_row(&mut self, bounds: Interval<i64>) -> Result<LpRow, Error> {
-        self.add_row_coeff(Coeff::from_interval(bounds)?)
+        self.add_row_coeff(parse_interval(bounds)?)
     }
 
     /// Adds a constraint row using pre-validated [`Coeff`] bounds.
@@ -313,7 +313,7 @@ impl ModelBuilder {
         if row.index() >= self.row_bounds.len() || col.index() >= self.var_bounds.len() {
             return Err(Error::DimensionMismatch);
         }
-        let coeff = Coeff::new(coeff)?;
+        let coeff = parse_coeff(coeff)?;
         if !coeff.is_zero() {
             self.entries.push((row, col, coeff));
         }
@@ -329,7 +329,7 @@ impl ModelBuilder {
         bounds: Interval<i64>,
         entries: &[(LpCol, i64)],
     ) -> Result<LpRow, Error> {
-        let bounds = Coeff::from_interval(bounds)?;
+        let bounds = parse_interval(bounds)?;
         let norm = normalize_row_entries(self.var_bounds.len(), entries)?;
         let row = self.row_bounds.push(bounds)?;
         for (col, coeff) in norm {

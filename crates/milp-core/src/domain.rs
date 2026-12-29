@@ -7,8 +7,12 @@
 //! represents `-∞` on a lower side and `+∞` on an upper side. Side-aware comparisons
 //! live on [`Interval<T>`] and [`Endpoint::cmp_lower`] / [`Endpoint::cmp_upper`].
 
+mod coeff;
+
 use std::cmp::Ordering;
 use std::fmt;
+
+pub use self::coeff::{Coeff, MinIntError};
 
 /// Errors returned when constructing or tightening an [`Interval`].
 #[non_exhaustive]

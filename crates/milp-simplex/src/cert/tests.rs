@@ -517,6 +517,19 @@ fn bounded_exact_trips_work_stop_on_spend_overflow() {
     assert_eq!(ctrl_w.stop_reason(), Some(StopKind::WorkStop));
 }
 
+#[cfg(feature = "bigint")]
+#[test]
+fn work_counter_enforces_exact_cap_without_atomics() {
+    use milp_exact::linear::WorkCounter;
+
+    let mut counter = WorkCounter::with_limit(10);
+    assert!(counter.record(4));
+    assert!(!counter.limit_reached());
+    assert!(!counter.record(6));
+    assert!(counter.limit_reached());
+    assert_eq!(counter.ops(), 10);
+}
+
 proptest! {
     #[test]
     fn cert_value_roundtrip_and_cf_recon(num in -1000_i64..=1000_i64, den in 1_i64..=200_i64) {

@@ -4,6 +4,7 @@ use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::{BitSet, IndexVec, TableKind};
 
 use super::{CertScalar, CertValue, ExactResiduals};
+use crate::cert::value;
 use crate::lp::WorkingView;
 use crate::types::{CertError, Coeff, Error, LpCol, LpRow, checked_u32};
 
@@ -124,10 +125,10 @@ pub fn exact_objective(
     view: WorkingView<'_>,
     primal: &IndexVec<LpCol, CertValue>,
 ) -> Result<CertValue, Error> {
-    CertValue::escalate(
-        || Ok(CertValue::narrow_vec(primal)?.map(|p| exact_objective_with(view, &p))),
+    value::escalate(
+        || Ok(value::narrow_vec(primal)?.map(|p| exact_objective_with(view, &p))),
         #[cfg(feature = "bigint")]
-        || exact_objective_with(view, &CertValue::lift_vec(primal)?),
+        || exact_objective_with(view, &value::lift_vec(primal)?),
     )
 }
 
@@ -214,23 +215,17 @@ pub fn exact_residuals(
     primal: &IndexVec<LpCol, CertValue>,
     dual: &IndexVec<LpRow, CertValue>,
 ) -> Result<ExactResiduals, Error> {
-    CertValue::escalate(
+    value::escalate(
         || {
             Ok(
-                match (CertValue::narrow_vec(primal)?, CertValue::narrow_vec(dual)?) {
+                match (value::narrow_vec(primal)?, value::narrow_vec(dual)?) {
                     (Some(p), Some(d)) => Some(verify_optimality_with(view, &p, &d)),
                     _ => None,
                 },
             )
         },
         #[cfg(feature = "bigint")]
-        || {
-            verify_optimality_with(
-                view,
-                &CertValue::lift_vec(primal)?,
-                &CertValue::lift_vec(dual)?,
-            )
-        },
+        || verify_optimality_with(view, &value::lift_vec(primal)?, &value::lift_vec(dual)?),
     )
 }
 
@@ -295,10 +290,10 @@ pub(super) fn verify_farkas(
     view: WorkingView<'_>,
     dual_ray: &[(LpRow, CertValue)],
 ) -> Result<CertValue, Error> {
-    CertValue::escalate(
-        || Ok(CertValue::narrow_pairs(dual_ray).map(|s| verify_farkas_with(view, &s))),
+    value::escalate(
+        || Ok(value::narrow_pairs(dual_ray).map(|s| verify_farkas_with(view, &s))),
         #[cfg(feature = "bigint")]
-        || verify_farkas_with(view, &CertValue::lift_pairs(dual_ray)),
+        || verify_farkas_with(view, &value::lift_pairs(dual_ray)),
     )
 }
 
@@ -398,25 +393,16 @@ pub(super) fn verify_unbounded(
     base_point: &IndexVec<LpCol, CertValue>,
     ray: &[(LpCol, CertValue)],
 ) -> Result<CertValue, Error> {
-    CertValue::escalate(
+    value::escalate(
         || {
             Ok(
-                match (
-                    CertValue::narrow_vec(base_point)?,
-                    CertValue::narrow_pairs(ray),
-                ) {
+                match (value::narrow_vec(base_point)?, value::narrow_pairs(ray)) {
                     (Some(b), Some(r)) => Some(verify_unbounded_with(view, &b, &r)),
                     _ => None,
                 },
             )
         },
         #[cfg(feature = "bigint")]
-        || {
-            verify_unbounded_with(
-                view,
-                &CertValue::lift_vec(base_point)?,
-                &CertValue::lift_pairs(ray),
-            )
-        },
+        || verify_unbounded_with(view, &value::lift_vec(base_point)?, &value::lift_pairs(ray)),
     )
 }

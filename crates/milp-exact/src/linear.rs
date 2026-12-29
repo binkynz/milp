@@ -37,7 +37,7 @@ use num_bigint::BigInt;
 pub use self::coefficient::Coefficient;
 use self::dixon::{Factorization, Problem, Side};
 use self::matrix::Matrix;
-pub use self::options::{DixonPolicy, Limit, Options};
+pub use self::options::{DixonPolicy, Limit, Options, WorkCounter};
 pub use self::solution::{ScaledPair, ScaledSolution, SolveResult};
 use crate::rational::Rational;
 

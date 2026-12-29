@@ -1,6 +1,7 @@
 //! Barrier solution handoff and outcome types consumed by `barrier`, `crossover`, and `session`.
 
 use milp_core::index::IndexVec;
+use milp_core::util::total_eq_slice;
 
 use crate::types::{Col, Error, LpCol, LpRow, RayHint, Stage, StopKind, canonical_zero};
 
@@ -20,7 +21,7 @@ fn all_finite(vals: &[f64]) -> bool {
 }
 
 fn eq_f64_slice(a: &[f64], b: &[f64]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.total_cmp(y).is_eq())
+    total_eq_slice(a, b)
 }
 
 /// Converged interior-point iterate expressed directly in [`crate::lp::ScaledLp`] extended

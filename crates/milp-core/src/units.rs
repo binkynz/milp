@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 
 #[doc(inline)]
-pub use crate::finite_f64;
+pub use crate::{finite_f64, ge_one_f64, open_unit_f64, positive_finite_f64};
 
 /// Error returned when constructing a [`FiniteF64`] from NaN or infinity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -444,6 +444,45 @@ macro_rules! finite_f64 {
                 Ok(valid) => valid,
                 Err(_) => $crate::units::FiniteF64::ZERO,
             }
+        };
+        VALUE
+    }};
+}
+
+/// Constructs a compile-time-checked [`OpenUnitF64`] constant in `(0.0, 1.0)`.
+#[macro_export]
+macro_rules! open_unit_f64 {
+    ($value:expr) => {{
+        const VALUE: $crate::units::OpenUnitF64 = match $crate::units::OpenUnitF64::new($value) {
+            Ok(valid) => valid,
+            Err(_) => panic!("open_unit_f64! requires a finite f64 constant in (0, 1)"),
+        };
+        VALUE
+    }};
+}
+
+/// Constructs a compile-time-checked [`PositiveFiniteF64`] constant in `(0.0, +inf)`.
+#[macro_export]
+macro_rules! positive_finite_f64 {
+    ($value:expr) => {{
+        const VALUE: $crate::units::PositiveFiniteF64 =
+            match $crate::units::PositiveFiniteF64::new($value) {
+                Ok(valid) => valid,
+                Err(_) => {
+                    panic!("positive_finite_f64! requires a finite f64 constant in (0, +inf)")
+                }
+            };
+        VALUE
+    }};
+}
+
+/// Constructs a compile-time-checked [`GeOneF64`] constant in `[1.0, +inf)`.
+#[macro_export]
+macro_rules! ge_one_f64 {
+    ($value:expr) => {{
+        const VALUE: $crate::units::GeOneF64 = match $crate::units::GeOneF64::new($value) {
+            Ok(valid) => valid,
+            Err(_) => panic!("ge_one_f64! requires a finite f64 constant in [1, +inf)"),
         };
         VALUE
     }};

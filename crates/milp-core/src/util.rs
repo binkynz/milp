@@ -293,3 +293,9 @@ pub fn max_finite_abs(values: &[f64]) -> f64 {
     }
     peak.get()
 }
+
+/// Compares two `f64` slices for exact equality under [`f64::total_cmp`].
+#[must_use]
+pub fn total_eq_slice(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.total_cmp(y).is_eq())
+}

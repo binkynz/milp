@@ -9,7 +9,7 @@ use super::dualize::DualizedModel;
 use super::ops::RecoveryOp;
 use super::replay::{apply_farkas_op, apply_primal_dual_op, map_cert_vec};
 use super::replay_ext::{apply_f64_primal_all, apply_unbounded_all};
-use crate::cert::{CertScalar, CertValue};
+use crate::cert::{CertScalar, CertValue, value};
 use crate::types::{CertError, Error, LpCol, LpRow, checked_u32};
 
 /// Postsolved exact `(primal, dual)` vector pair.
@@ -78,13 +78,10 @@ impl Postsolve {
         red_primal: &IndexVec<LpCol, CertValue>,
         red_dual: &IndexVec<LpRow, CertValue>,
     ) -> Result<PrimalDualPair<CertValue>, Error> {
-        CertValue::escalate(
+        value::escalate(
             || {
                 Ok(
-                    match (
-                        CertValue::narrow_vec(red_primal)?,
-                        CertValue::narrow_vec(red_dual)?,
-                    ) {
+                    match (value::narrow_vec(red_primal)?, value::narrow_vec(red_dual)?) {
                         (Some(p), Some(d)) => Some(
                             self.postsolve_primal_dual(&p, &d)
                                 .and_then(|(op, od)| Ok((map_cert_vec(&op)?, map_cert_vec(&od)?))),
@@ -96,8 +93,8 @@ impl Postsolve {
             #[cfg(feature = "bigint")]
             || {
                 let (op, od) = self.postsolve_primal_dual(
-                    &CertValue::lift_vec(red_primal)?,
-                    &CertValue::lift_vec(red_dual)?,
+                    &value::lift_vec(red_primal)?,
+                    &value::lift_vec(red_dual)?,
                 )?;
                 Ok((map_cert_vec(&op)?, map_cert_vec(&od)?))
             },
@@ -115,9 +112,9 @@ impl Postsolve {
         if self.dualized.is_some() {
             return Err(Error::DimensionMismatch);
         }
-        CertValue::escalate(
+        value::escalate(
             || {
-                Ok(CertValue::narrow_pairs(red_ray).map(|ray| {
+                Ok(value::narrow_pairs(red_ray).map(|ray| {
                     self.postsolve_farkas(&ray).map(|out| {
                         out.into_iter()
                             .map(|(r, v)| (r, v.to_cert_value()))
@@ -127,7 +124,7 @@ impl Postsolve {
             },
             #[cfg(feature = "bigint")]
             || {
-                let out = self.postsolve_farkas(&CertValue::lift_pairs(red_ray))?;
+                let out = self.postsolve_farkas(&value::lift_pairs(red_ray))?;
                 Ok(out
                     .into_iter()
                     .map(|(r, v)| (r, v.to_cert_value()))
@@ -148,13 +145,10 @@ impl Postsolve {
         if self.dualized.is_some() {
             return Err(Error::DimensionMismatch);
         }
-        CertValue::escalate(
+        value::escalate(
             || {
                 Ok(
-                    match (
-                        CertValue::narrow_vec(red_base)?,
-                        CertValue::narrow_pairs(red_ray),
-                    ) {
+                    match (value::narrow_vec(red_base)?, value::narrow_pairs(red_ray)) {
                         (Some(b), Some(r)) => {
                             Some(self.postsolve_unbounded_ray(&b, &r).and_then(|(ob, oray)| {
                                 Ok((
@@ -172,8 +166,8 @@ impl Postsolve {
             #[cfg(feature = "bigint")]
             || {
                 let (ob, oray) = self.postsolve_unbounded_ray(
-                    &CertValue::lift_vec(red_base)?,
-                    &CertValue::lift_pairs(red_ray),
+                    &value::lift_vec(red_base)?,
+                    &value::lift_pairs(red_ray),
                 )?;
                 Ok((
                     map_cert_vec(&ob)?,
@@ -290,13 +284,10 @@ impl Postsolve {
         red_base: &IndexVec<LpCol, CertValue>,
         red_ray: &[(LpCol, CertValue)],
     ) -> Result<Vec<(LpRow, CertValue)>, Error> {
-        CertValue::escalate(
+        value::escalate(
             || {
                 Ok(
-                    match (
-                        CertValue::narrow_vec(red_base)?,
-                        CertValue::narrow_pairs(red_ray),
-                    ) {
+                    match (value::narrow_vec(red_base)?, value::narrow_pairs(red_ray)) {
                         (Some(b), Some(r)) => {
                             Some(self.uncrush_unbounded_to_farkas(&b, &r).map(|out| {
                                 out.into_iter()
@@ -311,8 +302,8 @@ impl Postsolve {
             #[cfg(feature = "bigint")]
             || {
                 let out = self.uncrush_unbounded_to_farkas(
-                    &CertValue::lift_vec(red_base)?,
-                    &CertValue::lift_pairs(red_ray),
+                    &value::lift_vec(red_base)?,
+                    &value::lift_pairs(red_ray),
                 )?;
                 Ok(out
                     .into_iter()

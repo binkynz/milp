@@ -383,6 +383,30 @@ fn reported_work_is_deterministic_and_covers_elimination() {
 }
 
 #[test]
+fn work_budget_tracks_and_caps_operations() {
+    use super::WorkCounter;
+
+    let (rows, constants) = diagonally_dominant(20, 9);
+    let system = system(&rows, &constants);
+    let mut counter = WorkCounter::new();
+    let solved = system
+        .solve(Options::new().with_work_budget(&mut counter))
+        .unwrap();
+    let _ = solved;
+    let total = counter.ops();
+    assert!(total > 2);
+    assert!(!counter.limit_reached());
+
+    let mut capped = WorkCounter::with_limit(total / 2);
+    let err = system
+        .solve(Options::new().with_work_budget(&mut capped))
+        .unwrap_err();
+    assert_eq!(err, Error::LimitReached);
+    assert!(capped.limit_reached());
+    assert!(capped.ops() >= total / 2);
+}
+
+#[test]
 fn pairs_solve_the_matrix_and_its_transpose() {
     for unknowns in [1, 6, 40] {
         let (rows, constants) = diagonally_dominant(unknowns, 11);

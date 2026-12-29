@@ -5,6 +5,7 @@
 //! (`Index` / `IndexMut`) are intentionally absent so out-of-range keys can never panic.
 
 mod bitset;
+mod range;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -12,6 +13,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 
 pub use self::bitset::BitSet;
+pub use self::range::KeyRange;
 #[doc(inline)]
 pub use crate::define_index_id;
 use crate::invariant::{self, Origin};
@@ -137,6 +139,12 @@ pub trait Key: sealed::Sealed + Copy + Eq + Ord + Hash {
     #[must_use]
     fn try_from_usize(index: usize) -> Option<Self> {
         u32::try_from(index).ok().map(Self::from_index)
+    }
+
+    /// Iterates over all keys in `0..count` in ascending order.
+    #[must_use]
+    fn range(count: u32) -> KeyRange<Self> {
+        KeyRange::new(0, count)
     }
 }
 

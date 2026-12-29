@@ -30,6 +30,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod algebra;
+pub mod cert_value;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 pub mod decimal;
@@ -54,4 +55,5 @@ pub use rational::Rational;
 pub use rational::strict::PositiveRational;
 
 pub use self::algebra::ExactScalar;
+pub use self::cert_value::CertValue;
 pub use self::dyadic::Dyadic;

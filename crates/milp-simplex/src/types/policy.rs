@@ -1,6 +1,8 @@
 //! Flat, immutable solver [`Policy`] with validated value-deriving setters.
 
-use milp_core::units::{GeOneF64, OpenUnitF64, PositiveFiniteF64};
+use milp_core::units::{
+    GeOneF64, OpenUnitF64, PositiveFiniteF64, ge_one_f64, open_unit_f64, positive_finite_f64,
+};
 
 use super::error::{Error, PolicyError};
 
@@ -302,50 +304,18 @@ impl Policy {
 
 impl Default for Policy {
     fn default() -> Self {
-        const DEFAULT_PRIMAL_TOL: OpenUnitF64 = match OpenUnitF64::new(1e-7) {
-            Ok(x) => x,
-            Err(_) => panic!("out of range"),
-        };
-        const DEFAULT_DUAL_TOL: OpenUnitF64 = match OpenUnitF64::new(1e-7) {
-            Ok(x) => x,
-            Err(_) => panic!("out of range"),
-        };
-        const DEFAULT_PIVOT_TOL: OpenUnitF64 = match OpenUnitF64::new(1e-9) {
-            Ok(x) => x,
-            Err(_) => panic!("out of range"),
-        };
-        const DEFAULT_ZERO_TOL: OpenUnitF64 = match OpenUnitF64::new(1e-12) {
-            Ok(x) => x,
-            Err(_) => panic!("out of range"),
-        };
-        const DEFAULT_MARKOWITZ_TOL: OpenUnitF64 = match OpenUnitF64::new(0.1) {
-            Ok(x) => x,
-            Err(_) => panic!("out of range"),
-        };
-        const DEFAULT_MIN_EDGE: PositiveFiniteF64 = match PositiveFiniteF64::new(1e-6) {
-            Ok(x) => x,
-            Err(_) => panic!("out of range"),
-        };
-        const DEFAULT_GROWTH_LIMIT: GeOneF64 = match GeOneF64::new(1e6) {
-            Ok(x) => x,
-            Err(_) => panic!("out of range"),
-        };
-        const DEFAULT_REFACTOR_GROWTH: GeOneF64 = match GeOneF64::new(1e4) {
-            Ok(x) => x,
-            Err(_) => panic!("out of range"),
-        };
         Self {
-            primal_tol: DEFAULT_PRIMAL_TOL,
-            dual_tol: DEFAULT_DUAL_TOL,
-            pivot_tol: DEFAULT_PIVOT_TOL,
-            zero_tol: DEFAULT_ZERO_TOL,
-            markowitz_tol: DEFAULT_MARKOWITZ_TOL,
-            growth_limit: DEFAULT_GROWTH_LIMIT,
-            min_edge_weight: DEFAULT_MIN_EDGE,
+            primal_tol: open_unit_f64!(1e-7),
+            dual_tol: open_unit_f64!(1e-7),
+            pivot_tol: open_unit_f64!(1e-9),
+            zero_tol: open_unit_f64!(1e-12),
+            markowitz_tol: open_unit_f64!(0.1),
+            growth_limit: ge_one_f64!(1e6),
+            min_edge_weight: positive_finite_f64!(1e-6),
             scale_max_exp: 30,
             scale_max_passes: 8,
             refactor_max_updates: 100,
-            refactor_growth_trigger: DEFAULT_REFACTOR_GROWTH,
+            refactor_growth_trigger: ge_one_f64!(1e4),
             engine: EngineKind::Auto,
             strategy: SolveStrategy::Simplex,
             presolve: PresolveMode::Standard,

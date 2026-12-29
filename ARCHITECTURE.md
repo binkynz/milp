@@ -26,8 +26,8 @@ milp-format        milp-simplex   (exact-certified LP engine & certs)         [i
 
 Supporting unpublished crates and standalone sub-projects:
 
-- `crates/milp-testkit` — shared IEEE-754 edge alphabets and deterministic multi-scale LP generators (dev-only) [implemented].
-- `crates/milp-bench` — benchmark harness CLI [planned skeleton].
+- `dev/milp-testkit` — shared IEEE-754 edge alphabets and deterministic multi-scale LP generators (dev-only) [implemented].
+- `dev/milp-bench` — benchmark harness CLI [planned skeleton].
 - `fuzz/` — independent `cargo-fuzz` workspace targeting MPS parsing/scaling and VIPR checking.
 - `tools/dylint/` — 11 general, `dylint.toml`-driven Dylint lints enforcing architectural and invariant rules.
 - `examples/wasm/` — browser/WebAssembly demo targeting `wasm32-unknown-unknown` [skeleton].
@@ -58,7 +58,7 @@ policy -> lp -> domain -> { presolve, cuts, sym, heur, cert } -> search -> api -
 
 Dylint `MODULE_LAYERS` reads per-crate layer tables from `dylint.toml`, enforces downward module ordering, and rejects unclassified non-test top-level modules across all configured library crates:
 
-- `milp_exact` (same-rank allowed): `{integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)`.
+- `milp_exact` (same-rank allowed): `{integer, wide, vast, dyadic, value, cert_value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)`.
 - `milp_core` (same-rank allowed): `{invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)`.
 - `milp_format` (strictly downward, zero lateral codec coupling): `error(0) <- limit(1) <- {mps, sol, vipr}(2)`.
 - `milp` (strictly downward): `policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)`.

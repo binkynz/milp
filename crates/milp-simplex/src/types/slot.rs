@@ -1,19 +1,10 @@
 //! Strongly typed `u32` slot identifiers separating model, extended, basis, and cut spaces.
 
+pub use milp_core::coord::{CutId, LpCol, LpRow};
 use milp_core::index::{CapacityError, TableKind, define_index_id};
 use milp_core::util::u32_to_usize;
 
 use super::error::Error;
-
-define_index_id! {
-    /// Structural variable index in the immutable base LP model (`0..var_count`).
-    pub struct LpCol;
-}
-
-define_index_id! {
-    /// Constraint row index in the immutable base LP model (`0..row_count`).
-    pub struct LpRow;
-}
 
 define_index_id! {
     /// Extended column index: structural (`0..var_count`), then logical (`var_count..var_count + row_count`).
@@ -23,11 +14,6 @@ define_index_id! {
 define_index_id! {
     /// Row position inside a square basis matrix (`0..row_count`).
     pub struct Position;
-}
-
-define_index_id! {
-    /// Identifier of an incrementally appended cut row in [`crate::lp::CutRows`].
-    pub struct CutId;
 }
 
 /// Classification of an extended [`Col`] into structural or logical space.

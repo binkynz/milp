@@ -23,7 +23,7 @@ pub use self::scale::Scaling;
 pub use self::scaled::{ScaledLp, ScaledRange};
 use crate::types::{
     Coeff, Col, ColumnKind, Error, LpCol, LpRow, Policy, RunControl, classify_col, logical_col,
-    structural_col,
+    parse_coeff, structural_col,
 };
 
 /// Immutable, `Arc`-shareable bundle holding a base [`Model`], its [`Scaling`], and [`ScaledLp`].
@@ -149,7 +149,7 @@ impl LpDeltas {
         }
         let mut parsed = IndexVec::with_capacity(obj.len());
         for (_, &coeff) in obj.iter() {
-            let _ = parsed.push(Coeff::new(coeff)?)?;
+            let _ = parsed.push(parse_coeff(coeff)?)?;
         }
         self.obj_override = Some(parsed);
         Ok(())

@@ -6,15 +6,12 @@
 //! escalate to [`milp_exact::linear::SquareSystem`] with deterministic step limits derived from
 //! [`RunControl::remaining_factor_ops`].
 
-#[cfg(feature = "bigint")]
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use milp_core::clock::{CounterFamily, Ops};
 #[cfg(feature = "bigint")]
 use milp_exact::Rational;
 use milp_exact::elim::{self, ColIdx};
 #[cfg(feature = "bigint")]
-use milp_exact::linear::{self, DixonPolicy, Limit, Options, ScaledSolution};
+use milp_exact::linear::{self, DixonPolicy, Limit, Options, ScaledSolution, WorkCounter};
 use milp_exact::value::Value;
 
 use super::CertValue;
@@ -259,14 +256,8 @@ fn map_linear_err_with_budget(err: linear::Error, stop: StopKind, budget_tripped
 }
 
 #[cfg(feature = "bigint")]
-fn make_linear_options<'a>(
-    counter: &'a mut dyn FnMut(u64),
-    cancel: &'a AtomicBool,
-    rem_ops: Option<u64>,
-) -> Options<'a> {
-    let opts = Options::new()
-        .with_work_counter(counter)
-        .with_cancel(cancel);
+fn make_linear_options(budget: &mut WorkCounter, rem_ops: Option<u64>) -> Options<'_> {
+    let opts = Options::new().with_work_budget(budget);
     match rem_ops {
         Some(steps) => opts
             .with_dixon(DixonPolicy::AlwaysFirst)
@@ -284,22 +275,16 @@ pub(super) fn run_bounded_exact<T>(
         return Err(Error::LimitReached(stop));
     }
     let rem_ops = control.remaining_ops(CounterFamily::Factorisation);
-    let cancel = AtomicBool::new(false);
-    let mut ops = 0_u64;
-    let mut counter = |delta: u64| {
-        ops = ops.saturating_add(delta);
-        if let Some(limit) = rem_ops
-            && ops >= limit
-        {
-            cancel.store(true, Ordering::Relaxed);
-        }
+    let mut budget = match rem_ops {
+        Some(limit) => WorkCounter::with_limit(limit),
+        None => WorkCounter::new(),
     };
-    let res = run(make_linear_options(&mut counter, &cancel, rem_ops));
-    let budget_tripped = cancel.load(Ordering::Relaxed);
+    let res = run(make_linear_options(&mut budget, rem_ops));
+    let budget_tripped = budget.limit_reached();
     let hit_limit = budget_tripped || matches!(res, Err(linear::Error::LimitReached));
     let charged = match (hit_limit, rem_ops) {
-        (true, Some(limit)) => ops.max(limit),
-        _ => ops,
+        (true, Some(limit)) => budget.ops().max(limit),
+        _ => budget.ops(),
     };
     let _ = control.record(CounterFamily::Factorisation, Ops::new(charged));
     let stop = control.check_stop();

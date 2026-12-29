@@ -9,7 +9,7 @@ mod recon;
 mod solve;
 #[cfg(test)]
 mod tests;
-mod value;
+pub(crate) mod value;
 mod verify;
 
 use std::num::{NonZeroU32, NonZeroU64};

@@ -359,21 +359,22 @@ check-hygiene:
 
     seen_allowlisted = set()
     failed = False
-    for p in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
-        rel = p.as_posix()
-        if "tests" in p.parts or p.name in {"tests.rs", "fixtures.rs"}:
-            continue
-        loc = prod_loc(p)
-        if loc > warn_limit:
-            print(f"WARN: prod file > {warn_limit} LOC: {rel} ({loc} LOC)")
-        if rel in allowlist:
-            seen_allowlisted.add(rel)
-            if loc <= hard_limit:
-                print(f"HYGIENE VIOLATION: allowlisted file is now <= {hard_limit} LOC ({loc}); remove from allowlist: {rel}")
+    for base in ("crates", "dev"):
+        for p in sorted(pathlib.Path(base).glob("*/src/**/*.rs")):
+            rel = p.as_posix()
+            if "tests" in p.parts or p.name in {"tests.rs", "fixtures.rs"}:
+                continue
+            loc = prod_loc(p)
+            if loc > warn_limit:
+                print(f"WARN: prod file > {warn_limit} LOC: {rel} ({loc} LOC)")
+            if rel in allowlist:
+                seen_allowlisted.add(rel)
+                if loc <= hard_limit:
+                    print(f"HYGIENE VIOLATION: allowlisted file is now <= {hard_limit} LOC ({loc}); remove from allowlist: {rel}")
+                    failed = True
+            elif loc > hard_limit:
+                print(f"HYGIENE VIOLATION: prod file > {hard_limit} LOC ({loc}): {rel}")
                 failed = True
-        elif loc > hard_limit:
-            print(f"HYGIENE VIOLATION: prod file > {hard_limit} LOC ({loc}): {rel}")
-            failed = True
 
     for rel in sorted(allowlist - seen_allowlisted):
         print(f"HYGIENE VIOLATION: allowlisted file is missing; remove from allowlist: {rel}")

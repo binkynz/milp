@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "dev/*"]
 exclude = ["fuzz", "tools/dylint", "examples/wasm"]
 resolver = "3"
 
@@ -20,7 +20,7 @@ milp-core = { version = "=0.1.0-dev", path = "crates/milp-core", default-feature
 milp-format = { version = "=0.1.0-dev", path = "crates/milp-format", default-features = false }
 milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex", default-features = false }
 milp = { version = "=0.1.0-dev", path = "crates/milp", default-features = false }
-milp-testkit = { version = "=0.1.0-dev", path = "crates/milp-testkit" }
+milp-testkit = { version = "=0.1.0-dev", path = "dev/milp-testkit" }
 
 # External dependencies
 thiserror = "2.0.0"

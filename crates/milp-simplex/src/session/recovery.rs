@@ -1,7 +1,7 @@
 //! Declarative warm recovery ladder for certification failures, uncertified dual infeasibility,
 //! and numerical breakdowns using [`ProblemFrame`] and [`RecoveryRunner`].
 
-use milp_core::units::FiniteF64;
+use milp_core::units::{FiniteF64, finite_f64};
 use milp_core::util::{f64_max, f64_min};
 
 use super::LpOutcome;
@@ -14,22 +14,10 @@ use crate::lp::{ScaledLp, Scaling};
 use crate::simplex::{PhaseOutcome, SimplexWorkspace, SolveContext};
 use crate::types::{Error, Policy, RunControl, Stage};
 
-const DUAL_TOL_TIGHT: FiniteF64 = match FiniteF64::new(1e-9) {
-    Ok(v) => v,
-    Err(_) => panic!("valid finite f64"),
-};
-const DUAL_TOL_ULTRA_TIGHT: FiniteF64 = match FiniteF64::new(1e-12) {
-    Ok(v) => v,
-    Err(_) => panic!("valid finite f64"),
-};
-const MARKOWITZ_MID: FiniteF64 = match FiniteF64::new(0.5) {
-    Ok(v) => v,
-    Err(_) => panic!("valid finite f64"),
-};
-const MARKOWITZ_HIGH: FiniteF64 = match FiniteF64::new(0.9) {
-    Ok(v) => v,
-    Err(_) => panic!("valid finite f64"),
-};
+const DUAL_TOL_TIGHT: FiniteF64 = finite_f64!(1e-9);
+const DUAL_TOL_ULTRA_TIGHT: FiniteF64 = finite_f64!(1e-12);
+const MARKOWITZ_MID: FiniteF64 = finite_f64!(0.5);
+const MARKOWITZ_HIGH: FiniteF64 = finite_f64!(0.9);
 
 /// Single declarative recovery action executed while preserving the active basis partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -11,6 +11,7 @@ mod tests;
 use milp_core::clock::{CounterFamily, Ops};
 
 pub use self::coeff::Coeff;
+pub(crate) use self::coeff::{parse_coeff, parse_endpoint, parse_interval};
 pub(crate) use self::control::canonical_zero;
 pub use self::control::{ChildLimits, RunControl, RunLimits, StopKind, Tallies};
 pub use self::error::{BoundError, CertError, Error, ModelError, PolicyError, Stage};

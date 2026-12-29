@@ -11,7 +11,7 @@ use proptest::prelude::*;
 use super::passes::{Dominance, Doubleton, ForcingRow, ParallelCols, ParallelRows};
 use super::{Orientation, PresolvePass, PresolveResult, PresolveState, presolve};
 use crate::basis::{Partition, Status};
-use crate::cert::{CertValue, FarkasCertificate, OptimalityCertificate};
+use crate::cert::{CertValue, FarkasCertificate, OptimalityCertificate, value};
 use crate::lp::{Model, WorkingView};
 use crate::session::{LpOutcome, Session, solve};
 use crate::types::{
@@ -777,8 +777,8 @@ fn check_dualize_exact_roundtrip(model: &Model) {
         panic!("expected optimal dual LP");
     };
 
-    let red_p = CertValue::narrow_vec(dual_cert.primal()).unwrap().unwrap();
-    let red_d = CertValue::narrow_vec(dual_cert.dual()).unwrap().unwrap();
+    let red_p = value::narrow_vec(dual_cert.primal()).unwrap().unwrap();
+    let red_d = value::narrow_vec(dual_cert.dual()).unwrap().unwrap();
     let (uncrushed_p, uncrushed_d) = dualized
         .uncrush_primal_dual::<Value>(&red_p, &red_d)
         .unwrap();
@@ -837,10 +837,8 @@ fn solve_and_verify_reduced_dualized(model: &Model, dp: &super::PresolvedLp) {
             assert_eq!(verified.objective(), orig_cert.objective());
         }
         (LpOutcome::Infeasible(_), LpOutcome::Unbounded(red_unb)) => {
-            let red_base = CertValue::narrow_vec(red_unb.base_point())
-                .unwrap()
-                .unwrap();
-            let red_ray = CertValue::narrow_pairs(red_unb.ray()).unwrap();
+            let red_base = value::narrow_vec(red_unb.base_point()).unwrap().unwrap();
+            let red_ray = value::narrow_pairs(red_unb.ray()).unwrap();
             let farkas = dp
                 .postsolve
                 .uncrush_unbounded_to_farkas::<Value>(&red_base, &red_ray)
@@ -1215,7 +1213,7 @@ fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
     .unwrap() else {
         panic!("expected dual of infeasible LP to be unbounded");
     };
-    let ray_vals = CertValue::narrow_pairs(dual_unb.ray()).unwrap();
+    let ray_vals = value::narrow_pairs(dual_unb.ray()).unwrap();
     let orig_farkas = d_inf.uncrush_farkas::<Value>(&ray_vals).unwrap();
     let cert_farkas: Vec<_> = orig_farkas
         .into_iter()

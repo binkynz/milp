@@ -25,6 +25,7 @@ layers = [
     { rank = 0, module = "vast" },
     { rank = 0, module = "dyadic" },
     { rank = 0, module = "value" },
+    { rank = 0, module = "cert_value" },
     { rank = 0, module = "rational" },
     { rank = 0, module = "decimal" },
     { rank = 1, module = "algebra" },

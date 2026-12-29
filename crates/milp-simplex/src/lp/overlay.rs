@@ -5,7 +5,7 @@ use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 
 use super::model::{Model, normalize_row_entries};
-use crate::types::{BoundError, Coeff, Col, CutId, Error, LpCol};
+use crate::types::{BoundError, Coeff, Col, CutId, Error, LpCol, parse_endpoint, parse_interval};
 
 /// Opaque backtrack point returned by [`BoundOverlay::mark`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -135,7 +135,7 @@ impl BoundOverlay {
         bound: Endpoint<i64>,
         base: Interval<Coeff>,
     ) -> Result<bool, Error> {
-        let bound = Coeff::from_endpoint(bound)?;
+        let bound = parse_endpoint(bound)?;
         self.apply(col, base, |cur| {
             cur.tighten(side, bound)
                 .map_err(|_| Error::InvalidBound(BoundError::EmptyIntersection))
@@ -151,7 +151,7 @@ impl BoundOverlay {
         interval: Interval<i64>,
         base: Interval<Coeff>,
     ) -> Result<bool, Error> {
-        let interval = Coeff::from_interval(interval)?;
+        let interval = parse_interval(interval)?;
         self.tighten_coeff_interval(col, interval, base)
     }
 
@@ -212,7 +212,7 @@ impl CutRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CutRows {
     var_count: usize,
-    next_id: u32,
+    next_id: u64,
     rows: Vec<CutRow>,
     active_count: usize,
 }
@@ -238,7 +238,7 @@ impl CutRows {
         bounds: Interval<i64>,
         entries: &[(LpCol, i64)],
     ) -> Result<CutId, Error> {
-        let bounds = Coeff::from_interval(bounds)?;
+        let bounds = parse_interval(bounds)?;
         let norm = normalize_row_entries(self.var_count, entries)?;
         let (cols, coeffs) = norm.into_iter().unzip();
         let raw = self.next_id;
