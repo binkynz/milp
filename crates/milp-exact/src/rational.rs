@@ -9,10 +9,6 @@
 //! zero. [`Dyadic`](crate::dyadic::Dyadic) and the methods next to it handle powers of two and binary floats.
 
 mod dyadic;
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "pub(crate) module cannot use pub items under unreachable_pub"
-)]
 pub(crate) mod gcd;
 mod ops;
 pub(crate) mod strict;

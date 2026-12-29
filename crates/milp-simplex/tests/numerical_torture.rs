@@ -5,12 +5,10 @@ use milp_core::clock::{DetClock, FamilyWeights};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::exec::Execution;
-use milp_simplex::cert::CertValue;
-use milp_simplex::lp::{Model, WorkingView};
-use milp_simplex::types::{
-    BoundError, EngineKind, Error, LpCol, Policy, RunControl, RunLimits, ScalingMode,
+use milp_simplex::{
+    BoundError, CertValue, EngineKind, Error, LpCol, LpOutcome, Model, Policy, RunControl,
+    RunLimits, ScalingMode, WorkingView, solve,
 };
-use milp_simplex::{LpOutcome, solve};
 use milp_testkit::lp_gen::{LpFamily, MultiScaleLpGenerator, RawLpSpec};
 
 const ITER_CAP: u64 = 5_000;

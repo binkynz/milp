@@ -56,10 +56,6 @@ macro_rules! integer_suite {
             const BITS: u32 = $integer::BITS;
 
             /// Assembles a value one limb at a time, or returns `None` when it does not fit.
-            #[expect(
-                clippy::redundant_pub_crate,
-                reason = "helper is called by sibling macro-generated module"
-            )]
             pub(super) fn build(value: &BigInt) -> Option<$integer> {
                 let (sign, limbs) = value.to_u64_digits();
                 limbs

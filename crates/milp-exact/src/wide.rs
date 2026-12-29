@@ -5,16 +5,8 @@
 //! comparison, and shifts are linear in the limb count; multiplication and division are quadratic
 //! in the limbs in use. An operation whose exact result is out of range returns `None`.
 
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "pub(crate) module cannot use pub items under unreachable_pub"
-)]
 pub(crate) mod gcd;
 mod integer;
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "pub(crate) module cannot use pub items under unreachable_pub"
-)]
 pub(crate) mod limb;
 
 use std::cmp::Ordering;

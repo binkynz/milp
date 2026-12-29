@@ -25,10 +25,6 @@ mod division;
 mod fraction;
 mod mersenne;
 mod primitive;
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "pub(crate) module cannot use pub items under unreachable_pub"
-)]
 pub(crate) mod word;
 
 use std::cmp::Ordering;

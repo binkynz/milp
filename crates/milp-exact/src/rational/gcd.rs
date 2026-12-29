@@ -6,10 +6,6 @@
 //! cofactors from the `lehmer` submodule that retire about twice as many bits per pass as the
 //! single-word kernel for fixed-width integers. The cost is quadratic in the operand length.
 
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "non-public module cannot use pub items under unreachable_pub"
-)]
 mod lehmer;
 
 use num_bigint::{BigInt, BigUint};

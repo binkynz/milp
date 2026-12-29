@@ -9,14 +9,10 @@ use milp_core::coord::WorkerId;
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::exec::Execution;
 use milp_core::sparse::Scattered;
-use milp_simplex::basis::SolveScratch;
-use milp_simplex::cert::CertValue;
-use milp_simplex::lp::{Model, WorkingView};
-use milp_simplex::types::{
-    BoundError, Col, EngineKind, Error, LpCol, LpRow, Policy, RunControl, RunLimits, ScalingMode,
-    StopKind,
+use milp_simplex::{
+    BoundError, CertValue, Col, EngineKind, Error, LpCol, LpOutcome, LpRow, Model, Policy,
+    RunControl, RunLimits, ScalingMode, Session, SolveScratch, StopKind, WorkingView,
 };
-use milp_simplex::{LpOutcome, Session};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

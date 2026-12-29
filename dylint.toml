@@ -85,7 +85,11 @@ layers = [
 ]
 
 [layer_dag.crates.milp_simplex]
+prefix = "engine"
 allow_same_rank = false
+root_layers = [
+    { rank = 6, module = "api" },
+]
 layers = [
     { rank = 0, module = "types" },
     { rank = 1, module = "lp" },

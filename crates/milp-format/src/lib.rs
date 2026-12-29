@@ -24,10 +24,6 @@
 
 pub mod error;
 #[cfg(any(feature = "mps", feature = "vipr"))]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "non-public module cannot use pub items under unreachable_pub"
-)]
 mod limit;
 #[cfg(feature = "mps")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mps")))]

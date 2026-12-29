@@ -26,15 +26,7 @@
 mod bound;
 mod euclid;
 mod evaluate;
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "non-public module cannot use pub items under unreachable_pub"
-)]
 mod factor;
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "non-public module cannot use pub items under unreachable_pub"
-)]
 mod field;
 mod lift;
 mod reconstruct;
