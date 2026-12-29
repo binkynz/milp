@@ -2,8 +2,7 @@
 
 use milp_exact::{PositiveRational, Rational};
 
-use super::divisor::GridLimit;
-use super::{COEFFICIENT_LIMIT, Error};
+use super::{COEFFICIENT_LIMIT, Error, GridLimit};
 use crate::coord::{OrigCol, OrigRow};
 use crate::index::IndexVec;
 use crate::invariant::{self, Origin};

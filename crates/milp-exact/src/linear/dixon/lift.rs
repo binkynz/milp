@@ -2,15 +2,12 @@
 
 use num_bigint::BigInt;
 
-use super::Problem;
-use super::bound::max_steps;
 use super::factor::{Factor, Side};
 use super::field::{DIGIT_BITS, Field};
 use super::reconstruct::{Digits, Hint, Reconstructor};
-use super::residual::Residuals;
+use super::{Problem, Residuals, max_steps};
 use crate::integer::word;
-use crate::linear::solution::ScaledSolution;
-use crate::linear::{Error, Options};
+use crate::linear::{Error, Options, ScaledSolution};
 
 /// Lifts the solution of `problem` until a reconstruction satisfies the system exactly, or returns
 /// `None` when the step bound is reached first.

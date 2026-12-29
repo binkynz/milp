@@ -6,7 +6,7 @@
 //! exists. All weights are integers, so both outcomes are exact, and a fixed edge order makes them
 //! deterministic.
 
-use super::divisor::Magnitude;
+use super::Magnitude;
 use super::line::Entry;
 use crate::invariant::{self, Origin};
 

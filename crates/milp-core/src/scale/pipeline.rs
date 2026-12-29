@@ -2,10 +2,11 @@
 
 use milp_exact::{PositiveRational, Rational};
 
-use super::divisor::{GridLimit, Magnitude};
 use super::line::{Entry, Line, Owner, PrimitiveLine};
 use super::shifts::{Node, System};
-use super::{BOUND_LIMIT, COEFFICIENT_LIMIT, Error, ScaleFactors, ScaledProblem};
+use super::{
+    BOUND_LIMIT, COEFFICIENT_LIMIT, Error, GridLimit, Magnitude, ScaleFactors, ScaledProblem,
+};
 use crate::coord::OrigCol;
 use crate::domain::{Endpoint, Interval};
 use crate::index::IndexVec;

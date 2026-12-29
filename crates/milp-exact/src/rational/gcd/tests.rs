@@ -4,7 +4,7 @@ use num_bigint::{BigInt, BigUint};
 use num_integer::Integer as _;
 use proptest::prelude::*;
 
-use super::{from_limbs, gcd, lehmer, reduce};
+use super::{cofactors, from_limbs, gcd, reduce};
 
 /// Magnitudes of up to about 1,900 bits, with runs of set and clear bits that stress carries.
 fn any_magnitude() -> impl Strategy<Value = BigInt> {
@@ -45,11 +45,11 @@ fn a_pass_retires_more_than_a_single_word_of_steps() {
     let used = large.len();
     large.push(0);
     small.resize(used + 1, 0);
-    let rows = lehmer::cofactors(&large, &small, used).unwrap();
+    let rows = cofactors(&large, &small, used).unwrap();
     let widest = rows.iter().flatten().map(|entry| entry.unsigned_abs());
     assert!(widest.max() > Some(1 << 50));
     assert_eq!(
-        reduce(&mut large, &mut small, lehmer::cofactors).map(from_limbs),
+        reduce(&mut large, &mut small, cofactors).map(from_limbs),
         Some(BigUint::from(1_u32))
     );
 }

@@ -299,3 +299,9 @@ pub fn max_finite_abs(values: &[f64]) -> f64 {
 pub fn total_eq_slice(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.total_cmp(y).is_eq())
 }
+
+/// Normalizes `-0.0` to `+0.0`, leaving all other floating-point values unchanged.
+#[must_use]
+pub fn canonical_zero(v: f64) -> f64 {
+    if v.total_cmp(&-0.0).is_eq() { 0.0 } else { v }
+}

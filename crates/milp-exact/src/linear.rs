@@ -22,23 +22,19 @@
 //! - H. M. Markowitz (1957), "The elimination form of the inverse and its application to linear
 //!   programming", *Management Science* 3(3):255-269.
 
-mod coefficient;
 pub(crate) mod dixon;
 mod markowitz;
 mod matrix;
 mod options;
-mod solution;
 
 use std::fmt;
 use std::marker::PhantomData;
 
 use num_bigint::BigInt;
 
-pub use self::coefficient::Coefficient;
 use self::dixon::{Factorization, Problem, Side};
 use self::matrix::Matrix;
 pub use self::options::{DixonPolicy, Limit, Options, WorkCounter};
-pub use self::solution::{ScaledPair, ScaledSolution, SolveResult};
 use crate::rational::Rational;
 
 /// Reasons a system is rejected or left unsolved.
@@ -309,3 +305,155 @@ fn check_columns(row: usize, columns: &mut [usize], unknowns: usize) -> Result<(
 
 #[cfg(test)]
 mod tests;
+
+use self::matrix::Row;
+use crate::rational::gcd::lcm;
+
+mod sealed {
+    /// Prevents implementations of [`super::Coefficient`] outside this crate.
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for i64 {}
+impl sealed::Sealed for BigInt {}
+impl sealed::Sealed for Rational {}
+
+/// A coefficient of a [`SquareSystem`]: `i64`, [`BigInt`], or [`Rational`].
+///
+/// Sealed: systems are stored with integer coefficients, and only these types convert to them.
+pub trait Coefficient: sealed::Sealed + Sized {
+    /// Type of the right-hand side.
+    type Constant;
+
+    /// Multiplies an equation by the least positive integer that makes it integral.
+    #[doc(hidden)]
+    fn integer_row(terms: &[(usize, Self)], constant: &Self::Constant) -> (Row, BigInt);
+}
+
+impl Coefficient for i64 {
+    type Constant = BigInt;
+
+    fn integer_row(terms: &[(usize, Self)], constant: &BigInt) -> (Row, BigInt) {
+        (Row::from_words(terms.iter().copied()), constant.clone())
+    }
+}
+
+impl Coefficient for BigInt {
+    type Constant = Self;
+
+    fn integer_row(terms: &[(usize, Self)], constant: &Self) -> (Row, Self) {
+        (Row::from_integers(terms.iter().cloned()), constant.clone())
+    }
+}
+
+impl Coefficient for Rational {
+    type Constant = Self;
+
+    fn integer_row(terms: &[(usize, Self)], constant: &Self) -> (Row, BigInt) {
+        let scale = terms
+            .iter()
+            .fold(constant.denominator().into_owned(), |scale, (_, value)| {
+                lcm(&scale, &value.denominator())
+            });
+        let scaled = |value: &Self| &*value.numerator() * (&scale / &*value.denominator());
+        let row = Row::from_integers(terms.iter().map(|(column, value)| (*column, scaled(value))));
+        (row, scaled(constant))
+    }
+}
+
+use crate::rational::gcd::gcd;
+
+/// A solution with the elimination work it took.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SolveResult<T> {
+    /// The exact solution.
+    pub solution: T,
+    /// Word operations spent in sparse elimination, `0` when lifting succeeded.
+    pub markowitz_ops: u64,
+}
+
+/// Rational values stored as integer numerators over their least common denominator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScaledSolution {
+    numerators: Vec<BigInt>,
+    denominator: BigInt,
+}
+
+impl ScaledSolution {
+    /// Stores numerators over `denominator`, which must be the positive least common denominator.
+    pub(super) fn new(numerators: Vec<BigInt>, denominator: BigInt) -> Self {
+        Self {
+            numerators,
+            denominator,
+        }
+    }
+
+    /// Cancels the factor shared by `numerators` and any positive common `denominator`.
+    pub(super) fn reduce(mut numerators: Vec<BigInt>, mut denominator: BigInt) -> Self {
+        let one = BigInt::from(1);
+        let mut common = denominator.clone();
+        for numerator in &numerators {
+            if common == one {
+                break;
+            }
+            common = gcd(&common, numerator);
+        }
+        if common != one {
+            denominator /= &common;
+            for numerator in &mut numerators {
+                *numerator /= &common;
+            }
+        }
+        Self::new(numerators, denominator)
+    }
+
+    /// Brings `values` over their least common denominator.
+    pub(super) fn from_rationals(values: &[Rational]) -> Self {
+        let denominator = values.iter().fold(BigInt::from(1), |common, value| {
+            lcm(&common, &value.denominator())
+        });
+        let numerators = values
+            .iter()
+            .map(|value| &*value.numerator() * (&denominator / &*value.denominator()))
+            .collect();
+        Self::new(numerators, denominator)
+    }
+
+    /// Numerators in the order of the unknowns.
+    #[must_use]
+    pub fn numerators(&self) -> &[BigInt] {
+        &self.numerators
+    }
+
+    /// The positive common denominator.
+    #[must_use]
+    pub const fn denominator(&self) -> &BigInt {
+        &self.denominator
+    }
+
+    /// The numerators and the denominator.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<BigInt>, BigInt) {
+        (self.numerators, self.denominator)
+    }
+
+    /// The values in lowest terms.
+    #[must_use]
+    pub fn to_rationals(&self) -> Vec<Rational> {
+        self.numerators
+            .iter()
+            .map(|numerator| Rational::reduce(numerator.clone(), self.denominator.clone()))
+            .collect()
+    }
+}
+
+/// Solutions of a system and of its transpose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScaledPair {
+    /// Solution of `A x = b`.
+    pub primal: ScaledSolution,
+    /// Solution of `A^T y = c`.
+    pub dual: ScaledSolution,
+}

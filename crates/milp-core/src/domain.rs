@@ -190,6 +190,24 @@ impl<T> Interval<T> {
         }
     }
 
+    /// Creates a lower-bounded interval `[lower, +∞)`.
+    #[must_use]
+    pub const fn at_least(lower: T) -> Interval<T> {
+        Interval {
+            lower: Endpoint::Finite(lower),
+            upper: Endpoint::Unbounded,
+        }
+    }
+
+    /// Creates an upper-bounded interval `(-∞, upper]`.
+    #[must_use]
+    pub const fn at_most(upper: T) -> Interval<T> {
+        Interval {
+            lower: Endpoint::Unbounded,
+            upper: Endpoint::Finite(upper),
+        }
+    }
+
     /// Returns a reference to the lower endpoint.
     #[must_use]
     pub const fn lower(&self) -> &Endpoint<T> {

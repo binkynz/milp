@@ -18,8 +18,7 @@ use std::mem;
 use num_bigint::BigInt;
 
 use super::matrix::{Matrix, Row};
-use super::solution::{ScaledSolution, SolveResult};
-use super::{Error, Options};
+use super::{Error, Options, ScaledSolution, SolveResult};
 use crate::integer::word;
 use crate::rational::Rational;
 

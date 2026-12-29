@@ -2,7 +2,7 @@
 
 use num_bigint::BigInt;
 
-use super::solution::ScaledSolution;
+use super::ScaledSolution;
 
 /// One sparse row. Columns are distinct, coefficients are nonzero, and each list is sorted.
 #[derive(Clone, Debug, Default)]

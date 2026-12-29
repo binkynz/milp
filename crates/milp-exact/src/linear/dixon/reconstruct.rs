@@ -11,8 +11,7 @@ use super::euclid::Euclid;
 use super::evaluate::Evaluator;
 use super::field::{DIGIT_BITS, Field};
 use crate::integer::word;
-use crate::linear::solution::ScaledSolution;
-use crate::linear::{Error, Options};
+use crate::linear::{Error, Options, ScaledSolution};
 
 /// The digits found so far, one row of `unknowns` digits per lifting step.
 pub(super) struct Digits<F> {

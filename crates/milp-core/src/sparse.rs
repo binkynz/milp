@@ -31,7 +31,7 @@ pub enum Error {
 
 impl Error {
     fn checked_u32(kind: TableKind, count: usize) -> Result<u32, Error> {
-        u32::try_from(count).map_err(|_| CapacityError::u32_overflow(kind, count).into())
+        kind.check_u32(count).map_err(Into::into)
     }
 }
 

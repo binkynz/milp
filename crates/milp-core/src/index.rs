@@ -57,6 +57,15 @@ impl TableKind {
             TableKind::Holds => "holds",
         }
     }
+
+    /// Converts `value` to a `u32` slot count, returning [`CapacityError`] on overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] when `value > u32::MAX`.
+    pub fn check_u32(self, value: usize) -> Result<u32, CapacityError> {
+        u32::try_from(value).map_err(|_| CapacityError::u32_overflow(self, value))
+    }
 }
 
 impl fmt::Display for TableKind {

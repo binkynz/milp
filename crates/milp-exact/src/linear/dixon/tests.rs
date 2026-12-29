@@ -3,13 +3,11 @@
 use num_bigint::{BigInt, BigUint, Sign};
 use proptest::prelude::*;
 
-use super::bound::max_steps;
 use super::euclid::Euclid;
 use super::evaluate::{Evaluator, LEAF};
 use super::factor::{Factor, Side};
 use super::field::{Field, Prime31};
-use super::residual::Residuals;
-use super::{Factorization, Problem, lift};
+use super::{Factorization, Problem, Residuals, lift, max_steps};
 use crate::integer::Mersenne61;
 use crate::linear::matrix::{Matrix, Row};
 use crate::linear::{Options, ScaledSolution, markowitz};

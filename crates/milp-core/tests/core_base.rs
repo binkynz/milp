@@ -789,4 +789,19 @@ fn coeff_key_range_macros_and_total_eq_slice() {
     ));
     assert!(!total_eq_slice(&[-0.0], &[0.0]));
     assert!(!total_eq_slice(&[1.0], &[1.0, 2.0]));
+
+    assert!(
+        milp_core::util::canonical_zero(-0.0)
+            .total_cmp(&0.0)
+            .is_eq()
+    );
+    assert!(milp_core::util::canonical_zero(3.5).total_cmp(&3.5).is_eq());
+    assert_eq!(Interval::at_least(5_i64).lower(), &Endpoint::Finite(5));
+    assert_eq!(Interval::at_least(5_i64).upper(), &Endpoint::Unbounded);
+    assert_eq!(Interval::at_most(-2_i64).lower(), &Endpoint::Unbounded);
+    assert_eq!(Interval::at_most(-2_i64).upper(), &Endpoint::Finite(-2));
+    assert_eq!(TableKind::Rows.check_u32(7), Ok(7));
+    if usize::BITS > 32 {
+        assert!(TableKind::Rows.check_u32(usize::MAX).is_err());
+    }
 }
