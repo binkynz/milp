@@ -5,7 +5,7 @@ use milp_core::index::TableKind;
 use milp_core::sparse::Scattered;
 use milp_core::util::f64_max;
 
-use crate::engine::basis::Status;
+use crate::engine::basis::{NonbasicStatus, Status};
 use crate::engine::lp::{ScaledLp, ScaledRange};
 use crate::engine::simplex::pricing::{
     effective_dual_tol, effective_primal_tol, place_nonbasic_status, resting_value,
@@ -117,13 +117,13 @@ impl LeavingRow {
 
     /// Leaving nonbasic status assigned after the column exits the basis.
     #[must_use]
-    pub(in crate::engine::simplex) fn leaving_status(self, range: ScaledRange) -> Status {
+    pub(in crate::engine::simplex) fn leaving_status(self, range: ScaledRange) -> NonbasicStatus {
         if range.is_fixed() {
-            Status::Fixed
+            NonbasicStatus::Fixed
         } else if self.excess.total_cmp(&0.0).is_gt() {
-            Status::AtUpper
+            NonbasicStatus::AtUpper
         } else {
-            Status::AtLower
+            NonbasicStatus::AtLower
         }
     }
 }
@@ -281,7 +281,7 @@ pub(in crate::engine::simplex) fn place_nonbasics(
             feasible = false;
         }
         state.basis.set_nonbasic_status(col, target)?;
-        let val = resting_value(range, target)?;
+        let val = resting_value(range, Status::Nonbasic(target))?;
         *state
             .iterate
             .primal
@@ -302,17 +302,17 @@ pub(in crate::engine::simplex) fn normalize_nonbasic_statuses(
     let col_count = state.basis.partition().col_count();
     for idx in 0..col_count {
         let col = Col::new(checked_u32(idx, TableKind::Columns)?);
-        let status = state
+        let Some(nb) = state
             .basis
             .partition()
             .status(col)
-            .ok_or(Error::DimensionMismatch)?;
-        if status.is_basic() {
+            .and_then(Status::as_nonbasic)
+        else {
             continue;
-        }
+        };
         let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-        let next = status.sanitize_nonbasic(range);
-        if next != status {
+        let next = nb.sanitize(range);
+        if next != nb {
             state.basis.set_nonbasic_status(col, next)?;
         }
     }

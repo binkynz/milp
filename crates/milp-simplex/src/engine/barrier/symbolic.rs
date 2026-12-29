@@ -274,8 +274,8 @@ fn build_permuted_sparse_cols(
 ) -> Result<SparseCols, Error> {
     let n_cols = std_lp.col_count();
     let mut ptr = Vec::with_capacity(n_cols.saturating_add(1));
-    let mut row_out = Vec::with_capacity(std_lp.by_col.nnz());
-    let mut val_out = Vec::with_capacity(std_lp.by_col.nnz());
+    let mut row_out = Vec::with_capacity(std_lp.matrix.nnz());
+    let mut val_out = Vec::with_capacity(std_lp.matrix.nnz());
     let mut buf: Vec<(usize, f64)> = Vec::new();
     let mut ops_acc = 0_u64;
     ptr.push(0);
@@ -329,7 +329,7 @@ fn build_adjacency_graph(
 ) -> Result<Adjacency, Error> {
     let dim = std_lp.row_count;
     let mut ptr = Vec::with_capacity(dim.saturating_add(1));
-    let mut idx = Vec::with_capacity(std_lp.by_col.nnz().min(dim.saturating_mul(16)));
+    let mut idx = Vec::with_capacity(std_lp.matrix.nnz().min(dim.saturating_mul(16)));
     let mut mark = vec![0_usize; dim];
     let mut stamp = 0_usize;
     let mut ops_acc = 0_u64;

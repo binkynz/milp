@@ -5,8 +5,8 @@ use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
 use milp_exact::dyadic::mul_pow2;
 
-use super::certify::{nonbasic_exact_value, reconstruct_vec, unscale_dual_vec};
-use crate::engine::basis::{Partition, Status};
+use super::certify::{nonbasic_exact_value, reconstruct_vec};
+use crate::engine::basis::{NonbasicStatus, Partition, Status};
 use crate::engine::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
     solve_basis_exact, solve_basis_pair, solve_farkas_basis,
@@ -248,16 +248,20 @@ fn probe_logical_unbounded(
         };
         let bounds = view.row_bounds(row).ok_or(Error::DimensionMismatch)?;
         let signs: &[i64] = match (status, *bounds.lower(), *bounds.upper()) {
-            (Status::AtLower, _, Endpoint::Unbounded) => &[1],
-            (Status::AtUpper, Endpoint::Unbounded, _) => &[-1],
-            (Status::Free, Endpoint::Unbounded, Endpoint::Unbounded) => &[1, -1],
+            (Status::Nonbasic(NonbasicStatus::AtLower), _, Endpoint::Unbounded) => &[1],
+            (Status::Nonbasic(NonbasicStatus::AtUpper), Endpoint::Unbounded, _) => &[-1],
+            (Status::Nonbasic(NonbasicStatus::Free), Endpoint::Unbounded, Endpoint::Unbounded) => {
+                &[1, -1]
+            }
             (
                 Status::Basic(_)
-                | Status::AtLower
-                | Status::AtUpper
-                | Status::Fixed
-                | Status::Free
-                | Status::SuperBasic,
+                | Status::Nonbasic(
+                    NonbasicStatus::AtLower
+                    | NonbasicStatus::AtUpper
+                    | NonbasicStatus::Fixed
+                    | NonbasicStatus::Free
+                    | NonbasicStatus::SuperBasic,
+                ),
                 _,
                 _,
             ) => continue,
@@ -301,7 +305,7 @@ pub(super) fn try_exact_dual_bound(
     if view.model().row_count() == 0 {
         return Ok(None);
     }
-    if let Some(d_f64) = unscale_dual_vec(scaling, state)
+    if let Some(d_f64) = scaling.unscale_dual_vec(&state.iterate.dual)
         && let Some(dual) = reconstruct_vec(&d_f64, ReconMode::Rational)
         && let Some(bound) = exact_valid_dual_bound(view, &dual)?
     {

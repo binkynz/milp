@@ -7,7 +7,7 @@
 
 pub use crate::engine::{
     BasisSnapshot, BoundError, CertError, CertValue, Coeff, Col, CutId, EngineKind, Error,
-    FarkasCertificate, LpCol, LpOutcome, LpRow, Model, ModelBuilder, ModelError,
+    FarkasCertificate, LpCol, LpOutcome, LpRow, Model, ModelBuilder, ModelError, NonbasicStatus,
     OptimalityCertificate, Policy, PolicyError, Position, PresolveMode, PricingMode,
     ProbeCheckpoint, RunControl, RunLimits, ScalingMode, Session, SolveScratch, SolveStrategy,
     Stage, Status, StopKind, TableauView, Tallies, TrailMark, UnboundedRayCertificate, WorkingView,

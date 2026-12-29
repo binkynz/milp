@@ -22,6 +22,27 @@ pub(crate) use self::slot::{
     ColumnKind, RayHint, checked_u32, classify_col, logical_col, structural_col,
 };
 
+/// Unified result returned by rank-2/rank-3 LP engines (simplex and barrier).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum EngineOutcome<S> {
+    /// Engine converged to a working-tolerance solution payload `S`.
+    Solved(S),
+    /// Problem appears primal-infeasible; optional sparse dual-ray hint in row space.
+    PrimalInfeasible {
+        /// Sparse `(row, multiplier)` hint oriented for Farkas verification, if available.
+        ray_hint: Option<RayHint<LpRow>>,
+    },
+    /// Problem appears dual-infeasible (primal-unbounded); optional sparse primal-ray hint.
+    DualInfeasible {
+        /// Sparse `(col, direction)` recession-ray hint in structural space, if available.
+        ray_hint: Option<RayHint<LpCol>>,
+    },
+    /// Execution stopped early due to a cooperative limit, cutoff, or cancellation.
+    Stopped(StopKind),
+    /// Numerical breakdown prevented further reliable progress in `stage`.
+    Breakdown(Stage),
+}
+
 /// Amortized flops charged per [`milp_core::clock::CounterFamily::Factorisation`] op so
 /// deterministic work aligns with real compute across barrier and sparse simplex.
 pub(crate) const FACTOR_BLOCK_FLOPS: u64 = 256;

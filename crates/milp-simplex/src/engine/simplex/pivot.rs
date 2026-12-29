@@ -6,7 +6,7 @@ use milp_core::util::f64_max;
 
 use super::pricing::{apply_dual_step, pivots_agree};
 use crate::engine::basis::{
-    FloorPivot, PivotOutcome as BasisPivotOutcome, PivotSpec, RefactorReason, Status,
+    FloorPivot, NonbasicStatus, PivotOutcome as BasisPivotOutcome, PivotSpec, RefactorReason,
 };
 use crate::engine::lp::ScaledLp;
 use crate::engine::simplex::{EngineState, SimplexWorkspace};
@@ -22,7 +22,7 @@ pub(crate) struct PivotRequest {
     /// Nonbasic column entering the basis at `leaving`.
     pub(crate) entering: Col,
     /// Nonbasic status assigned to the leaving column.
-    pub(crate) leaving_status: Status,
+    pub(crate) leaving_status: NonbasicStatus,
     /// Finite primal value assigned to the leaving column.
     pub(crate) leaving_bound: f64,
     /// Primal step applied to the entering column (`x_B -= primal_step * alpha`).
@@ -134,8 +134,8 @@ pub(crate) fn apply_pivot_tx(
     let flip_count = req.flip_count.min(ws.ratio.flips().len());
     for &(col, target, width) in ws.ratio.flips().iter().take(flip_count) {
         let next_status = match target {
-            BoundSide::Lower => Status::AtLower,
-            BoundSide::Upper => Status::AtUpper,
+            BoundSide::Lower => NonbasicStatus::AtLower,
+            BoundSide::Upper => NonbasicStatus::AtUpper,
         };
         let delta = match target {
             BoundSide::Upper => width,

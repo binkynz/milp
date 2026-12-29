@@ -7,7 +7,6 @@ pub(super) mod build;
 mod select;
 
 use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
-use milp_core::sparse::Lines;
 use milp_core::util::u32_to_usize;
 
 use self::active::{Active, LoadScratch, SchurLimits};
@@ -47,12 +46,9 @@ impl<K: Key> Default for PermPair<K> {
     }
 }
 
-/// Unit lower-triangular factor `L` stored directly in synchronized CSC/CSR [`Lines`].
-#[derive(Clone, Debug)]
-pub(super) struct LowerFactor {
-    pub(super) cols: Lines<Position, f64>,
-    pub(super) rows: Lines<Position, f64>,
-}
+/// Unit lower-triangular factor `L` stored directly in a synchronized CSC/CSR
+/// [`milp_core::sparse::Matrix`].
+pub(super) type LowerFactor = milp_core::sparse::Matrix<Position, Position, f64>;
 
 /// Mutable upper-triangular core `U` backed by [`PeerMatrix`] for O(1) Forrest-Tomlin updates.
 #[derive(Clone, Debug)]
@@ -128,7 +124,6 @@ impl Factorization {
     #[must_use]
     pub(super) fn current_nnz(&self) -> usize {
         self.lower
-            .cols
             .nnz()
             .saturating_add(self.upper.nnz())
             .saturating_add(self.etas.eta_nnz())
@@ -435,7 +430,7 @@ fn factorize_single_tier(
         &mut work.load,
         &mut work.spare_upper,
     )?;
-    let initial_nnz = lower.cols.nnz().saturating_add(upper.nnz());
+    let initial_nnz = lower.nnz().saturating_add(upper.nnz());
     let factor = Factorization {
         row_perm: work.pivots.row_perm.clone(),
         col_perm: work.pivots.col_perm.clone(),

@@ -4,9 +4,9 @@
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{IndexVec, TableKind, define_index_id};
-use milp_core::sparse::Lines;
+use milp_core::sparse::{Lines, Matrix};
 use milp_core::units::Peak;
-use milp_core::util::{f64_max, usize_to_u64};
+use milp_core::util::{f64_max, max_finite_abs, usize_to_u64};
 
 use super::point::BarrierPoint;
 use crate::engine::lp::{ScaledLp, ScaledRange};
@@ -56,8 +56,7 @@ pub(super) enum StandardResult {
 #[derive(Debug)]
 pub(super) struct StandardForm {
     pub(super) row_count: usize,
-    pub(super) by_col: Lines<LpRow, f64>,
-    pub(super) by_row: Lines<StdCol, f64>,
+    pub(super) matrix: Matrix<LpRow, StdCol, f64>,
     pub(super) rhs: Vec<f64>,
     pub(super) costs: Vec<f64>,
     pub(super) kinds: Vec<VarKind>,
@@ -185,11 +184,11 @@ impl StandardForm {
             });
         }
 
-        let by_row = by_col.transpose::<StdCol>()?;
+        let matrix = Matrix::from_columns(by_col)?;
 
         for row_idx in 0..row_count {
             let lp_row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
-            let (cols, _) = by_row.line(lp_row.get()).ok_or(Error::DimensionMismatch)?;
+            let (cols, _) = matrix.row(lp_row).ok_or(Error::DimensionMismatch)?;
             if cols.is_empty() {
                 let b = *rhs.get(row_idx).ok_or(Error::DimensionMismatch)?;
                 if b.abs().total_cmp(&feas_tol).is_gt() {
@@ -201,14 +200,13 @@ impl StandardForm {
             }
         }
 
-        let b_norm = slice_inf_norm(&rhs);
-        let c_norm = slice_inf_norm(&costs);
-        let u_norm = slice_inf_norm(&boxed_upper);
+        let b_norm = max_finite_abs(&rhs);
+        let c_norm = max_finite_abs(&costs);
+        let u_norm = max_finite_abs(&boxed_upper);
 
         Ok(StandardResult::Ready(Box::new(Self {
             row_count,
-            by_col,
-            by_row,
+            matrix,
             rhs,
             costs,
             kinds,
@@ -238,13 +236,17 @@ impl StandardForm {
     /// Column slice `(rows, vals)` for internal column index `idx`.
     pub(super) fn col(&self, idx: usize) -> Result<(&[LpRow], &[f64]), Error> {
         let raw = checked_u32(idx, TableKind::IndexTable)?;
-        self.by_col.line(raw).ok_or(Error::DimensionMismatch)
+        self.matrix
+            .col(StdCol::new(raw))
+            .ok_or(Error::DimensionMismatch)
     }
 
     /// Row slice `(cols, vals)` for constraint row `row`.
     pub(super) fn row(&self, row: usize) -> Result<(&[StdCol], &[f64]), Error> {
         let raw = checked_u32(row, TableKind::Rows)?;
-        self.by_row.line(raw).ok_or(Error::DimensionMismatch)
+        self.matrix
+            .row(LpRow::new(raw))
+            .ok_or(Error::DimensionMismatch)
     }
 
     /// Maps an HSD iterate `(x_std, y, tau)` back to a validated [`BarrierPoint`] in `ScaledLp`
@@ -437,14 +439,4 @@ fn dual_slack_violation(range: ScaledRange, rc: f64) -> f64 {
         (false, true) => f64_max(rc, 0.0),
         (false, false) => rc.abs(),
     }
-}
-
-fn slice_inf_norm(vals: &[f64]) -> f64 {
-    let mut peak = Peak::ZERO;
-    for &v in vals {
-        if v.is_finite() {
-            peak.raise(v.abs());
-        }
-    }
-    peak.get()
 }

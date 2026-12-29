@@ -49,7 +49,7 @@ pub(super) fn solve_hsd(
 
     if std_lp.col_count() == 0 {
         let point = std_lp.to_barrier_point(lp, &[], &vec![0.0; std_lp.row_count], 1.0)?;
-        return Ok(BarrierOutcome::Converged(point));
+        return Ok(BarrierOutcome::Solved(point));
     }
 
     let symbolic = match SymbolicFactor::build(&std_lp, control) {
@@ -173,5 +173,5 @@ fn solve_empty_rows(lp: &ScaledLp, policy: &Policy) -> Result<BarrierOutcome, Er
         dual_residual,
         0.0,
     )?;
-    Ok(BarrierOutcome::Converged(point))
+    Ok(BarrierOutcome::Solved(point))
 }

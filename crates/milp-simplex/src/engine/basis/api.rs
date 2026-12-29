@@ -10,7 +10,7 @@ use super::dd_refine::refine_ftran;
 use super::eta::{push_update, push_update_cached};
 use super::lu::build::RawLines;
 use super::lu::{Factorization, SingularInfo};
-use super::partition::{Partition, Status};
+use super::partition::{NonbasicStatus, Partition, Status};
 use super::solve::{SolveScratch, ftran_for_pivot_sparse, ftran_sparse, ftran_tau_sparse};
 use crate::engine::lp::{ScaledLp, WorkingView};
 use crate::engine::types::{
@@ -34,7 +34,7 @@ pub(crate) enum FactorPrecision {
 pub(crate) enum RepairMode {
     /// Place each ejected column at its canonical resting bound status.
     RestingBound,
-    /// Mark each ejected column [`Status::SuperBasic`] (used by crossover).
+    /// Mark each ejected column [`NonbasicStatus::SuperBasic`] (used by crossover).
     EjectToSuperBasic,
 }
 
@@ -65,7 +65,7 @@ pub(crate) struct PivotSpec {
     /// Nonbasic extended column entering the basis at `leaving`.
     pub entering: Col,
     /// Nonbasic status assigned to the leaving column.
-    pub leaving_status: Status,
+    pub leaving_status: NonbasicStatus,
     /// Observed absolute residual drift from the pivot step.
     pub residual: f64,
 }
@@ -386,8 +386,8 @@ pub(super) fn repair_singular_slots(
         let log = logical_col(ctx.var_count, row)?;
         let leaving = partition.basic_col(slot).ok_or(Error::DimensionMismatch)?;
         let status = match ctx.mode {
-            RepairMode::EjectToSuperBasic => Status::SuperBasic,
-            RepairMode::RestingBound => Status::default_nonbasic(
+            RepairMode::EjectToSuperBasic => NonbasicStatus::SuperBasic,
+            RepairMode::RestingBound => NonbasicStatus::default_for_bounds(
                 ctx.view
                     .col_bounds(leaving)
                     .ok_or(Error::DimensionMismatch)?,
@@ -395,15 +395,12 @@ pub(super) fn repair_singular_slots(
         };
         let _ = partition.swap(slot, log, status)?;
         let _ = singular_slots.insert(slot);
-        repaired_slots.push((slot, leaving, status));
+        repaired_slots.push((slot, leaving, Status::Nonbasic(status)));
     }
     Ok(())
 }
 
 pub(super) fn validate_pivot_spec(partition: &Partition, spec: PivotSpec) -> Result<(), Error> {
-    if spec.leaving_status.is_basic() {
-        return Err(Error::InvalidModel(ModelError::ExpectedNonbasicStatus));
-    }
     let entering = partition
         .status(spec.entering)
         .ok_or(Error::DimensionMismatch)?;

@@ -8,11 +8,9 @@ use crate::engine::types::{
     Coeff, Col, ColumnKind, Error, LpRow, ModelError, Position, classify_col, logical_col,
 };
 
-/// Partition status of an extended column relative to the active simplex basis.
+/// Nonbasic column resting status relative to its bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Status {
-    /// Column occupies the given slot inside the active basis.
-    Basic(Position),
+pub enum NonbasicStatus {
     /// Nonbasic column resting at its finite lower bound.
     AtLower,
     /// Nonbasic column resting at its finite upper bound.
@@ -25,37 +23,16 @@ pub enum Status {
     SuperBasic,
 }
 
-impl Status {
-    /// Returns `true` when the column belongs to the active basis.
-    #[must_use]
-    pub const fn is_basic(self) -> bool {
-        matches!(self, Self::Basic(_))
-    }
-
-    /// Returns `true` when the column is outside the active basis.
-    #[must_use]
-    pub const fn is_nonbasic(self) -> bool {
-        !self.is_basic()
-    }
-
+impl NonbasicStatus {
     /// Returns `true` when the column rests on a lower, upper, or fixed bound.
     #[must_use]
     pub const fn is_at_bound(self) -> bool {
         matches!(self, Self::AtLower | Self::AtUpper | Self::Fixed)
     }
 
-    /// Returns the occupied basis slot when `self` is [`Status::Basic`].
-    #[must_use]
-    pub const fn basis_position(self) -> Option<Position> {
-        match self {
-            Self::Basic(pos) => Some(pos),
-            Self::AtLower | Self::AtUpper | Self::Fixed | Self::Free | Self::SuperBasic => None,
-        }
-    }
-
     /// Selects the canonical nonbasic status for exact interval `bounds`.
     #[must_use]
-    pub fn default_nonbasic(bounds: Interval<Coeff>) -> Self {
+    pub fn default_for_bounds(bounds: Interval<Coeff>) -> Self {
         match (*bounds.lower(), *bounds.upper()) {
             (Endpoint::Finite(lo), Endpoint::Finite(hi)) if lo == hi => Self::Fixed,
             (Endpoint::Finite(_), _) => Self::AtLower,
@@ -66,7 +43,7 @@ impl Status {
 
     /// Clamps a nonbasic status to one valid for `range`, preserving already-valid statuses.
     #[must_use]
-    pub(crate) fn sanitize_nonbasic(self, range: ScaledRange) -> Self {
+    pub(crate) fn sanitize(self, range: ScaledRange) -> Self {
         match (self, range.is_lower_finite(), range.is_upper_finite()) {
             _ if range.is_fixed() => Self::Fixed,
             (Self::AtUpper, _, true) | (_, false, true) => Self::AtUpper,
@@ -77,7 +54,7 @@ impl Status {
 
     /// Clamps a nonbasic status to one valid for exact interval `bounds`, preserving valid statuses.
     #[must_use]
-    pub(crate) fn sanitize_nonbasic_exact(self, bounds: Interval<Coeff>) -> Self {
+    pub(crate) fn sanitize_exact(self, bounds: Interval<Coeff>) -> Self {
         match (self, bounds.lower().as_finite(), bounds.upper().as_finite()) {
             (_, Some(lo), Some(hi)) if lo == hi => Self::Fixed,
             (Self::AtUpper, _, Some(_)) | (_, None, Some(_)) => Self::AtUpper,
@@ -94,12 +71,7 @@ impl Status {
             Self::AtLower if (-rc).total_cmp(&tol).is_gt() => -rc,
             Self::AtUpper if rc.total_cmp(&tol).is_gt() => rc,
             Self::Free | Self::SuperBasic if rc.abs().total_cmp(&tol).is_gt() => rc.abs(),
-            Self::Basic(_)
-            | Self::Fixed
-            | Self::AtLower
-            | Self::AtUpper
-            | Self::Free
-            | Self::SuperBasic => 0.0,
+            Self::Fixed | Self::AtLower | Self::AtUpper | Self::Free | Self::SuperBasic => 0.0,
         }
     }
 
@@ -117,12 +89,77 @@ impl Status {
                     -1.0
                 })
             }
-            Self::Basic(_)
-            | Self::Fixed
-            | Self::AtLower
-            | Self::AtUpper
-            | Self::Free
-            | Self::SuperBasic => None,
+            Self::Fixed | Self::AtLower | Self::AtUpper | Self::Free | Self::SuperBasic => None,
+        }
+    }
+}
+
+/// Partition status of an extended column relative to the active simplex basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// Column occupies the given slot inside the active basis.
+    Basic(Position),
+    /// Column is outside the active basis with a statically guaranteed [`NonbasicStatus`].
+    Nonbasic(NonbasicStatus),
+}
+
+impl Status {
+    /// Returns `true` when the column belongs to the active basis.
+    #[must_use]
+    pub const fn is_basic(self) -> bool {
+        matches!(self, Self::Basic(_))
+    }
+
+    /// Returns `true` when the column is outside the active basis.
+    #[must_use]
+    pub const fn is_nonbasic(self) -> bool {
+        matches!(self, Self::Nonbasic(_))
+    }
+
+    /// Returns `true` when the column rests on a lower, upper, or fixed bound.
+    #[must_use]
+    pub const fn is_at_bound(self) -> bool {
+        match self {
+            Self::Basic(_) => false,
+            Self::Nonbasic(nb) => nb.is_at_bound(),
+        }
+    }
+
+    /// Returns the occupied basis slot when `self` is [`Status::Basic`].
+    #[must_use]
+    pub const fn basis_position(self) -> Option<Position> {
+        match self {
+            Self::Basic(pos) => Some(pos),
+            Self::Nonbasic(_) => None,
+        }
+    }
+
+    /// Returns the nonbasic resting status when `self` is [`Status::Nonbasic`].
+    #[must_use]
+    pub const fn as_nonbasic(self) -> Option<NonbasicStatus> {
+        match self {
+            Self::Basic(_) => None,
+            Self::Nonbasic(nb) => Some(nb),
+        }
+    }
+
+    /// Returns the magnitude by which finite reduced cost `rc` violates dual feasibility past
+    /// `tol`, or `0.0` when basic, dual-feasible, or non-applicable.
+    #[must_use]
+    pub fn dual_violation(self, rc: f64, tol: f64) -> f64 {
+        match self {
+            Self::Basic(_) => 0.0,
+            Self::Nonbasic(nb) => nb.dual_violation(rc, tol),
+        }
+    }
+
+    /// Returns the improving step direction (`+1.0` or `-1.0`) when finite reduced cost `rc`
+    /// violates dual feasibility past `tol`.
+    #[must_use]
+    pub fn entering_sign(self, rc: f64, tol: f64) -> Option<f64> {
+        match self {
+            Self::Basic(_) => None,
+            Self::Nonbasic(nb) => nb.entering_sign(rc, tol),
         }
     }
 }
@@ -168,14 +205,15 @@ pub(crate) struct Partition {
 }
 
 impl Partition {
-    /// Creates an all-logical basis with structural columns initially placed at [`Status::AtLower`].
+    /// Creates an all-logical basis with structural columns initially placed at
+    /// [`NonbasicStatus::AtLower`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::Capacity`] if `var_count + row_count` exceeds `u32::MAX`.
     pub(crate) fn logical(var_count: usize, row_count: usize) -> Result<Self, Error> {
         Self::from_nonbasic(
-            std::iter::repeat_n(Status::AtLower, var_count),
+            std::iter::repeat_n(NonbasicStatus::AtLower, var_count),
             var_count,
             row_count,
         )
@@ -193,17 +231,21 @@ impl Partition {
         var_count: usize,
         row_count: usize,
     ) -> Result<Self, Error> {
-        Self::from_nonbasic(bounds.map(Status::default_nonbasic), var_count, row_count)
+        Self::from_nonbasic(
+            bounds.map(NonbasicStatus::default_for_bounds),
+            var_count,
+            row_count,
+        )
     }
 
     /// Creates an all-logical basis with caller-selected nonbasic structural statuses.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Capacity`] on overflow, [`Error::InvalidModel`] if any supplied status is
-    /// basic, or [`Error::DimensionMismatch`] if the iterator length differs from `var_count`.
+    /// Returns [`Error::Capacity`] on overflow or [`Error::DimensionMismatch`] if the iterator
+    /// length differs from `var_count`.
     pub(crate) fn from_nonbasic(
-        statuses: impl Iterator<Item = Status>,
+        statuses: impl Iterator<Item = NonbasicStatus>,
         var_count: usize,
         row_count: usize,
     ) -> Result<Self, Error> {
@@ -212,10 +254,7 @@ impl Partition {
         let mut col_status = IndexVec::with_capacity(total);
 
         for status in statuses {
-            if status.is_basic() {
-                return Err(Error::InvalidModel(ModelError::ExpectedNonbasicStatus));
-            }
-            let _ = col_status.push(status)?;
+            let _ = col_status.push(Status::Nonbasic(status))?;
         }
         if col_status.len() != var_count {
             return Err(Error::DimensionMismatch);
@@ -263,16 +302,13 @@ impl Partition {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] if `pos` or `entering` is out of bounds, or
-    /// [`Error::InvalidModel`] if `leaving_status` is basic or `entering` is already basic.
+    /// [`Error::InvalidModel`] if `entering` is already basic.
     pub(crate) fn swap(
         &mut self,
         pos: Position,
         entering: Col,
-        leaving_status: Status,
+        leaving_status: NonbasicStatus,
     ) -> Result<Col, Error> {
-        if leaving_status.is_basic() {
-            return Err(Error::InvalidModel(ModelError::ExpectedNonbasicStatus));
-        }
         let entering_state = self
             .col_status
             .get(entering)
@@ -291,7 +327,7 @@ impl Partition {
         *self
             .col_status
             .get_mut(leaving)
-            .ok_or(Error::DimensionMismatch)? = leaving_status;
+            .ok_or(Error::DimensionMismatch)? = Status::Nonbasic(leaving_status);
         *self
             .col_status
             .get_mut(entering)
@@ -304,11 +340,12 @@ impl Partition {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] if `col` is out of range, or [`Error::InvalidModel`]
-    /// if either the current or requested status is basic.
-    pub(crate) fn set_nonbasic_status(&mut self, col: Col, status: Status) -> Result<(), Error> {
-        if status.is_basic() {
-            return Err(Error::InvalidModel(ModelError::ExpectedNonbasicStatus));
-        }
+    /// if the current status is basic.
+    pub(crate) fn set_nonbasic_status(
+        &mut self,
+        col: Col,
+        status: NonbasicStatus,
+    ) -> Result<(), Error> {
         let slot = self
             .col_status
             .get_mut(col)
@@ -316,7 +353,7 @@ impl Partition {
         if slot.is_basic() {
             return Err(Error::InvalidModel(ModelError::ColumnAlreadyBasic));
         }
-        *slot = status;
+        *slot = Status::Nonbasic(status);
         Ok(())
     }
 
@@ -411,6 +448,29 @@ impl Partition {
         }
     }
 
+    /// Clamps every nonbasic status in `self` to one valid for `lp`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Capacity`] on column index overflow.
+    pub(crate) fn sanitize_nonbasic_statuses(
+        &mut self,
+        lp: &crate::engine::lp::ScaledLp,
+    ) -> Result<(), Error> {
+        for (idx, &range) in lp.bounds().as_slice().iter().enumerate() {
+            let raw = u32::try_from(idx)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Columns, idx))?;
+            let col = Col::new(raw);
+            if let Some(nb) = self.status(col).and_then(Status::as_nonbasic) {
+                let next = nb.sanitize(range);
+                if next != nb {
+                    self.set_nonbasic_status(col, next)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verifies that `basis_header` and `col_status` form a consistent bijection.
     ///
     /// # Errors
@@ -440,6 +500,116 @@ impl Partition {
             return Err(Error::DimensionMismatch);
         }
         Ok(())
+    }
+}
+
+/// Unified partition projection builder shared by basis crush, uncrush, and cut migration.
+pub(crate) struct BasisProjector<'a> {
+    part: Partition,
+    target_var_count: usize,
+    source_snap: &'a BasisSnapshot,
+    free_slots: Vec<(Position, NonbasicStatus)>,
+}
+
+impl<'a> BasisProjector<'a> {
+    /// Initializes a logical target partition from `target_var_bounds` ready to project
+    /// nonbasic structurals, nonbasic logicals, and basic structurals from `source_snap`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Capacity`] or [`Error::DimensionMismatch`] on invalid dimensions.
+    pub(crate) fn new(
+        target_var_bounds: impl Iterator<Item = Interval<Coeff>>,
+        target_var_count: usize,
+        target_row_count: usize,
+        source_snap: &'a BasisSnapshot,
+    ) -> Result<Self, Error> {
+        let part =
+            Partition::logical_with_bounds(target_var_bounds, target_var_count, target_row_count)?;
+        Ok(Self {
+            part,
+            target_var_count,
+            source_snap,
+            free_slots: Vec::new(),
+        })
+    }
+
+    /// Copies `src_col`'s nonbasic status (if nonbasic) onto `dst_col`, sanitized to `dst_bounds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] or [`Error::InvalidModel`] on invalid columns.
+    pub(crate) fn copy_nonbasic_var(
+        &mut self,
+        src_col: milp_core::coord::LpCol,
+        dst_col: milp_core::coord::LpCol,
+        dst_bounds: Interval<Coeff>,
+    ) -> Result<(), Error> {
+        let src = crate::engine::types::structural_col(src_col);
+        if let Some(nb) = self
+            .source_snap
+            .col_status()
+            .get(src)
+            .copied()
+            .and_then(Status::as_nonbasic)
+        {
+            self.part.set_nonbasic_status(
+                crate::engine::types::structural_col(dst_col),
+                nb.sanitize_exact(dst_bounds),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Records a target logical slot vacated by a surviving nonbasic source logical column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Capacity`] if the target logical column overflows `u32`.
+    pub(crate) fn record_vacated_row(
+        &mut self,
+        src_logical: Col,
+        dst_row: LpRow,
+        dst_bounds: Interval<Coeff>,
+    ) -> Result<(), Error> {
+        if let Some(nb) = self
+            .source_snap
+            .col_status()
+            .get(src_logical)
+            .copied()
+            .and_then(Status::as_nonbasic)
+            && let Some(pos) = self
+                .part
+                .position_of(logical_col(self.target_var_count, dst_row)?)
+        {
+            self.free_slots.push((pos, nb.sanitize_exact(dst_bounds)));
+        }
+        Ok(())
+    }
+
+    /// Swaps each target structural column yielded by `basic_targets` into the next vacated
+    /// logical slot in canonical order and returns the completed [`Partition`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] or [`Error::InvalidModel`] if a swap violates
+    /// bijection invariants.
+    pub(crate) fn finish(
+        mut self,
+        basic_targets: impl IntoIterator<Item = milp_core::coord::LpCol>,
+    ) -> Result<Partition, Error> {
+        let mut slots = self.free_slots.into_iter();
+        for dst_col in basic_targets {
+            let Some((pos, leaving_status)) = slots.next() else {
+                break;
+            };
+            let _ = self.part.swap(
+                pos,
+                crate::engine::types::structural_col(dst_col),
+                leaving_status,
+            )?;
+        }
+        Ok(self.part)
     }
 }
 

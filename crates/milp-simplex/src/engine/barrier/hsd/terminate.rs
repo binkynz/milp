@@ -51,7 +51,7 @@ pub(super) fn check_termination(
             && gap_rel.total_cmp(&opt_tol).is_le()
         {
             let point = std_lp.to_barrier_point(lp, &pt.x, &pt.y, tau)?;
-            return Ok(Some(BarrierOutcome::Converged(point)));
+            return Ok(Some(BarrierOutcome::Solved(point)));
         }
 
         // HSD infeasibility detection when tau becomes negligible relative to kappa.

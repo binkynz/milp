@@ -2,15 +2,15 @@
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{IndexVec, TableKind};
-use milp_core::units::Peak;
+use milp_core::units::{FiniteF64, Peak};
 use milp_core::util::usize_to_u64;
 use milp_exact::dyadic::mul_pow2;
 
 use super::SimplexWorkspace;
 use super::pricing::resting_value;
-#[cfg(test)]
-use crate::engine::basis::Status;
 use crate::engine::basis::{Basis, Partition};
+#[cfg(test)]
+use crate::engine::basis::{NonbasicStatus, Status};
 use crate::engine::lp::{ScaledLp, Scaling};
 use crate::engine::types::{
     Col, ColumnKind, Error, LpCol, LpRow, Policy, RunControl, Stage, checked_u32, classify_col,
@@ -298,110 +298,113 @@ impl Iterate {
     }
 
     /// Maximum absolute primal row activity residual `||A x - s||_inf` in scaled space.
-    #[must_use]
-    pub(crate) fn max_primal_residual(&self, lp: &ScaledLp) -> f64 {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] on mismatched dimensions, [`Error::Capacity`] on row
+    /// index overflow, or [`Error::NumericalFailure`] if any residual term is non-finite.
+    pub(crate) fn max_primal_residual(&self, lp: &ScaledLp) -> Result<FiniteF64, Error> {
         let var_count = lp.var_count();
         let row_count = lp.row_count();
         let mut peak = Peak::ZERO;
         for row_idx in 0..row_count {
-            let Ok(raw) = u32::try_from(row_idx) else {
-                return f64::NAN;
-            };
-            let row = LpRow::new(raw);
-            let Some((cols, vals)) = lp.row(row) else {
-                return f64::NAN;
-            };
-            let Ok(log_col) = logical_col(var_count, row) else {
-                return f64::NAN;
-            };
-            let Some(&slack) = self.primal.get(log_col) else {
-                return f64::NAN;
-            };
+            let row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
+            let (cols, vals) = lp.row(row).ok_or(Error::DimensionMismatch)?;
+            let log_col = logical_col(var_count, row)?;
+            let slack = *self.primal.get(log_col).ok_or(Error::DimensionMismatch)?;
             let mut res = -slack;
             for (&lp_col, &val) in cols.iter().zip(vals) {
-                let Some(&x) = self.primal.get(structural_col(lp_col)) else {
-                    return f64::NAN;
-                };
+                let x = *self
+                    .primal
+                    .get(structural_col(lp_col))
+                    .ok_or(Error::DimensionMismatch)?;
                 res += val * x;
             }
-            if !res.is_finite() {
-                return f64::NAN;
-            }
-            peak.raise(res.abs());
+            let mag = FiniteF64::new(res.abs()).map_err(|_| Error::NumericalFailure {
+                stage: Stage::Solve,
+            })?;
+            peak.raise(mag.get());
         }
-        peak.get()
+        FiniteF64::new(peak.get()).map_err(|_| Error::NumericalFailure {
+            stage: Stage::Solve,
+        })
     }
 
     /// Maximum absolute dual residual on basic columns `|c_B - [A, -I]_B^T y|`.
-    #[must_use]
-    pub(crate) fn max_dual_residual(&self, lp: &ScaledLp, partition: &Partition) -> f64 {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] on mismatched dimensions or
+    /// [`Error::NumericalFailure`] if any residual term is non-finite.
+    pub(crate) fn max_dual_residual(
+        &self,
+        lp: &ScaledLp,
+        partition: &Partition,
+    ) -> Result<FiniteF64, Error> {
         let var_count = lp.var_count();
         let row_count = lp.row_count();
         let mut peak = Peak::ZERO;
         for (_, &col) in partition.basic_cols().iter() {
-            let Some(kind) = classify_col(var_count, row_count, col) else {
-                return f64::NAN;
-            };
+            let kind = classify_col(var_count, row_count, col).ok_or(Error::DimensionMismatch)?;
             let res = match kind {
                 ColumnKind::Structural(lp_col) => {
-                    let Some(mut rc) = lp.min_cost(col) else {
-                        return f64::NAN;
-                    };
-                    let Some((rows, vals)) = lp.col(lp_col) else {
-                        return f64::NAN;
-                    };
+                    let mut rc = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
+                    let (rows, vals) = lp.col(lp_col).ok_or(Error::DimensionMismatch)?;
                     for (&row, &val) in rows.iter().zip(vals) {
-                        let Some(&y) = self.dual.get(row) else {
-                            return f64::NAN;
-                        };
+                        let y = *self.dual.get(row).ok_or(Error::DimensionMismatch)?;
                         rc -= val * y;
                     }
                     rc
                 }
-                ColumnKind::Logical(row) => {
-                    let Some(&y) = self.dual.get(row) else {
-                        return f64::NAN;
-                    };
-                    y
-                }
+                ColumnKind::Logical(row) => *self.dual.get(row).ok_or(Error::DimensionMismatch)?,
             };
-            if !res.is_finite() {
-                return f64::NAN;
-            }
-            peak.raise(res.abs());
+            let mag = FiniteF64::new(res.abs()).map_err(|_| Error::NumericalFailure {
+                stage: Stage::Solve,
+            })?;
+            peak.raise(mag.get());
         }
-        peak.get()
+        FiniteF64::new(peak.get()).map_err(|_| Error::NumericalFailure {
+            stage: Stage::Solve,
+        })
     }
 
-    /// Minimization-oriented scaled dual objective `sum_{j in N} rc_j * x_j`.
+    /// Minimization-oriented scaled dual objective `sum_{j in N} rc_j * x_j`, returning
+    /// `Ok(None)` when the dual objective is unbounded below (`-inf`).
     #[cfg(test)]
-    #[must_use]
-    pub(crate) fn dual_objective(&self, lp: &ScaledLp, partition: &Partition) -> f64 {
+    pub(crate) fn dual_objective(
+        &self,
+        lp: &ScaledLp,
+        partition: &Partition,
+    ) -> Result<Option<FiniteF64>, Error> {
         let mut obj = 0.0_f64;
         for (col, &status) in partition.col_status().iter() {
             if status.is_basic() {
                 continue;
             }
-            let Some(&rc) = self.reduced_costs.get(col) else {
-                return f64::NAN;
-            };
+            let rc = *self
+                .reduced_costs
+                .get(col)
+                .ok_or(Error::DimensionMismatch)?;
             if rc == 0.0 {
                 continue;
             }
-            let Some(range) = lp.col_bounds(col) else {
-                return f64::NAN;
-            };
+            let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
             let val = match status {
-                Status::AtLower | Status::Fixed => range.lower(),
-                Status::AtUpper => range.upper(),
-                Status::Free | Status::SuperBasic | Status::Basic(_) => return f64::NEG_INFINITY,
+                Status::Nonbasic(NonbasicStatus::AtLower | NonbasicStatus::Fixed) => range.lower(),
+                Status::Nonbasic(NonbasicStatus::AtUpper) => range.upper(),
+                Status::Nonbasic(NonbasicStatus::Free | NonbasicStatus::SuperBasic)
+                | Status::Basic(_) => return Ok(None),
             };
             if val.is_finite() {
                 obj += rc * val;
             } else {
-                return f64::NEG_INFINITY;
+                return Ok(None);
             }
         }
-        obj
+        FiniteF64::new(obj)
+            .map(Some)
+            .map_err(|_| Error::NumericalFailure {
+                stage: Stage::Solve,
+            })
     }
 }

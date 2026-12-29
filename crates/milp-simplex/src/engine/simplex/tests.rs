@@ -35,7 +35,7 @@ use super::weights::{
 };
 use super::{EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual, solve_primal};
 use crate::engine::basis::{
-    Basis, Partition, PivotOutcome, PivotSpec, RefactorReason, RepairMode, Status,
+    Basis, NonbasicStatus, Partition, PivotOutcome, PivotSpec, RefactorReason, RepairMode, Status,
 };
 use crate::engine::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
@@ -151,9 +151,12 @@ fn build_basis_rhs(view: WorkingView<'_>, state: &EngineState) -> BasisRhs {
         }
         let iv = view.col_bounds(col).expect("bounds");
         let val = match status {
-            Status::AtLower | Status::Fixed => iv.lower().finite().expect("finite lower"),
-            Status::AtUpper => iv.upper().finite().expect("finite upper"),
-            Status::Free | Status::SuperBasic | Status::Basic(_) => Coeff::ZERO,
+            Status::Nonbasic(NonbasicStatus::AtLower | NonbasicStatus::Fixed) => {
+                iv.lower().finite().expect("finite lower")
+            }
+            Status::Nonbasic(NonbasicStatus::AtUpper) => iv.upper().finite().expect("finite upper"),
+            Status::Nonbasic(NonbasicStatus::Free | NonbasicStatus::SuperBasic)
+            | Status::Basic(_) => Coeff::ZERO,
         };
         if !val.is_zero() {
             nonbasic.push((col, val));
@@ -202,9 +205,12 @@ fn certify_optimal(view: WorkingView<'_>, state: &EngineState) -> OptimalityCert
                 .expect("st");
             let iv = view.var_bounds(lp_col).expect("iv");
             let v = match status {
-                Status::AtLower | Status::Fixed => iv.lower().finite().expect("lo"),
-                Status::AtUpper => iv.upper().finite().expect("hi"),
-                Status::Free | Status::SuperBasic | Status::Basic(_) => Coeff::ZERO,
+                Status::Nonbasic(NonbasicStatus::AtLower | NonbasicStatus::Fixed) => {
+                    iv.lower().finite().expect("lo")
+                }
+                Status::Nonbasic(NonbasicStatus::AtUpper) => iv.upper().finite().expect("hi"),
+                Status::Nonbasic(NonbasicStatus::Free | NonbasicStatus::SuperBasic)
+                | Status::Basic(_) => Coeff::ZERO,
             };
             *primal.get_mut(lp_col).expect("slot") = CertValue::from_i64(v.get());
         }
@@ -478,7 +484,11 @@ fn edge_weight_engine_init_overflow_devex_and_partial_repair() {
     dw.repair_dual(
         &lp,
         &part,
-        &[(Position::new(0), structural_col(x0), Status::AtLower)],
+        &[(
+            Position::new(0),
+            structural_col(x0),
+            Status::Nonbasic(NonbasicStatus::AtLower),
+        )],
     )
     .expect("repair");
     assert!((dw.weight(Position::new(1)).expect("w1") - untouched_before).abs() < 1e-12);
@@ -656,11 +666,11 @@ fn beale_cycling_lp_certified_optimal_both_engines() {
     ] {
         let p = policy.with_pricing(pricing);
         let (d_out, d_state, _, _) = run_dual(view, &p, RunLimits::unbounded());
-        assert_eq!(d_out, PhaseOutcome::Optimal);
+        assert_eq!(d_out, PhaseOutcome::Solved(()));
         let d_cert = certify_optimal(view, &d_state);
 
         let (p_out, p_state, _, _) = run_primal(view, &p, RunLimits::unbounded());
-        assert_eq!(p_out, PhaseOutcome::Optimal);
+        assert_eq!(p_out, PhaseOutcome::Solved(()));
         let p_cert = certify_optimal(view, &p_state);
 
         assert_eq!(d_cert.objective(), p_cert.objective());
@@ -677,7 +687,7 @@ fn sense_offset_empty_ranged_eq_free_fixed_infeasible_unbounded() {
         &Policy::new(),
         RunLimits::unbounded(),
     );
-    assert_eq!(ed, PhaseOutcome::Optimal);
+    assert_eq!(ed, PhaseOutcome::Solved(()));
 
     let mut b0 = Model::builder().with_sense(ObjSense::Maximize);
     b0.set_obj_offset(7).expect("off");
@@ -697,8 +707,8 @@ fn sense_offset_empty_ranged_eq_free_fixed_infeasible_unbounded() {
     let v0 = WorkingView::from_model(&m0);
     let (dual_out0, dual_state0, _, _) = run_dual(v0, &Policy::new(), RunLimits::unbounded());
     let (primal_out0, primal_state0, _, _) = run_primal(v0, &Policy::new(), RunLimits::unbounded());
-    assert_eq!(dual_out0, PhaseOutcome::Optimal);
-    assert_eq!(primal_out0, PhaseOutcome::Optimal);
+    assert_eq!(dual_out0, PhaseOutcome::Solved(()));
+    assert_eq!(primal_out0, PhaseOutcome::Solved(()));
     assert_eq!(
         certify_optimal(v0, &dual_state0).objective(),
         &CertValue::from_i64(23)
@@ -740,8 +750,8 @@ fn sense_offset_empty_ranged_eq_free_fixed_infeasible_unbounded() {
     let vr = WorkingView::from_model(&mr);
     let (od, sd, _, _) = run_dual(vr, &Policy::new(), RunLimits::unbounded());
     let (op, sp, _, _) = run_primal(vr, &Policy::new(), RunLimits::unbounded());
-    assert_eq!(od, PhaseOutcome::Optimal);
-    assert_eq!(op, PhaseOutcome::Optimal);
+    assert_eq!(od, PhaseOutcome::Solved(()));
+    assert_eq!(op, PhaseOutcome::Solved(()));
     assert_eq!(
         certify_optimal(vr, &sd).objective(),
         certify_optimal(vr, &sp).objective()
@@ -851,7 +861,7 @@ fn warm_start_bound_tightening_masked_view_and_limits() {
             &mut ctrl,
         )
         .expect("solve1"),
-        PhaseOutcome::Optimal
+        PhaseOutcome::Solved(())
     );
     let _ = certify_optimal(view, &state);
 
@@ -882,7 +892,7 @@ fn warm_start_bound_tightening_masked_view_and_limits() {
             &mut ctrl2,
         )
         .expect("solve2"),
-        PhaseOutcome::Optimal
+        PhaseOutcome::Solved(())
     );
     let _ = certify_optimal(view2, &state);
     assert!(
@@ -949,7 +959,7 @@ fn primal_warm_start_preserves_weights() {
             &mut ctrl1,
         )
         .expect("p_solve1"),
-        PhaseOutcome::Optimal
+        PhaseOutcome::Solved(())
     );
     let sentinel = 11.5_f64;
     if let WeightState::SteepestEdge { ref mut weights } = weights.state {
@@ -965,7 +975,7 @@ fn primal_warm_start_preserves_weights() {
             &mut ctrl2,
         )
         .expect("p_solve2"),
-        PhaseOutcome::Optimal
+        PhaseOutcome::Solved(())
     );
     assert!(
         weights
@@ -1016,7 +1026,7 @@ fn dual_warm_start_weights_and_perturbed_shift_reapply() {
                 &mut c1,
             )
             .expect("s1"),
-            PhaseOutcome::Optimal
+            PhaseOutcome::Solved(())
         );
         let sentinel = 9.5_f64;
         match &mut w.state {
@@ -1035,7 +1045,7 @@ fn dual_warm_start_weights_and_perturbed_shift_reapply() {
                 &mut c2,
             )
             .expect("s2"),
-            PhaseOutcome::Optimal
+            PhaseOutcome::Solved(())
         );
         assert!(
             w.weight(Position::new(0))
@@ -1078,7 +1088,7 @@ fn dual_warm_start_weights_and_perturbed_shift_reapply() {
             PivotSpec {
                 leaving: Position::new(0),
                 entering: structural_col(px0),
-                leaving_status: Status::AtLower,
+                leaving_status: NonbasicStatus::AtLower,
                 residual: 0.0,
             },
             &unscaled_policy,
@@ -1165,7 +1175,7 @@ fn cutoff_scaling_free_dual_obj_and_workspace_reuse() {
         &eq_pol,
         RunLimits::unbounded().with_cutoff(0.0).expect("c"),
     );
-    assert_eq!(cut_miss, PhaseOutcome::Optimal);
+    assert_eq!(cut_miss, PhaseOutcome::Solved(()));
 
     // dual_objective returns -inf for Free variable with nonzero reduced cost.
     let mut bf = Model::builder();
@@ -1183,11 +1193,11 @@ fn cutoff_scaling_free_dual_obj_and_workspace_reuse() {
         .reduced_costs
         .get_mut(structural_col(fx))
         .expect("rc") = 2.5;
-    assert!(
+    assert_eq!(
         stf.iterate
             .dual_objective(&lpf, stf.basis.partition())
-            .total_cmp(&f64::NEG_INFINITY)
-            .is_eq()
+            .expect("finite check"),
+        None
     );
 
     // Workspace reuse from smaller model (with queued entry) to larger model.
@@ -1278,7 +1288,7 @@ fn masked_pivot_rc_and_nan_guard() {
         PivotRequest {
             leaving: Position::new(0),
             entering: structural_col(mk0),
-            leaving_status: Status::AtLower,
+            leaving_status: NonbasicStatus::AtLower,
             leaving_bound: 0.0,
             primal_step: 1.0,
             dual_step: 2.0,
@@ -1354,14 +1364,14 @@ fn bfrt_multi_flip_and_fixed_restore() {
     let vb = WorkingView::from_model(&mb);
     let (dual_out, dual_st, _, _) = run_dual(vb, &policy, RunLimits::unbounded());
     let (primal_out, primal_st, _, _) = run_primal(vb, &policy, RunLimits::unbounded());
-    assert_eq!(dual_out, PhaseOutcome::Optimal);
-    assert_eq!(primal_out, PhaseOutcome::Optimal);
+    assert_eq!(dual_out, PhaseOutcome::Solved(()));
+    assert_eq!(primal_out, PhaseOutcome::Solved(()));
     assert_eq!(
         certify_optimal(vb, &dual_st).objective(),
         certify_optimal(vb, &primal_st).objective()
     );
 
-    // Primal Fixed variable widened by overlay recovers Status::Fixed on restore.
+    // Primal Fixed variable widened by overlay recovers Status::Nonbasic(NonbasicStatus::Fixed) on restore.
     let mut bfx = Model::builder();
     let fx_var = bfx
         .add_var(
@@ -1388,11 +1398,11 @@ fn bfrt_multi_flip_and_fixed_restore() {
             .is_fixed()
     );
     let (fx_out, fx_st, _, _) = run_primal(vfx, &unscaled_policy, RunLimits::unbounded());
-    assert_eq!(fx_out, PhaseOutcome::Optimal);
+    assert_eq!(fx_out, PhaseOutcome::Solved(()));
     let _ = certify_optimal(vfx, &fx_st);
     assert_eq!(
         fx_st.basis.partition().status(structural_col(fx_var)),
-        Some(Status::Fixed)
+        Some(Status::Nonbasic(NonbasicStatus::Fixed))
     );
 }
 
@@ -1575,7 +1585,11 @@ fn dual_tiny_pivot_retry_negative_guards() {
     let _ = state
         .basis
         .partition_mut()
-        .swap(Position::new(0), structural_col(x0), Status::AtLower)
+        .swap(
+            Position::new(0),
+            structural_col(x0),
+            NonbasicStatus::AtLower,
+        )
         .expect("swap");
     *state
         .iterate
@@ -1622,12 +1636,12 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
     let _ = state
         .basis
         .partition_mut()
-        .swap(Position::new(0), structural_col(x0), Status::Fixed)
+        .swap(Position::new(0), structural_col(x0), NonbasicStatus::Fixed)
         .expect("sw0");
     let _ = state
         .basis
         .partition_mut()
-        .swap(Position::new(1), structural_col(x1), Status::Fixed)
+        .swap(Position::new(1), structural_col(x1), NonbasicStatus::Fixed)
         .expect("sw1");
     let mut ws = SimplexWorkspace::new();
     ws.ensure_dims(2, lp.bounds().len()).expect("dims");
@@ -1764,7 +1778,7 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
 
     // End-to-end solve_dual certifies Optimal on the same model under default policy.
     let (out, solved, _, _) = run_dual(view, &Policy::new(), RunLimits::unbounded());
-    assert_eq!(out, PhaseOutcome::Optimal);
+    assert_eq!(out, PhaseOutcome::Solved(()));
     let _ = certify_optimal(view, &solved);
 }
 
@@ -1816,81 +1830,81 @@ fn normalize_nonbasic_statuses_clamps_all_interval_shapes() {
     // Simulate invalid Phase-I exit statuses across every interval shape.
     state
         .basis
-        .set_nonbasic_status(structural_col(v_free), Status::AtUpper)
+        .set_nonbasic_status(structural_col(v_free), NonbasicStatus::AtUpper)
         .expect("s0");
     state
         .basis
-        .set_nonbasic_status(structural_col(v_lo), Status::AtUpper)
+        .set_nonbasic_status(structural_col(v_lo), NonbasicStatus::AtUpper)
         .expect("s1");
     state
         .basis
-        .set_nonbasic_status(structural_col(v_hi), Status::AtLower)
+        .set_nonbasic_status(structural_col(v_hi), NonbasicStatus::AtLower)
         .expect("s2");
     state
         .basis
-        .set_nonbasic_status(structural_col(v_box), Status::Fixed)
+        .set_nonbasic_status(structural_col(v_box), NonbasicStatus::Fixed)
         .expect("s3");
     state
         .basis
-        .set_nonbasic_status(structural_col(v_fix), Status::Free)
+        .set_nonbasic_status(structural_col(v_fix), NonbasicStatus::Free)
         .expect("s4");
     normalize_nonbasic_statuses(&lp, &mut state).expect("norm");
 
     assert_eq!(
         state.basis.partition().status(structural_col(v_free)),
-        Some(Status::Free)
+        Some(Status::Nonbasic(NonbasicStatus::Free))
     );
     assert_eq!(
         state.basis.partition().status(structural_col(v_lo)),
-        Some(Status::AtLower)
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
     );
     assert_eq!(
         state.basis.partition().status(structural_col(v_hi)),
-        Some(Status::AtUpper)
+        Some(Status::Nonbasic(NonbasicStatus::AtUpper))
     );
     assert_eq!(
         state.basis.partition().status(structural_col(v_box)),
-        Some(Status::AtLower)
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
     );
     assert_eq!(
         state.basis.partition().status(structural_col(v_fix)),
-        Some(Status::Fixed)
+        Some(Status::Nonbasic(NonbasicStatus::Fixed))
     );
 
     // Also clamp SuperBasic on bounded/one-sided/free columns and preserve valid AtUpper on box.
     state
         .basis
-        .set_nonbasic_status(structural_col(v_box), Status::AtUpper)
+        .set_nonbasic_status(structural_col(v_box), NonbasicStatus::AtUpper)
         .expect("s3u");
     state
         .basis
-        .set_nonbasic_status(structural_col(v_lo), Status::SuperBasic)
+        .set_nonbasic_status(structural_col(v_lo), NonbasicStatus::SuperBasic)
         .expect("s1s");
     state
         .basis
-        .set_nonbasic_status(structural_col(v_hi), Status::SuperBasic)
+        .set_nonbasic_status(structural_col(v_hi), NonbasicStatus::SuperBasic)
         .expect("s2s");
     state
         .basis
-        .set_nonbasic_status(structural_col(v_free), Status::SuperBasic)
+        .set_nonbasic_status(structural_col(v_free), NonbasicStatus::SuperBasic)
         .expect("s0s");
     normalize_nonbasic_statuses(&lp, &mut state).expect("norm2");
 
     assert_eq!(
         state.basis.partition().status(structural_col(v_box)),
-        Some(Status::AtUpper)
+        Some(Status::Nonbasic(NonbasicStatus::AtUpper))
     );
     assert_eq!(
         state.basis.partition().status(structural_col(v_lo)),
-        Some(Status::AtLower)
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
     );
     assert_eq!(
         state.basis.partition().status(structural_col(v_hi)),
-        Some(Status::AtUpper)
+        Some(Status::Nonbasic(NonbasicStatus::AtUpper))
     );
     assert_eq!(
         state.basis.partition().status(structural_col(v_free)),
-        Some(Status::Free)
+        Some(Status::Nonbasic(NonbasicStatus::Free))
     );
 }
 
@@ -1985,8 +1999,8 @@ proptest! {
         let policy = Policy::new();
         let (d_out, d_state, _, _) = run_dual(view, &policy, RunLimits::unbounded());
         let (p_out, p_state, _, _) = run_primal(view, &policy, RunLimits::unbounded());
-        prop_assert_eq!(d_out, PhaseOutcome::Optimal);
-        prop_assert_eq!(p_out, PhaseOutcome::Optimal);
+        prop_assert_eq!(d_out, PhaseOutcome::Solved(()));
+        prop_assert_eq!(p_out, PhaseOutcome::Solved(()));
         let d_cert = certify_optimal(view, &d_state);
         let p_cert = certify_optimal(view, &p_state);
         prop_assert_eq!(d_cert.objective(), p_cert.objective());
@@ -2115,7 +2129,7 @@ fn pivot_work_limit_keeps_basis_iterate_and_weights_consistent() {
             PivotSpec {
                 leaving: Position::new(0),
                 entering: structural_col(x0),
-                leaving_status: Status::AtLower,
+                leaving_status: NonbasicStatus::AtLower,
                 residual: 0.0,
             },
             &policy,
@@ -2148,7 +2162,7 @@ fn pivot_work_limit_keeps_basis_iterate_and_weights_consistent() {
     let mut c_finish = make_clock();
     let mut ctrl_finish = RunControl::new(&mut c_finish, RunLimits::unbounded());
     let done = solve_dual(ctx, &mut st2, &mut w2, &mut ws2, &mut ctrl_finish).expect("warm");
-    assert_eq!(done, PhaseOutcome::Optimal);
+    assert_eq!(done, PhaseOutcome::Solved(()));
 }
 
 #[test]
@@ -2182,7 +2196,7 @@ fn primal_small_blocking_entry_reports_breakdown_not_dual_infeasible() {
     let _ = state
         .basis
         .partition_mut()
-        .swap(Position::new(0), structural_col(y), Status::AtUpper)
+        .swap(Position::new(0), structural_col(y), NonbasicStatus::AtUpper)
         .expect("swap");
     let ctx = SolveContext::new(&lp, view, &policy);
     let col_u32 = u32::try_from(model.col_count()).expect("u32");
@@ -2324,7 +2338,7 @@ fn empty_rows_cutoff_uses_safe_lower_bound_and_handles_cancellation() {
         &loose_tol_policy,
         RunLimits::unbounded().with_cutoff(0.0).expect("cut"),
     );
-    assert_eq!(out_fin, PhaseOutcome::Optimal);
+    assert_eq!(out_fin, PhaseOutcome::Solved(()));
 
     let mut b_inf = Model::builder();
     let _ = b_inf
@@ -2339,7 +2353,7 @@ fn empty_rows_cutoff_uses_safe_lower_bound_and_handles_cancellation() {
         &loose_tol_policy,
         RunLimits::unbounded().with_cutoff(0.0).expect("cut"),
     );
-    assert_eq!(out_inf, PhaseOutcome::Optimal);
+    assert_eq!(out_inf, PhaseOutcome::Solved(()));
 
     // Synthesize a scaled cost of -1e-8 (inside dual_tol = 1e-7) on [0, 1e12].
     let mut b2 = Model::builder();
@@ -2504,7 +2518,7 @@ fn primal_reset_after_stopped_pivot_invalidates_weights() {
     let mut c_warm = make_clock();
     let mut ctrl_warm = RunControl::new(&mut c_warm, RunLimits::unbounded());
     let outcome = solve_primal(ctx, &mut st, &mut pw, &mut ws, &mut ctrl_warm).expect("warm");
-    assert_eq!(outcome, PhaseOutcome::Optimal);
+    assert_eq!(outcome, PhaseOutcome::Solved(()));
 
     // Calling reset_primal directly on a non-logical freshly factored basis with a stopped
     // controller must still clear initialized even though ftran_with returns Err(LimitReached).

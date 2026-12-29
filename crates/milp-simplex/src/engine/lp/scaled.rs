@@ -2,7 +2,7 @@
 
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
-use milp_core::sparse::Lines;
+use milp_core::sparse::{Lines, Matrix};
 use milp_core::util::u32_to_usize;
 
 use super::{Scaling, WorkingView};
@@ -68,12 +68,11 @@ impl PartialEq for ScaledRange {
 
 impl Eq for ScaledRange {}
 
-/// Materialized scaled LP stored on synchronized CSC/CSR [`Lines`], minimization-oriented costs,
-/// and unified extended column bounds.
+/// Materialized scaled LP stored on a synchronized CSC/CSR [`Matrix`], minimization-oriented
+/// costs, and unified extended column bounds.
 #[derive(Clone, Debug)]
 pub(crate) struct ScaledLp {
-    by_col: Lines<LpRow, f64>,
-    by_row: Lines<LpCol, f64>,
+    matrix: Matrix<LpRow, LpCol, f64>,
     min_costs: IndexVec<Col, f64>,
     bounds: IndexVec<Col, ScaledRange>,
 }
@@ -126,10 +125,9 @@ impl ScaledLp {
             let _ = bounds.push(scale_interval(iv, |v| scaling.scale_row_bound(lp_row, v))?)?;
         }
 
-        let by_row = by_col.transpose::<LpCol>()?;
+        let matrix = Matrix::from_columns(by_col)?;
         Ok(Self {
-            by_col,
-            by_row,
+            matrix,
             min_costs,
             bounds,
         })
@@ -138,37 +136,37 @@ impl ScaledLp {
     /// Number of structural variables in the scaled matrix.
     #[must_use]
     pub(crate) fn var_count(&self) -> usize {
-        u32_to_usize(self.by_col.line_count())
+        u32_to_usize(self.matrix.col_count())
     }
     /// Number of structural variables as `u32`.
     #[must_use]
-    pub(crate) fn var_count_u32(&self) -> u32 {
-        self.by_col.line_count()
+    pub(crate) const fn var_count_u32(&self) -> u32 {
+        self.matrix.col_count()
     }
     /// Number of constraint rows in the scaled matrix.
     #[must_use]
     pub(crate) fn row_count(&self) -> usize {
-        u32_to_usize(self.by_row.line_count())
+        u32_to_usize(self.matrix.row_count())
     }
     /// Number of constraint rows as `u32`.
     #[must_use]
-    pub(crate) fn row_count_u32(&self) -> u32 {
-        self.by_row.line_count()
+    pub(crate) const fn row_count_u32(&self) -> u32 {
+        self.matrix.row_count()
     }
     /// Column-major scaled matrix.
     #[must_use]
     pub(crate) const fn by_col(&self) -> &Lines<LpRow, f64> {
-        &self.by_col
+        self.matrix.by_col()
     }
     /// Scaled `(rows, coeffs)` slices for structural column `col`.
     #[must_use]
     pub(crate) fn col(&self, col: LpCol) -> Option<(&[LpRow], &[f64])> {
-        self.by_col.line(col.get())
+        self.matrix.col(col)
     }
     /// Scaled `(cols, coeffs)` slices for constraint row `row`.
     #[must_use]
     pub(crate) fn row(&self, row: LpRow) -> Option<(&[LpCol], &[f64])> {
-        self.by_row.line(row.get())
+        self.matrix.row(row)
     }
     /// Minimization-oriented scaled objective vector indexed by extended [`Col`].
     #[must_use]

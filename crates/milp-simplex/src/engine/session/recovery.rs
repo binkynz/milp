@@ -5,7 +5,7 @@ use milp_core::units::{FiniteF64, finite_f64};
 use milp_core::util::{f64_max, f64_min};
 
 use super::LpOutcome;
-use super::certify::{CertResolution, certify_phase_outcome, unscale_primal_vec};
+use super::certify::{CertResolution, certify_phase_outcome};
 use super::dispatch::SimplexEngine;
 use super::recovery_diag::diagnose_scaling_mismatch;
 use super::warm::WarmEngine;
@@ -209,7 +209,9 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
                     return Ok(LpOutcome::stopped(
                         stop,
                         None,
-                        unscale_primal_vec(self.frame.scaling, self.warm.engine()),
+                        self.frame
+                            .scaling
+                            .unscale_primal_vec(&self.warm.engine().iterate.primal),
                     ));
                 }
                 Err(err) => return Err(err),
@@ -224,7 +226,9 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
                 return Ok(LpOutcome::stopped(
                     stop,
                     None,
-                    unscale_primal_vec(self.frame.scaling, self.warm.engine()),
+                    self.frame
+                        .scaling
+                        .unscale_primal_vec(&self.warm.engine().iterate.primal),
                 ));
             }
             let outcome = match rung {

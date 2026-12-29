@@ -7,7 +7,7 @@ use milp_core::util::{f64_max, f64_min};
 
 use super::bounds::{BoxBounds, LeavingRow, active_range, inspect_leaving_row};
 use super::restore::enqueue_all_infeasible;
-use crate::engine::basis::{Basis, PivotFtranIo, RefactorReason, Status};
+use crate::engine::basis::{Basis, NonbasicStatus, PivotFtranIo, RefactorReason, Status};
 use crate::engine::simplex::perturb::PerturbOverlay;
 use crate::engine::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use crate::engine::simplex::pricing::{
@@ -29,8 +29,10 @@ pub(in crate::engine::simplex) fn is_primal_consistent(
 ) -> bool {
     let largest = state.iterate.primal.norm_inf();
     let limit = f64_max(1e-7, 100.0 * ctx.policy.zero_tol()) + ACTIVITY_ROUNDOFF * largest;
-    let residual = state.iterate.max_primal_residual(ctx.lp);
-    residual.is_finite() && residual.total_cmp(&limit).is_le()
+    state
+        .iterate
+        .max_primal_residual(ctx.lp)
+        .is_ok_and(|res| res.get().total_cmp(&limit).is_le())
 }
 
 /// Checks whether `ws.rho^T B = e_{leaving.position}^T` within relative tolerance `1e-7`.
@@ -165,10 +167,10 @@ pub(in crate::engine::simplex) fn collect_dual_candidates_with_floor(
         }
         let oriented = raw * dir;
         let blocks = match status {
-            Status::AtLower => oriented.total_cmp(&0.0).is_gt(),
-            Status::AtUpper => oriented.total_cmp(&0.0).is_lt(),
-            Status::Free | Status::SuperBasic => oriented != 0.0,
-            Status::Fixed | Status::Basic(_) => false,
+            Status::Nonbasic(NonbasicStatus::AtLower) => oriented.total_cmp(&0.0).is_gt(),
+            Status::Nonbasic(NonbasicStatus::AtUpper) => oriented.total_cmp(&0.0).is_lt(),
+            Status::Nonbasic(NonbasicStatus::Free | NonbasicStatus::SuperBasic) => oriented != 0.0,
+            Status::Nonbasic(NonbasicStatus::Fixed) | Status::Basic(_) => false,
         };
         if !blocks {
             continue;

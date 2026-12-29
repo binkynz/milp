@@ -34,8 +34,8 @@ use super::crash::build_crash_basis;
 use super::peer::{ABSENT, PeerMatrix};
 use super::solve::DfsScratch;
 use super::{
-    Basis, CrashMode, Partition, PivotOutcome, PivotSpec, RefactorReason, RepairMode, SolveScratch,
-    Status,
+    Basis, CrashMode, NonbasicStatus, Partition, PivotOutcome, PivotSpec, RefactorReason,
+    RepairMode, SolveScratch, Status,
 };
 use crate::engine::lp::{Model, ScaledLp, Scaling, WorkingView};
 use crate::engine::types::{
@@ -115,7 +115,7 @@ fn max_pbq_minus_lu_residual(dim: usize, b: &[Vec<f64>], factor: &Factorization)
                 let l_ik = if i == k {
                     1.0
                 } else {
-                    let (rows, vals) = factor.lower.cols.line(step_k.get()).expect("l col");
+                    let (rows, vals) = factor.lower.by_col().line(step_k.get()).expect("l col");
                     rows.iter()
                         .zip(vals)
                         .find_map(|(&r, &v)| (r.index() == i).then_some(v))
@@ -215,19 +215,25 @@ fn partition_swap_validate_and_snapshot_roundtrip() {
 
     let snap0 = part.snapshot();
     let leaving = part
-        .swap(Position::new(1), Col::new(2), Status::AtUpper)
+        .swap(Position::new(1), Col::new(2), NonbasicStatus::AtUpper)
         .expect("swap");
     assert_eq!(leaving, Col::new(5));
     assert_eq!(part.basic_col(Position::new(1)), Some(Col::new(2)));
     assert_eq!(part.position_of(Col::new(2)), Some(Position::new(1)));
-    assert_eq!(part.status(Col::new(5)), Some(Status::AtUpper));
+    assert_eq!(
+        part.status(Col::new(5)),
+        Some(Status::Nonbasic(NonbasicStatus::AtUpper))
+    );
     part.validate().expect("valid after swap");
 
-    part.set_nonbasic_status(Col::new(5), Status::SuperBasic)
+    part.set_nonbasic_status(Col::new(5), NonbasicStatus::SuperBasic)
         .expect("reclassify");
-    assert_eq!(part.status(Col::new(5)), Some(Status::SuperBasic));
+    assert_eq!(
+        part.status(Col::new(5)),
+        Some(Status::Nonbasic(NonbasicStatus::SuperBasic))
+    );
     assert!(
-        part.set_nonbasic_status(Col::new(2), Status::AtLower)
+        part.set_nonbasic_status(Col::new(2), NonbasicStatus::AtLower)
             .is_err()
     );
 
@@ -370,10 +376,16 @@ fn crash_basis_dual_primal_and_edge_cases() {
     let p1 = build_crash_basis(&lp, CrashMode::Primal).expect("primal");
     p1.validate().expect("valid primal");
     // Fixed column x3 stays nonbasic Fixed; free x2 should be pivoted into basis.
-    assert_eq!(d1.status(structural_col(x3)), Some(Status::Fixed));
+    assert_eq!(
+        d1.status(structural_col(x3)),
+        Some(Status::Nonbasic(NonbasicStatus::Fixed))
+    );
     assert!(d1.is_basic(structural_col(x2)));
     // x4 has bounds [-10, 1] and positive cost -> Primal picks AtUpper (nearest zero).
-    assert_eq!(p1.status(structural_col(x4)), Some(Status::AtUpper));
+    assert_eq!(
+        p1.status(structural_col(x4)),
+        Some(Status::Nonbasic(NonbasicStatus::AtUpper))
+    );
     // x0 has bounds [0, 5] and negative cost -> Dual orients AtUpper if nonbasic.
     assert_eq!(
         d1.status(structural_col(x2)),
@@ -497,7 +509,7 @@ fn forrest_tomlin_multi_pivot_and_eta_mask() {
                 PivotSpec {
                     leaving: Position::new(slot),
                     entering: enter,
-                    leaving_status: Status::AtLower,
+                    leaving_status: NonbasicStatus::AtLower,
                     residual: 0.0,
                 },
                 &policy,
@@ -595,7 +607,11 @@ fn hypersparse_vs_dense_solves_and_tableau_row_exactness() {
         let p = Position::new(u32::try_from(i).expect("i"));
         let _ = basis
             .partition_mut()
-            .swap(p, structural_col(LpCol::new(p.get())), Status::AtLower)
+            .swap(
+                p,
+                structural_col(LpCol::new(p.get())),
+                NonbasicStatus::AtLower,
+            )
             .expect("swap");
     }
     basis
@@ -733,7 +749,7 @@ fn singular_slot_repair_both_modes_and_nested() {
         for i in 0..3_u32 {
             let _ = basis
                 .partition_mut()
-                .swap(Position::new(i), Col::new(i), Status::AtLower)
+                .swap(Position::new(i), Col::new(i), NonbasicStatus::AtLower)
                 .expect("swap");
         }
         assert!(
@@ -750,8 +766,12 @@ fn singular_slot_repair_both_modes_and_nested() {
         let (slot, _, assigned) = *report.repaired_slots.first().expect("repaired slot");
         assert!(basis.is_singular_slot(slot));
         match mode {
-            RepairMode::RestingBound => assert_eq!(assigned, Status::AtLower),
-            RepairMode::EjectToSuperBasic => assert_eq!(assigned, Status::SuperBasic),
+            RepairMode::RestingBound => {
+                assert_eq!(assigned, Status::Nonbasic(NonbasicStatus::AtLower));
+            }
+            RepairMode::EjectToSuperBasic => {
+                assert_eq!(assigned, Status::Nonbasic(NonbasicStatus::SuperBasic));
+            }
         }
         basis.partition().validate().expect("valid repaired");
         basis
@@ -779,7 +799,7 @@ fn singular_slot_repair_both_modes_and_nested() {
     for i in 0..3_u32 {
         let _ = basis2
             .partition_mut()
-            .swap(Position::new(i), Col::new(i), Status::AtLower)
+            .swap(Position::new(i), Col::new(i), NonbasicStatus::AtLower)
             .expect("swap");
     }
     let rep2 = basis2
@@ -878,7 +898,7 @@ fn sparse_ft_multi_pivot_and_nonbasic_structural_tableau_row() {
             .swap(
                 Position::new(i),
                 structural_col(LpCol::new(i)),
-                Status::AtLower,
+                NonbasicStatus::AtLower,
             )
             .expect("swap");
     }
@@ -903,7 +923,7 @@ fn sparse_ft_multi_pivot_and_nonbasic_structural_tableau_row() {
                 PivotSpec {
                     leaving: Position::new(slot),
                     entering,
-                    leaving_status: Status::AtLower,
+                    leaving_status: NonbasicStatus::AtLower,
                     residual: 0.0,
                 },
                 &policy,
@@ -1009,7 +1029,7 @@ fn dim_gt_64_mask_aliasing_and_order_compaction() {
                 PivotSpec {
                     leaving: Position::new(i),
                     entering: structural_col(LpCol::new(i)),
-                    leaving_status: Status::AtLower,
+                    leaving_status: NonbasicStatus::AtLower,
                     residual: 0.0,
                 },
                 &policy,
@@ -1037,7 +1057,7 @@ fn dim_gt_64_mask_aliasing_and_order_compaction() {
                     PivotSpec {
                         leaving: slot,
                         entering: next_col,
-                        leaving_status: Status::AtLower,
+                        leaving_status: NonbasicStatus::AtLower,
                         residual: 0.0,
                     },
                     &policy,
@@ -1100,7 +1120,11 @@ fn pivot_spec_validation_atomicity_and_outcomes() {
     let mut basis = Basis::logical(3, 2, &policy).expect("basis");
     let _ = basis
         .partition_mut()
-        .swap(Position::new(0), structural_col(x0), Status::AtLower)
+        .swap(
+            Position::new(0),
+            structural_col(x0),
+            NonbasicStatus::AtLower,
+        )
         .expect("swap");
     basis
         .refactorize_with(&lp, &policy, &mut lu_work, &mut control)
@@ -1118,26 +1142,20 @@ fn pivot_spec_validation_atomicity_and_outcomes() {
     let bad_specs = [
         PivotSpec {
             leaving: Position::new(0),
-            entering: structural_col(x1),
-            leaving_status: Status::Basic(Position::new(0)),
-            residual: 0.0,
-        },
-        PivotSpec {
-            leaving: Position::new(0),
             entering: structural_col(x0),
-            leaving_status: Status::AtLower,
+            leaving_status: NonbasicStatus::AtLower,
             residual: 0.0,
         },
         PivotSpec {
             leaving: Position::new(9),
             entering: structural_col(x1),
-            leaving_status: Status::AtLower,
+            leaving_status: NonbasicStatus::AtLower,
             residual: 0.0,
         },
         PivotSpec {
             leaving: Position::new(0),
             entering: Col::new(99),
-            leaving_status: Status::AtLower,
+            leaving_status: NonbasicStatus::AtLower,
             residual: 0.0,
         },
     ];
@@ -1179,7 +1197,11 @@ fn pivot_outcomes_and_partition_mut_clears_singular() {
     let mut basis = Basis::logical(3, 2, &policy).expect("basis");
     let _ = basis
         .partition_mut()
-        .swap(Position::new(0), structural_col(x0), Status::AtLower)
+        .swap(
+            Position::new(0),
+            structural_col(x0),
+            NonbasicStatus::AtLower,
+        )
         .expect("swap");
     basis
         .refactorize_with(&lp, &policy, &mut lu_work, &mut control)
@@ -1192,7 +1214,7 @@ fn pivot_outcomes_and_partition_mut_clears_singular() {
             PivotSpec {
                 leaving: Position::new(0),
                 entering: structural_col(x2),
-                leaving_status: Status::AtLower,
+                leaving_status: NonbasicStatus::AtLower,
                 residual: 0.0,
             },
             &policy,
@@ -1224,7 +1246,7 @@ fn pivot_outcomes_and_partition_mut_clears_singular() {
             PivotSpec {
                 leaving: Position::new(1),
                 entering: structural_col(x1),
-                leaving_status: Status::AtLower,
+                leaving_status: NonbasicStatus::AtLower,
                 residual: 1.0,
             },
             &policy,
@@ -1252,7 +1274,7 @@ fn pivot_outcomes_and_partition_mut_clears_singular() {
                 PivotSpec {
                     leaving: slot,
                     entering: col,
-                    leaving_status: Status::AtLower,
+                    leaving_status: NonbasicStatus::AtLower,
                     residual: 0.0,
                 },
                 &policy,
@@ -1272,7 +1294,11 @@ fn pivot_outcomes_and_partition_mut_clears_singular() {
     let mut sb = Basis::logical(3, 2, &policy).expect("sb");
     let _ = sb
         .partition_mut()
-        .swap(Position::new(0), structural_col(x2), Status::AtLower)
+        .swap(
+            Position::new(0),
+            structural_col(x2),
+            NonbasicStatus::AtLower,
+        )
         .expect("swap");
     assert!(
         sb.refactorize_with(&lp, &policy, &mut lu_work, &mut control)
@@ -1305,7 +1331,7 @@ fn edge_cases_dim1_zero_line_nan_and_singleton_retention() {
             PivotSpec {
                 leaving: Position::new(0),
                 entering: structural_col(LpCol::new(0)),
-                leaving_status: Status::AtLower,
+                leaving_status: NonbasicStatus::AtLower,
                 residual: 0.0,
             },
             &policy,
@@ -1504,7 +1530,7 @@ fn build_hilbert_basis(n: usize, scale: i64) -> (Model, Partition) {
     for (i, &var) in vars.iter().enumerate() {
         let pos = Position::new(u32::try_from(i).expect("u32"));
         let _ = part
-            .swap(pos, structural_col(var), Status::AtLower)
+            .swap(pos, structural_col(var), NonbasicStatus::AtLower)
             .expect("swap");
     }
     (model, part)
@@ -1717,7 +1743,7 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
             PivotSpec {
                 leaving,
                 entering,
-                leaving_status: Status::AtLower,
+                leaving_status: NonbasicStatus::AtLower,
                 residual: 0.0,
             },
             &policy,
@@ -1867,7 +1893,7 @@ fn dense_trailing_lu_pivots_columns_past_dependent_column_before_logical() {
     for i in 0..9_u32 {
         let _ = basis
             .partition_mut()
-            .swap(Position::new(i), Col::new(i), Status::AtLower)
+            .swap(Position::new(i), Col::new(i), NonbasicStatus::AtLower)
             .expect("swap");
     }
     let report = basis
@@ -2126,7 +2152,10 @@ fn crash_basis_metered_improves_structural_count_and_respects_stop() {
         structural_basic >= 3,
         "expected triangular crash to pivot >= 3 structural columns, got {structural_basic}"
     );
-    assert_eq!(part.status(structural_col(x2)), Some(Status::Fixed));
+    assert_eq!(
+        part.status(structural_col(x2)),
+        Some(Status::Nonbasic(NonbasicStatus::Fixed))
+    );
     assert!(
         !part
             .basic_cols()

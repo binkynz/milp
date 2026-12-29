@@ -7,7 +7,7 @@ use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, f64_min, i64_to_f64, u32_to_usize, usize_to_u64};
 use milp_exact::dyadic::mul_pow2;
 
-use crate::engine::basis::{Partition, Status};
+use crate::engine::basis::{NonbasicStatus, Partition, Status};
 use crate::engine::lp::{ScaledLp, ScaledRange};
 use crate::engine::simplex::Iterate;
 use crate::engine::types::{
@@ -169,21 +169,21 @@ pub(super) fn is_genuine_row_entry(
 /// Finite resting value for a nonbasic column under `range` (free/superbasic rest at `0.0`).
 pub(crate) fn resting_value(range: ScaledRange, status: Status) -> Result<f64, Error> {
     let val = match status {
-        Status::AtLower | Status::Fixed => {
+        Status::Nonbasic(NonbasicStatus::AtLower | NonbasicStatus::Fixed) => {
             if range.is_lower_finite() {
                 Some(range.lower())
             } else {
                 None
             }
         }
-        Status::AtUpper => {
+        Status::Nonbasic(NonbasicStatus::AtUpper) => {
             if range.is_upper_finite() {
                 Some(range.upper())
             } else {
                 None
             }
         }
-        Status::Free | Status::SuperBasic => Some(0.0),
+        Status::Nonbasic(NonbasicStatus::Free | NonbasicStatus::SuperBasic) => Some(0.0),
         Status::Basic(_) => None,
     };
     val.ok_or(Error::NumericalFailure {
@@ -198,22 +198,21 @@ pub(super) fn place_nonbasic_status(
     current: Status,
     rc: f64,
     tol: f64,
-) -> Status {
+) -> NonbasicStatus {
     match (range.is_lower_finite(), range.is_upper_finite()) {
-        _ if range.is_fixed() => Status::Fixed,
-        (true, true) => {
-            let keep = matches!(current, Status::AtLower | Status::AtUpper);
-            if keep && rc.abs().total_cmp(&tol).is_le() {
-                current
-            } else if rc.total_cmp(&0.0).is_lt() {
-                Status::AtUpper
-            } else {
-                Status::AtLower
+        _ if range.is_fixed() => NonbasicStatus::Fixed,
+        (true, true) => match current.as_nonbasic() {
+            Some(nb @ (NonbasicStatus::AtLower | NonbasicStatus::AtUpper))
+                if rc.abs().total_cmp(&tol).is_le() =>
+            {
+                nb
             }
-        }
-        (true, false) => Status::AtLower,
-        (false, true) => Status::AtUpper,
-        (false, false) => Status::Free,
+            _ if rc.total_cmp(&0.0).is_lt() => NonbasicStatus::AtUpper,
+            _ => NonbasicStatus::AtLower,
+        },
+        (true, false) => NonbasicStatus::AtLower,
+        (false, true) => NonbasicStatus::AtUpper,
+        (false, false) => NonbasicStatus::Free,
     }
 }
 
@@ -263,8 +262,10 @@ impl Iterate {
         partition: &Partition,
         dual_tol: f64,
     ) -> Option<f64> {
-        let dual_res = self.max_dual_residual(lp, partition);
-        if !dual_res.is_finite() || dual_res.total_cmp(&dual_tol).is_gt() {
+        let Ok(dual_res) = self.max_dual_residual(lp, partition) else {
+            return None;
+        };
+        if dual_res.get().total_cmp(&dual_tol).is_gt() {
             return None;
         }
         let var_count = lp.var_count();

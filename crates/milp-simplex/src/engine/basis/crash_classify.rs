@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{BitSet, IndexVec, Key};
 
-use super::partition::Status;
+use super::partition::NonbasicStatus;
 use crate::engine::lp::{ScaledLp, ScaledRange};
 use crate::engine::types::{Error, LpCol, LpRow, RunControl};
 
@@ -149,27 +149,31 @@ impl CandidateKey {
     }
 }
 
-pub(super) fn nonbasic_status(range: ScaledRange, min_cost: f64, mode: CrashMode) -> Status {
+pub(super) fn nonbasic_status(
+    range: ScaledRange,
+    min_cost: f64,
+    mode: CrashMode,
+) -> NonbasicStatus {
     if range.is_fixed() {
-        return Status::Fixed;
+        return NonbasicStatus::Fixed;
     }
     match (range.is_lower_finite(), range.is_upper_finite()) {
-        (false, false) => Status::Free,
-        (true, false) => Status::AtLower,
-        (false, true) => Status::AtUpper,
+        (false, false) => NonbasicStatus::Free,
+        (true, false) => NonbasicStatus::AtLower,
+        (false, true) => NonbasicStatus::AtUpper,
         (true, true) => match mode {
             CrashMode::Dual => {
                 if min_cost.total_cmp(&0.0).is_lt() {
-                    Status::AtUpper
+                    NonbasicStatus::AtUpper
                 } else {
-                    Status::AtLower
+                    NonbasicStatus::AtLower
                 }
             }
             CrashMode::Primal => {
                 if range.upper().abs().total_cmp(&range.lower().abs()).is_lt() {
-                    Status::AtUpper
+                    NonbasicStatus::AtUpper
                 } else {
-                    Status::AtLower
+                    NonbasicStatus::AtLower
                 }
             }
         },

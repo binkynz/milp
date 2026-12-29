@@ -2,7 +2,8 @@
 //! matching [`Postsolve`] stack.
 
 use milp_core::clock::{CounterFamily, Ops};
-use milp_core::index::{CapacityError, IndexVec, TableKind};
+use milp_core::coord::{OrigCol, OrigRow, PresolvedCol, PresolvedRow, SpaceMap};
+use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::util::usize_to_u64;
 
 use super::{PresolveState, orient_cost};
@@ -25,8 +26,10 @@ impl PresolveState {
         .max(1);
         control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(ops))?;
 
-        let mut orig_to_red_col = IndexVec::try_constant(self.orig_var_count, None)?;
-        let mut red_to_orig_col = IndexVec::with_capacity(self.active_col_count);
+        let mut orig_to_red_col: IndexVec<OrigCol, Option<PresolvedCol>> =
+            IndexVec::try_constant(self.orig_var_count, None)?;
+        let mut red_to_orig_col: IndexVec<PresolvedCol, OrigCol> =
+            IndexVec::with_capacity(self.active_col_count);
         let mut builder = Model::builder().with_sense(self.sense);
         let offset = wide_to_coeff(self.obj_offset).ok_or(Error::ExactOverflow)?;
         builder.set_obj_offset_coeff(orient_cost(self.sense, offset));
@@ -41,12 +44,14 @@ impl PresolveState {
             let min_c = *self.min_obj.get(orig).ok_or(Error::DimensionMismatch)?;
             let red = builder.add_var_coeff(bounds, orient_cost(self.sense, min_c))?;
             *orig_to_red_col
-                .get_mut(orig)
-                .ok_or(Error::DimensionMismatch)? = Some(red);
-            let _ = red_to_orig_col.push(orig)?;
+                .get_mut(OrigCol::from_index(raw))
+                .ok_or(Error::DimensionMismatch)? = Some(PresolvedCol::from_index(red.get()));
+            let _ = red_to_orig_col.push(OrigCol::from_index(raw))?;
         }
-        let mut orig_to_red_row = IndexVec::try_constant(self.orig_row_count, None)?;
-        let mut red_to_orig_row = IndexVec::with_capacity(self.active_row_count);
+        let mut orig_to_red_row: IndexVec<OrigRow, Option<PresolvedRow>> =
+            IndexVec::try_constant(self.orig_row_count, None)?;
+        let mut red_to_orig_row: IndexVec<PresolvedRow, OrigRow> =
+            IndexVec::with_capacity(self.active_row_count);
         let mut entries = Vec::new();
         for idx in 0..self.orig_row_count {
             let raw = u32::try_from(idx)
@@ -61,26 +66,26 @@ impl PresolveState {
             entries.reserve(row_raw.len());
             for e in row_raw {
                 let red_c = orig_to_red_col
-                    .get(e.col)
+                    .get(OrigCol::from_index(e.col.get()))
                     .copied()
                     .flatten()
                     .ok_or(Error::DimensionMismatch)?;
-                entries.push((red_c, e.coeff));
+                entries.push((LpCol::from_index(red_c.get()), e.coeff));
             }
             entries.sort_unstable_by_key(|&(c, _)| c);
             let red = builder.add_row_entries_coeff(bounds, &entries)?;
             *orig_to_red_row
-                .get_mut(orig)
-                .ok_or(Error::DimensionMismatch)? = Some(red);
-            let _ = red_to_orig_row.push(orig)?;
+                .get_mut(OrigRow::from_index(raw))
+                .ok_or(Error::DimensionMismatch)? = Some(PresolvedRow::from_index(red.get()));
+            let _ = red_to_orig_row.push(OrigRow::from_index(raw))?;
         }
         let model = builder.build()?;
         let map = BasisMap::new(
             self.orig_var_count,
             self.orig_row_count,
-            orig_to_red_col,
+            SpaceMap::from_entries(orig_to_red_col),
             red_to_orig_col,
-            orig_to_red_row,
+            SpaceMap::from_entries(orig_to_red_row),
             red_to_orig_row,
         )?;
         Ok((model, Postsolve::new(map, self.ops)))

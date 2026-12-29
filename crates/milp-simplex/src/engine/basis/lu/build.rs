@@ -209,8 +209,7 @@ pub(in crate::engine::basis) fn build_lower_factor(
         }
         let _ = cols.push_line(mapped.iter().copied())?;
     }
-    let rows = cols.transpose::<Position>()?;
-    Ok(LowerFactor { cols, rows })
+    LowerFactor::from_columns(cols).map_err(Into::into)
 }
 
 pub(in crate::engine::basis) fn build_upper_core(

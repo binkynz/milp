@@ -9,7 +9,7 @@ use milp_core::domain::{Interval, ObjSense};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 #[cfg(feature = "bigint")]
 use milp_core::problem::Problem;
-use milp_core::sparse::Lines;
+use milp_core::sparse::{Lines, Matrix};
 
 #[cfg(feature = "bigint")]
 use crate::engine::types::BoundError;
@@ -50,7 +50,7 @@ pub(super) fn normalize_row_entries(
     normalize_coeff_row_entries(var_count, &converted)
 }
 
-/// Strictly immutable exact [`Coeff`] LP model backed by synchronized CSC and CSR [`Lines`].
+/// Strictly immutable exact [`Coeff`] LP model backed by synchronized CSC/CSR [`Matrix`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     sense: ObjSense,
@@ -58,8 +58,7 @@ pub struct Model {
     obj: IndexVec<LpCol, Coeff>,
     var_bounds: IndexVec<LpCol, Interval<Coeff>>,
     row_bounds: IndexVec<LpRow, Interval<Coeff>>,
-    by_col: Lines<LpRow, Coeff>,
-    by_row: Lines<LpCol, Coeff>,
+    matrix: Matrix<LpRow, LpCol, Coeff>,
 }
 
 impl Model {
@@ -161,7 +160,7 @@ impl Model {
     /// Total number of stored nonzero entries.
     #[must_use]
     pub fn nnz(&self) -> usize {
-        self.by_col.nnz()
+        self.matrix.nnz()
     }
     /// Objective coefficient for structural variable `col`.
     #[must_use]
@@ -196,22 +195,22 @@ impl Model {
     /// `(rows, coeffs)` slices for column `col`.
     #[must_use]
     pub fn col(&self, col: LpCol) -> Option<(&[LpRow], &[Coeff])> {
-        self.by_col.line(col.get())
+        self.matrix.col(col)
     }
     /// `(cols, coeffs)` slices for row `row`.
     #[must_use]
     pub fn row(&self, row: LpRow) -> Option<(&[LpCol], &[Coeff])> {
-        self.by_row.line(row.get())
+        self.matrix.row(row)
     }
     /// Column-major compressed sparse storage.
     #[must_use]
     pub const fn by_col(&self) -> &Lines<LpRow, Coeff> {
-        &self.by_col
+        self.matrix.by_col()
     }
     /// Row-major compressed sparse storage.
     #[must_use]
     pub const fn by_row(&self) -> &Lines<LpCol, Coeff> {
-        &self.by_row
+        self.matrix.by_row()
     }
 }
 
@@ -386,15 +385,14 @@ impl ModelBuilder {
             }
             let _ = by_col.push_line(bucket)?;
         }
-        let by_row = by_col.transpose::<LpCol>()?;
+        let matrix = Matrix::from_columns(by_col)?;
         Ok(Model {
             sense: self.sense,
             obj_offset: self.obj_offset,
             obj: self.obj,
             var_bounds: self.var_bounds,
             row_bounds: self.row_bounds,
-            by_col,
-            by_row,
+            matrix,
         })
     }
 }

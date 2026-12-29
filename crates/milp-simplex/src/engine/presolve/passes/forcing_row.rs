@@ -8,7 +8,8 @@ use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
-use milp_core::index::{BitSet, TableKind};
+use milp_core::index::TableKind;
+use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
@@ -18,39 +19,6 @@ use crate::engine::presolve::ops::{ForcedVar, RecoveryOp};
 use crate::engine::presolve::state::PresolveState;
 use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
 use crate::engine::types::{BoundError, Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
-
-struct ShiftScratch {
-    sums: Vec<i128>,
-    present: BitSet<LpRow>,
-    touched: Vec<LpRow>,
-}
-
-impl ShiftScratch {
-    fn new(row_count: usize, row_u32: u32) -> Self {
-        Self {
-            sums: vec![0; row_count],
-            present: BitSet::new(row_u32),
-            touched: Vec::new(),
-        }
-    }
-
-    fn clear(&mut self) {
-        for r in self.touched.drain(..) {
-            self.present.remove(r);
-        }
-    }
-
-    fn add(&mut self, row: LpRow, delta: i128) -> Option<()> {
-        let slot = self.sums.get_mut(row.index())?;
-        if self.present.insert(row) {
-            *slot = delta;
-            self.touched.push(row);
-        } else {
-            *slot = slot.checked_add(delta)?;
-        }
-        Some(())
-    }
-}
 
 /// Detects infeasible, redundant, and forcing rows plus exact bound tightenings.
 #[derive(Clone, Copy, Debug, Default)]
@@ -70,7 +38,7 @@ impl PresolvePass for ForcingRow {
         dirty.sort_unstable();
         let mut row_buf = Vec::new();
         let mut col_buf = Vec::new();
-        let mut shifts = ShiftScratch::new(row_count, row_u32);
+        let mut shifts: Scattered<LpRow, i128> = Scattered::new(row_u32);
         let mut scratch = ForcingScratch {
             shifts: &mut shifts,
             row_buf: &mut row_buf,
@@ -184,7 +152,7 @@ fn detect_forcing(row_iv: Interval<Coeff>, act: RowActivity) -> Option<BoundSide
 }
 
 struct ForcingScratch<'a> {
-    shifts: &'a mut ShiftScratch,
+    shifts: &'a mut Scattered<LpRow, i128>,
     row_buf: &'a mut Vec<(LpCol, Coeff)>,
     col_buf: &'a mut Vec<(LpRow, Coeff)>,
 }
@@ -236,8 +204,15 @@ fn try_apply_forcing_row(
             col_buf.iter().copied().filter(|&(r, _)| r != row).collect();
         for &(other_row, a) in &other_entries {
             let delta = i128::from(a.get()) * i128::from(val.get());
-            if shifts.add(other_row, delta).is_none() {
-                overflow = true;
+            shifts.accumulate(other_row, delta, |acc, d| {
+                if let Some(sum) = acc.checked_add(d) {
+                    sum
+                } else {
+                    overflow = true;
+                    0
+                }
+            })?;
+            if overflow {
                 break;
             }
         }
@@ -254,9 +229,9 @@ fn try_apply_forcing_row(
         });
     }
 
-    let mut validated_bounds = Vec::with_capacity(shifts.touched.len());
-    for &other_row in &shifts.touched {
-        let total_shift = shifts.sums.get(other_row.index()).copied().unwrap_or(0);
+    let mut validated_bounds = Vec::with_capacity(shifts.touched_count());
+    for &other_row in shifts.touched() {
+        let total_shift = shifts.get(other_row).unwrap_or(0);
         let Some(next_iv) = state.can_shift_row(other_row, total_shift)? else {
             shifts.clear();
             return Ok(false);

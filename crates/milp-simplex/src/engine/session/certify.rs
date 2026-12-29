@@ -12,7 +12,7 @@ use super::LpOutcome;
 use super::certify_basis::{
     solve_basis_farkas, solve_basis_optimal, solve_basis_unbounded, try_exact_dual_bound,
 };
-use crate::engine::basis::Status;
+use crate::engine::basis::{NonbasicStatus, Status};
 use crate::engine::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
     reconstruct_f64_cert,
@@ -48,7 +48,7 @@ pub(super) fn certify_phase_outcome(
     control: &mut RunControl<'_>,
 ) -> Result<CertResolution, Error> {
     match phase {
-        PhaseOutcome::Optimal => certify_optimal(view, scaling, state, control),
+        PhaseOutcome::Solved(()) => certify_optimal(view, scaling, state, control),
         PhaseOutcome::PrimalInfeasible { ray_hint } => {
             certify_infeasible(view, scaling, state, ray_hint.as_deref(), control)
         }
@@ -62,19 +62,64 @@ pub(super) fn certify_phase_outcome(
     }
 }
 
-/// Unscales all structural primal values when every entry is finite.
-pub(super) fn unscale_primal_vec(
-    scaling: &Scaling,
-    state: &EngineState,
-) -> Option<IndexVec<LpCol, f64>> {
-    scaling.unscale_primal_vec(&state.iterate.primal)
+struct Certifier<'a> {
+    view: WorkingView<'a>,
+    scaling: &'a Scaling,
+    state: &'a EngineState,
 }
 
-pub(super) fn unscale_dual_vec(
+impl Certifier<'_> {
+    fn build_stopped(
+        &self,
+        kind: StopKind,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
+        let dual_bound = try_exact_dual_bound(self.view, self.scaling, self.state, control)?;
+        let primal = self.scaling.unscale_primal_vec(&self.state.iterate.primal);
+        Ok(LpOutcome::stopped(kind, dual_bound, primal))
+    }
+
+    /// Executes the shared 3-stage certification ladder:
+    /// `ReconMode::Rational` -> exact basis linear solve -> `ReconMode::Dyadic`.
+    fn ladder(
+        &self,
+        control: &mut RunControl<'_>,
+        fallback: CertResolution,
+        try_recon: impl Fn(ReconMode) -> Result<Option<CertResolution>, Error>,
+        try_basis: impl FnOnce(&mut RunControl<'_>) -> Result<Option<LpOutcome>, Error>,
+    ) -> Result<CertResolution, Error> {
+        if let Some(res) = try_recon(ReconMode::Rational)? {
+            return Ok(res);
+        }
+        match try_basis(control) {
+            Ok(Some(outcome)) => return Ok(CertResolution::Done(outcome)),
+            Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
+            Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
+            Err(Error::LimitReached(kind)) => {
+                return Ok(CertResolution::Done(self.build_stopped(kind, control)?));
+            }
+            Err(err) => return Err(err),
+        }
+        if let Some(res) = try_recon(ReconMode::Dyadic)? {
+            return Ok(res);
+        }
+        Ok(fallback)
+    }
+}
+
+fn build_stopped(
+    view: WorkingView<'_>,
     scaling: &Scaling,
     state: &EngineState,
-) -> Option<IndexVec<LpRow, f64>> {
-    scaling.unscale_dual_vec(&state.iterate.dual)
+    kind: StopKind,
+    control: &mut RunControl<'_>,
+) -> Result<LpOutcome, Error> {
+    Certifier {
+        view,
+        scaling,
+        state,
+    }
+    .build_stopped(kind, control)
 }
 
 pub(super) fn reconstruct_vec<K: Key>(
@@ -90,28 +135,18 @@ pub(super) fn reconstruct_vec<K: Key>(
 
 pub(super) fn nonbasic_exact_value(bounds: Interval<Coeff>, status: Status) -> CertValue {
     match status {
-        Status::AtLower | Status::Fixed => bounds
+        Status::Nonbasic(NonbasicStatus::AtLower | NonbasicStatus::Fixed) => bounds
             .lower()
             .as_finite()
             .map_or(CertValue::ZERO, |v| CertValue::from_i64(v.get())),
-        Status::AtUpper => bounds
+        Status::Nonbasic(NonbasicStatus::AtUpper) => bounds
             .upper()
             .as_finite()
             .map_or(CertValue::ZERO, |v| CertValue::from_i64(v.get())),
-        Status::Basic(_) | Status::Free | Status::SuperBasic => CertValue::ZERO,
+        Status::Basic(_) | Status::Nonbasic(NonbasicStatus::Free | NonbasicStatus::SuperBasic) => {
+            CertValue::ZERO
+        }
     }
-}
-
-fn build_stopped(
-    view: WorkingView<'_>,
-    scaling: &Scaling,
-    state: &EngineState,
-    kind: StopKind,
-    control: &mut RunControl<'_>,
-) -> Result<LpOutcome, Error> {
-    let dual_bound = try_exact_dual_bound(view, scaling, state, control)?;
-    let primal = unscale_primal_vec(scaling, state);
-    Ok(LpOutcome::stopped(kind, dual_bound, primal))
 }
 
 fn certify_optimal(
@@ -123,24 +158,17 @@ fn certify_optimal(
     if view.model().row_count() == 0 {
         return certify_empty_rows_optimal(view, scaling, state);
     }
-    if let Some(res) = try_recon_optimal(view, scaling, state, ReconMode::Rational)? {
-        return Ok(res);
+    Certifier {
+        view,
+        scaling,
+        state,
     }
-    match solve_basis_optimal(view, state.basis.partition(), control) {
-        Ok(Some(cert)) => return Ok(CertResolution::Done(LpOutcome::Optimal(cert))),
-        Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
-        Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
-        Err(Error::LimitReached(kind)) => {
-            return Ok(CertResolution::Done(build_stopped(
-                view, scaling, state, kind, control,
-            )?));
-        }
-        Err(err) => return Err(err),
-    }
-    if let Some(res) = try_recon_optimal(view, scaling, state, ReconMode::Dyadic)? {
-        return Ok(res);
-    }
-    Ok(CertResolution::OptimalCertFailed)
+    .ladder(
+        control,
+        CertResolution::OptimalCertFailed,
+        |mode| try_recon_optimal(view, scaling, state, mode),
+        |ctrl| Ok(solve_basis_optimal(view, state.basis.partition(), ctrl)?.map(LpOutcome::Optimal)),
+    )
 }
 
 fn certify_empty_rows_optimal(
@@ -180,8 +208,8 @@ fn try_recon_optimal(
     mode: ReconMode,
 ) -> Result<Option<CertResolution>, Error> {
     let (Some(p_f64), Some(d_f64)) = (
-        unscale_primal_vec(scaling, state),
-        unscale_dual_vec(scaling, state),
+        scaling.unscale_primal_vec(&state.iterate.primal),
+        scaling.unscale_dual_vec(&state.iterate.dual),
     ) else {
         return Ok(None);
     };
@@ -224,30 +252,26 @@ fn certify_infeasible(
             }
         }
     }
-    if let Some(hint) = ray_hint
-        && let Some(res) = try_recon_farkas(view, scaling, hint, ReconMode::Rational)?
-    {
-        return Ok(res);
+    Certifier {
+        view,
+        scaling,
+        state,
     }
-    if view.model().row_count() > 0 {
-        match solve_basis_farkas(view, scaling, state, control) {
-            Ok(Some(cert)) => return Ok(CertResolution::Done(LpOutcome::Infeasible(cert))),
-            Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
-            Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
-            Err(Error::LimitReached(kind)) => {
-                return Ok(CertResolution::Done(build_stopped(
-                    view, scaling, state, kind, control,
-                )?));
+    .ladder(
+        control,
+        CertResolution::Breakdown(Stage::Certification),
+        |mode| match ray_hint {
+            Some(hint) => try_recon_farkas(view, scaling, hint, mode),
+            None => Ok(None),
+        },
+        |ctrl| {
+            if view.model().row_count() == 0 {
+                Ok(None)
+            } else {
+                Ok(solve_basis_farkas(view, scaling, state, ctrl)?.map(LpOutcome::Infeasible))
             }
-            Err(err) => return Err(err),
-        }
-    }
-    if let Some(hint) = ray_hint
-        && let Some(res) = try_recon_farkas(view, scaling, hint, ReconMode::Dyadic)?
-    {
-        return Ok(res);
-    }
-    Ok(CertResolution::Breakdown(Stage::Certification))
+        },
+    )
 }
 
 fn try_recon_farkas(
@@ -290,30 +314,29 @@ fn certify_unbounded(
     ray_hint: Option<&[(LpCol, f64)]>,
     control: &mut RunControl<'_>,
 ) -> Result<CertResolution, Error> {
-    if let Some(hint) = ray_hint
-        && let Some(res) = try_recon_unbounded(view, scaling, state, hint, ReconMode::Rational)?
-    {
-        return Ok(res);
+    Certifier {
+        view,
+        scaling,
+        state,
     }
-    if view.model().row_count() > 0 {
-        match solve_basis_unbounded(view, state.basis.partition(), ray_hint, control) {
-            Ok(Some(cert)) => return Ok(CertResolution::Done(LpOutcome::Unbounded(cert))),
-            Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
-            Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
-            Err(Error::LimitReached(kind)) => {
-                return Ok(CertResolution::Done(build_stopped(
-                    view, scaling, state, kind, control,
-                )?));
+    .ladder(
+        control,
+        CertResolution::DualInfeasibleUncertified,
+        |mode| match ray_hint {
+            Some(hint) => try_recon_unbounded(view, scaling, state, hint, mode),
+            None => Ok(None),
+        },
+        |ctrl| {
+            if view.model().row_count() == 0 {
+                Ok(None)
+            } else {
+                Ok(
+                    solve_basis_unbounded(view, state.basis.partition(), ray_hint, ctrl)?
+                        .map(LpOutcome::Unbounded),
+                )
             }
-            Err(err) => return Err(err),
-        }
-    }
-    if let Some(hint) = ray_hint
-        && let Some(res) = try_recon_unbounded(view, scaling, state, hint, ReconMode::Dyadic)?
-    {
-        return Ok(res);
-    }
-    Ok(CertResolution::DualInfeasibleUncertified)
+        },
+    )
 }
 
 fn try_recon_unbounded(
@@ -323,7 +346,7 @@ fn try_recon_unbounded(
     hint: &[(LpCol, f64)],
     mode: ReconMode,
 ) -> Result<Option<CertResolution>, Error> {
-    let Some(base_f64) = unscale_primal_vec(scaling, state) else {
+    let Some(base_f64) = scaling.unscale_primal_vec(&state.iterate.primal) else {
         return Ok(None);
     };
     let Some(base_point) = reconstruct_vec(&base_f64, mode) else {

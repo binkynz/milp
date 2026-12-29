@@ -5,7 +5,7 @@ use milp_core::domain::BoundSide;
 use milp_core::index::{IndexVec, TableKind};
 
 use super::pricing::EnteringCol;
-use crate::engine::basis::{RepairMode, Status};
+use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
 use crate::engine::simplex::perturb::PerturbOverlay;
 use crate::engine::simplex::pricing::{
     apply_dual_step, effective_primal_tol, pivots_agree, price_row_transpose,
@@ -252,8 +252,8 @@ pub(in crate::engine::simplex) fn apply_entering_flip(
         .get_mut(entering.col)
         .ok_or(Error::DimensionMismatch)? = rest;
     let next_status = match side {
-        BoundSide::Lower => Status::AtLower,
-        BoundSide::Upper => Status::AtUpper,
+        BoundSide::Lower => NonbasicStatus::AtLower,
+        BoundSide::Upper => NonbasicStatus::AtUpper,
     };
     state.basis.set_nonbasic_status(entering.col, next_status)
 }
@@ -268,7 +268,7 @@ pub(in crate::engine::simplex) fn primal_ref_norm_sq(ws: &SimplexWorkspace) -> R
     Ok(sum)
 }
 
-/// Restores exact nonbasic statuses (including `Status::Fixed`) after clearing bound shifts.
+/// Restores exact nonbasic statuses (including `Status::Nonbasic(NonbasicStatus::Fixed)`) after clearing bound shifts.
 pub(in crate::engine::simplex) fn restore_nonbasic_bounds(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
@@ -290,8 +290,10 @@ pub(in crate::engine::simplex) fn restore_nonbasic_bounds(
             continue;
         }
         let range = ctx.lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-        if range.is_fixed() && status != Status::Fixed {
-            state.basis.set_nonbasic_status(col, Status::Fixed)?;
+        if range.is_fixed() && status != Status::Nonbasic(NonbasicStatus::Fixed) {
+            state
+                .basis
+                .set_nonbasic_status(col, NonbasicStatus::Fixed)?;
         }
     }
     state
@@ -355,7 +357,7 @@ pub(in crate::engine::simplex) struct PrimalPivotEnv<'a> {
 pub(in crate::engine::simplex) struct PreparedPrimalPivot {
     pub(in crate::engine::simplex) expected: f64,
     pub(in crate::engine::simplex) ref_norm_sq: f64,
-    pub(in crate::engine::simplex) leaving_status: Status,
+    pub(in crate::engine::simplex) leaving_status: NonbasicStatus,
     pub(in crate::engine::simplex) leaving_bound: f64,
 }
 
@@ -396,11 +398,11 @@ pub(in crate::engine::simplex) fn prepare_primal_pivot(
     let leaving_bound = overlay.effective_endpoint(ctx.lp, blocking.col, blocking.side)?;
     let range = overlay.effective_bounds(ctx.lp, blocking.col)?;
     let leaving_status = if range.is_fixed() {
-        Status::Fixed
+        NonbasicStatus::Fixed
     } else {
         match blocking.side {
-            BoundSide::Lower => Status::AtLower,
-            BoundSide::Upper => Status::AtUpper,
+            BoundSide::Lower => NonbasicStatus::AtLower,
+            BoundSide::Upper => NonbasicStatus::AtUpper,
         }
     };
     Ok(Some(PreparedPrimalPivot {

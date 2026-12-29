@@ -4,6 +4,7 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::sparse::Scattered;
+use milp_core::units::FiniteF64;
 use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
 use super::dd::Dd;
@@ -190,15 +191,16 @@ fn dim_u32(dim: usize) -> Result<u32, Error> {
     u32::try_from(dim).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, dim).into())
 }
 
-fn max_abs_dd(vals: &[Dd]) -> f64 {
-    vals.iter().fold(0.0_f64, |acc, &v| {
+fn max_abs_dd(vals: &[Dd]) -> Option<FiniteF64> {
+    let mut peak = 0.0_f64;
+    for &v in vals {
         let m = v.to_f64().abs();
-        if m.is_finite() {
-            f64_max(acc, m)
-        } else {
-            f64::NAN
+        if !m.is_finite() {
+            return None;
         }
-    })
+        peak = f64_max(peak, m);
+    }
+    FiniteF64::new(peak).ok()
 }
 
 fn ftran_residual(
@@ -206,12 +208,12 @@ fn ftran_residual(
     rhs: &Scattered<LpRow, f64>,
     x: &[Dd],
     res: &mut [Dd],
-) -> Result<f64, Error> {
+) -> Result<Option<FiniteF64>, Error> {
     res.fill(Dd::ZERO);
     for &row in rhs.touched() {
         let v = rhs.get(row).ok_or(Error::DimensionMismatch)?;
         if !v.is_finite() {
-            return Ok(f64::NAN);
+            return Ok(None);
         }
         *res.get_mut(row.index()).ok_or(Error::DimensionMismatch)? = Dd::from_f64(v);
     }
@@ -223,7 +225,7 @@ fn ftran_residual(
             let slot = res.get_mut(row.index()).ok_or(Error::DimensionMismatch)?;
             *slot = slot.sub(xv.mul_f64(a));
             if !slot.is_finite() {
-                return Ok(f64::NAN);
+                return Ok(None);
             }
         }
     }
@@ -235,13 +237,13 @@ fn btran_residual(
     rhs: &Scattered<Position, f64>,
     y: &[Dd],
     res: &mut [Dd],
-) -> Result<f64, Error> {
+) -> Result<Option<FiniteF64>, Error> {
     for (idx, slot) in res.iter_mut().take(b.dim()).enumerate() {
         let pos = Position::new(dim_u32(idx)?);
         let mut acc = if rhs.is_marked(pos) {
             let v = rhs.get(pos).ok_or(Error::DimensionMismatch)?;
             if !v.is_finite() {
-                return Ok(f64::NAN);
+                return Ok(None);
             }
             Dd::from_f64(v)
         } else {
@@ -252,7 +254,7 @@ fn btran_residual(
             if !yv.is_zero() {
                 acc = acc.sub(yv.mul_f64(a));
                 if !acc.is_finite() {
-                    return Ok(f64::NAN);
+                    return Ok(None);
                 }
             }
         }
@@ -282,7 +284,7 @@ fn refine_loop<R: Key, S: Key, F, C>(
     solve_corr: C,
 ) -> Result<(), Error>
 where
-    F: Fn(&DdBasis, &Scattered<R, f64>, &[Dd], &mut [Dd]) -> Result<f64, Error>,
+    F: Fn(&DdBasis, &Scattered<R, f64>, &[Dd], &mut [Dd]) -> Result<Option<FiniteF64>, Error>,
     C: Fn(
         &Factorization,
         &Scattered<R, f64>,
@@ -339,12 +341,13 @@ where
             .ok_or(Error::DimensionMismatch)? =
             Dd::from_f64(sol.get(k).ok_or(Error::DimensionMismatch)?);
     }
-    let mut best_res = residual(dd_basis, rhs, &bufs.vecs.cur, &mut bufs.vecs.res)?;
-    if !best_res.is_finite() {
+    let Some(mut best_res) =
+        residual(dd_basis, rhs, &bufs.vecs.cur, &mut bufs.vecs.res)?.map(FiniteF64::get)
+    else {
         return Err(Error::NumericalFailure {
             stage: Stage::Solve,
         });
-    }
+    };
     if best_res.total_cmp(&target).is_le() {
         return Ok(());
     }
@@ -394,8 +397,12 @@ where
         if !finite_cand {
             break;
         }
-        let cand_res = residual(dd_basis, rhs, &bufs.vecs.cand, &mut bufs.vecs.res_cand)?;
-        if !cand_res.is_finite() || cand_res.total_cmp(&best_res).is_ge() {
+        let Some(cand_res) =
+            residual(dd_basis, rhs, &bufs.vecs.cand, &mut bufs.vecs.res_cand)?.map(FiniteF64::get)
+        else {
+            break;
+        };
+        if cand_res.total_cmp(&best_res).is_ge() {
             break;
         }
         std::mem::swap(&mut bufs.vecs.cur, &mut bufs.vecs.cand);

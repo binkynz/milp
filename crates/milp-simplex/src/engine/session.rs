@@ -234,7 +234,8 @@ impl Session {
                 Some(kind) => Ok(LpOutcome::stopped(
                     kind,
                     None,
-                    certify::unscale_primal_vec(core.scaling(), self.warm.engine()),
+                    core.scaling()
+                        .unscale_primal_vec(&self.warm.engine().iterate.primal),
                 )),
                 None => Err(Error::NumericalFailure {
                     stage: Stage::Certification,
@@ -347,7 +348,7 @@ impl Session {
     fn solve_with_barrier(&mut self, control: &mut RunControl<'_>) -> Result<LpOutcome, Error> {
         let barrier_outcome = solve_barrier(self.problem.active_lp(), &self.policy, control)?;
         match barrier_outcome {
-            BarrierOutcome::Converged(point) => {
+            BarrierOutcome::Solved(point) => {
                 let ext_bounds = self.problem.active_bounds_overlay()?;
                 let core = self.problem.active_core();
                 let view = WorkingView::from_parts(

@@ -31,8 +31,8 @@ use self::api::{RepairCtx, build_basis_columns, repair_singular_slots};
 pub(crate) use self::crash::{CrashMode, build_crash_basis_metered};
 pub(crate) use self::lu::LuWork;
 use self::lu::{FactorResult, Factorization, factorize_basis_tiered};
-pub(crate) use self::partition::Partition;
-pub use self::partition::{BasisSnapshot, Status};
+pub(crate) use self::partition::{BasisProjector, Partition};
+pub use self::partition::{BasisSnapshot, NonbasicStatus, Status};
 pub use self::solve::SolveScratch;
 use self::solve_sweep::extract_tableau_row_impl;
 use crate::engine::lp::{ScaledLp, WorkingView};
@@ -59,7 +59,7 @@ pub(crate) struct Basis {
 }
 
 impl Basis {
-    /// Creates an all-logical basis with structural columns at [`Status::AtLower`].
+    /// Creates an all-logical basis with structural columns at [`Status::Nonbasic(NonbasicStatus::AtLower)`].
     /// # Errors
     /// Returns [`Error::Capacity`] if `var_count + row_count` exceeds `u32::MAX`.
     #[cfg(test)]
@@ -130,8 +130,20 @@ impl Basis {
     /// Updates the status of a nonbasic column without invalidating cached LU factors.
     /// # Errors
     /// Propagates errors from [`Partition::set_nonbasic_status`].
-    pub(crate) fn set_nonbasic_status(&mut self, col: Col, status: Status) -> Result<(), Error> {
+    pub(crate) fn set_nonbasic_status(
+        &mut self,
+        col: Col,
+        status: NonbasicStatus,
+    ) -> Result<(), Error> {
         self.partition.set_nonbasic_status(col, status)
+    }
+
+    /// Clamps every nonbasic status in the partition to a valid status for `lp` without
+    /// invalidating cached LU factors.
+    /// # Errors
+    /// Propagates capacity or partition errors.
+    pub(crate) fn sanitize_nonbasic_statuses(&mut self, lp: &ScaledLp) -> Result<(), Error> {
+        self.partition.sanitize_nonbasic_statuses(lp)
     }
 
     /// Returns `true` when an active LU factorization is loaded.

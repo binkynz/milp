@@ -14,7 +14,7 @@ use milp_core::util::{f64_max, usize_to_u64};
 use self::dual::{dual_push, swap_fixed_logicals};
 use self::push::primal_push;
 use crate::engine::barrier::BarrierPoint;
-use crate::engine::basis::{Basis, Partition, RepairMode, Status};
+use crate::engine::basis::{Basis, NonbasicStatus, Partition, RepairMode, Status};
 use crate::engine::lp::ScaledRange;
 use crate::engine::simplex::pricing::resting_value;
 use crate::engine::simplex::{EngineState, SimplexWorkspace, SolveContext};
@@ -26,20 +26,16 @@ const COMP_RATIO_TOL: f64 = 1e-2;
 
 /// Maps recoverable crossover errors to terminal [`CrossoverOutcome`] variants.
 fn classify_error_stop(err: Error) -> Result<CrossoverOutcome, Error> {
-    match err {
-        Error::LimitReached(kind) => Ok(CrossoverOutcome::Stopped(kind)),
-        Error::SingularBasis | Error::NumericalFailure { .. } => {
+    match err.into_breakdown_or_stop::<()>(Stage::Barrier)? {
+        crate::engine::types::EngineOutcome::Stopped(kind) => Ok(CrossoverOutcome::Stopped(kind)),
+        crate::engine::types::EngineOutcome::Breakdown(stage) => {
+            Ok(CrossoverOutcome::Breakdown(stage))
+        }
+        crate::engine::types::EngineOutcome::Solved(())
+        | crate::engine::types::EngineOutcome::PrimalInfeasible { .. }
+        | crate::engine::types::EngineOutcome::DualInfeasible { .. } => {
             Ok(CrossoverOutcome::Breakdown(Stage::Barrier))
         }
-        Error::Invariant(_)
-        | Error::Sparse(_)
-        | Error::Capacity(_)
-        | Error::DimensionMismatch
-        | Error::InvalidPolicy(_)
-        | Error::InvalidModel(_)
-        | Error::InvalidBound(_)
-        | Error::ExactOverflow
-        | Error::InvalidCertificate(_) => Err(err),
     }
 }
 
@@ -156,7 +152,7 @@ pub(crate) fn crossover(
         .partition()
         .col_status()
         .iter()
-        .any(|(_, st)| matches!(st, Status::SuperBasic))
+        .any(|(_, st)| matches!(st, Status::Nonbasic(NonbasicStatus::SuperBasic)))
     {
         return Ok(CrossoverOutcome::Breakdown(Stage::Solve));
     }
@@ -205,7 +201,11 @@ fn init_partition_and_iterate(
             .status(col)
             .ok_or(Error::DimensionMismatch)?;
         let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-        let val = if status.is_basic() || matches!(status, Status::SuperBasic | Status::Free) {
+        let val = if status.is_basic()
+            || matches!(
+                status,
+                Status::Nonbasic(NonbasicStatus::SuperBasic | NonbasicStatus::Free)
+            ) {
             src_x
         } else {
             resting_value(range, status)?
@@ -244,12 +244,12 @@ fn classify_initial_status(
     c: f64,
     base_tol: f64,
     dual_tol: f64,
-) -> Status {
+) -> NonbasicStatus {
     if range.is_fixed() {
-        return Status::Fixed;
+        return NonbasicStatus::Fixed;
     }
     if range.is_free() {
-        return Status::SuperBasic;
+        return NonbasicStatus::SuperBasic;
     }
     let x_scale = 1.0 + x.abs();
     let r = rc.abs() / (1.0 + c.abs());
@@ -276,15 +276,15 @@ fn classify_initial_status(
             let (sl, dl) = snap_lower(range.lower());
             let (su, du) = snap_upper(range.upper());
             match (sl, su) {
-                (true, true) if dl.total_cmp(&du).is_le() => Status::AtLower,
-                (true | false, true) => Status::AtUpper,
-                (true, false) => Status::AtLower,
-                (false, false) => Status::SuperBasic,
+                (true, true) if dl.total_cmp(&du).is_le() => NonbasicStatus::AtLower,
+                (true | false, true) => NonbasicStatus::AtUpper,
+                (true, false) => NonbasicStatus::AtLower,
+                (false, false) => NonbasicStatus::SuperBasic,
             }
         }
-        (true, false) if snap_lower(range.lower()).0 => Status::AtLower,
-        (false, true) if snap_upper(range.upper()).0 => Status::AtUpper,
-        (true | false, false) | (false, true) => Status::SuperBasic,
+        (true, false) if snap_lower(range.lower()).0 => NonbasicStatus::AtLower,
+        (false, true) if snap_upper(range.upper()).0 => NonbasicStatus::AtUpper,
+        (true | false, false) | (false, true) => NonbasicStatus::SuperBasic,
     }
 }
 
@@ -296,12 +296,12 @@ fn snap_remaining_superbasics(
     let lp = ctx.lp;
     let scan_ops = usize_to_u64(state.basis.partition().col_status().len()).div_ceil(16);
     control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(scan_ops.max(1)))?;
-    let updates: Vec<(Col, Status, f64)> = state
+    let updates: Vec<(Col, NonbasicStatus, f64)> = state
         .basis
         .partition()
         .col_status()
         .iter()
-        .filter(|(_, st)| matches!(st, Status::SuperBasic))
+        .filter(|(_, st)| matches!(st, Status::Nonbasic(NonbasicStatus::SuperBasic)))
         .map(|(col, _)| {
             let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
             let x = *state
@@ -310,25 +310,25 @@ fn snap_remaining_superbasics(
                 .get(col)
                 .ok_or(Error::DimensionMismatch)?;
             let status = if range.is_fixed() {
-                Status::Fixed
+                NonbasicStatus::Fixed
             } else if range.is_free() {
-                Status::Free
+                NonbasicStatus::Free
             } else if range.is_lower_finite() && range.is_upper_finite() {
                 if (x - range.lower())
                     .abs()
                     .total_cmp(&(range.upper() - x).abs())
                     .is_le()
                 {
-                    Status::AtLower
+                    NonbasicStatus::AtLower
                 } else {
-                    Status::AtUpper
+                    NonbasicStatus::AtUpper
                 }
             } else if range.is_lower_finite() {
-                Status::AtLower
+                NonbasicStatus::AtLower
             } else {
-                Status::AtUpper
+                NonbasicStatus::AtUpper
             };
-            let val = resting_value(range, status)?;
+            let val = resting_value(range, Status::Nonbasic(status))?;
             Ok((col, status, val))
         })
         .collect::<Result<_, Error>>()?;
@@ -359,7 +359,7 @@ pub(super) fn refresh_state(
         control,
     )?;
     for (col, &status) in state.basis.partition().col_status().iter() {
-        if status.is_nonbasic() && !matches!(status, Status::SuperBasic) {
+        if status.is_nonbasic() && !matches!(status, Status::Nonbasic(NonbasicStatus::SuperBasic)) {
             state
                 .iterate
                 .sync_nonbasic(ctx.lp, state.basis.partition(), col)?;

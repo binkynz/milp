@@ -29,33 +29,14 @@ pub(crate) use self::iterate::Iterate;
 pub(crate) use self::primal::solve_primal;
 pub(crate) use self::ratio::RatioScratch;
 pub(crate) use self::weights::EdgeWeightEngine;
-use crate::engine::basis::{Basis, LuWork, SolveScratch};
+use crate::engine::basis::{Basis, LuWork, SolveScratch, Status};
 use crate::engine::lp::{ScaledLp, WorkingView};
 use crate::engine::types::{
-    Col, ColumnKind, Error, LpCol, LpRow, Policy, Position, RayHint, RunControl, Stage, StopKind,
-    classify_col,
+    Col, ColumnKind, EngineOutcome, Error, LpRow, Policy, Position, RunControl, Stage, classify_col,
 };
 
 /// Result returned by a single primal or dual simplex solve call.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PhaseOutcome {
-    /// Both primal and dual feasibility hold within working tolerances on a clean iterate.
-    Optimal,
-    /// Problem appears primal-infeasible; optional sparse dual-ray hint in row space.
-    PrimalInfeasible {
-        /// Sparse `(row, multiplier)` hint oriented for Farkas verification, if available.
-        ray_hint: Option<RayHint<LpRow>>,
-    },
-    /// Problem appears dual-infeasible (primal-unbounded); optional sparse primal-ray hint.
-    DualInfeasible {
-        /// Sparse `(col, direction)` recession-ray hint in structural space, if available.
-        ray_hint: Option<RayHint<LpCol>>,
-    },
-    /// Execution stopped early due to a cooperative limit, cutoff, or cancellation.
-    Stopped(StopKind),
-    /// Numerical breakdown prevented further reliable progress in `stage`.
-    Breakdown(Stage),
-}
+pub(crate) type PhaseOutcome = EngineOutcome<()>;
 
 /// Immutable borrowed problem context shared by primal, dual, and crossover entrypoints.
 #[derive(Clone, Copy, Debug)]
@@ -206,21 +187,7 @@ impl SimplexWorkspace {
 
 /// Maps recoverable solver errors to terminal [`PhaseOutcome`] variants.
 fn classify_error(err: Error) -> Result<PhaseOutcome, Error> {
-    match err {
-        Error::LimitReached(kind) => Ok(PhaseOutcome::Stopped(kind)),
-        Error::SingularBasis | Error::NumericalFailure { .. } => {
-            Ok(PhaseOutcome::Breakdown(Stage::Solve))
-        }
-        Error::Invariant(_)
-        | Error::Sparse(_)
-        | Error::Capacity(_)
-        | Error::DimensionMismatch
-        | Error::InvalidPolicy(_)
-        | Error::InvalidModel(_)
-        | Error::InvalidBound(_)
-        | Error::ExactOverflow
-        | Error::InvalidCertificate(_) => Err(err),
-    }
+    err.into_breakdown_or_stop(Stage::Solve)
 }
 
 /// Handles trivial `row_count == 0` models directly without constructing a basis factorization.
@@ -254,7 +221,8 @@ fn handle_empty_rows(
             .iterate
             .primal
             .get_mut(col)
-            .ok_or(Error::DimensionMismatch)? = pricing::resting_value(range, status)?;
+            .ok_or(Error::DimensionMismatch)? =
+            pricing::resting_value(range, Status::Nonbasic(status))?;
         *state
             .iterate
             .reduced_costs
@@ -273,7 +241,7 @@ fn handle_empty_rows(
     {
         return Ok(PhaseOutcome::Stopped(kind));
     }
-    Ok(PhaseOutcome::Optimal)
+    Ok(PhaseOutcome::Solved(()))
 }
 
 /// Builds a normalized sparse dual-ray hint directly from Phase-I dual multipliers.

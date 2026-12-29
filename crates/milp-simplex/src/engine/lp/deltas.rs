@@ -257,13 +257,13 @@ impl CutRows {
 
     /// Marks `id` inactive, returning `Ok(true)` if it transitioned from active to inactive.
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`] if `id` does not exist.
+    /// Returns [`Error::UnknownCut`] if `id` does not exist.
     pub(crate) fn deactivate_row(&mut self, id: CutId) -> Result<bool, Error> {
         let idx = self
             .rows
             .binary_search_by_key(&id, |r| r.id)
-            .map_err(|_| Error::DimensionMismatch)?;
-        let row = self.rows.get_mut(idx).ok_or(Error::DimensionMismatch)?;
+            .map_err(|_| Error::UnknownCut(id))?;
+        let row = self.rows.get_mut(idx).ok_or(Error::UnknownCut(id))?;
         if !row.active {
             return Ok(false);
         }

@@ -13,7 +13,7 @@ use super::dualize::try_dualize_model;
 use super::ops::RecoveryOp;
 use super::passes::{Dominance, Doubleton, ForcingRow, ParallelCols, ParallelRows};
 use super::{Orientation, PresolvePass, PresolveResult, PresolveState, presolve};
-use crate::engine::basis::{Partition, Status};
+use crate::engine::basis::{NonbasicStatus, Partition, Status};
 use crate::engine::cert::{CertValue, FarkasCertificate, OptimalityCertificate, value};
 use crate::engine::lp::{Model, WorkingView};
 use crate::engine::session::{LpOutcome, Session, solve};
@@ -479,7 +479,7 @@ fn uncrush_basis_sanitizes_status_for_loosened_original_bounds() {
     .unwrap();
     let red_x = red.postsolve.basis_map().red_col(x).unwrap();
     red_part
-        .set_nonbasic_status(structural_col(red_x), Status::AtLower)
+        .set_nonbasic_status(structural_col(red_x), NonbasicStatus::AtLower)
         .unwrap();
     let uncrushed = red
         .postsolve
@@ -488,7 +488,7 @@ fn uncrush_basis_sanitizes_status_for_loosened_original_bounds() {
         .unwrap();
     assert_eq!(
         uncrushed.col_status().get(structural_col(x)).copied(),
-        Some(Status::Free)
+        Some(Status::Nonbasic(NonbasicStatus::Free))
     );
     let mut session = Session::new(model, Policy::new()).unwrap();
     session.restore_basis(&uncrushed).unwrap();
@@ -504,9 +504,9 @@ fn uncrush_basis_sanitizes_status_for_loosened_original_bounds() {
         BasisMap::new(
             2,
             1,
-            IndexVec::try_constant(1, None).unwrap(),
+            milp_core::coord::SpaceMap::from_entries(IndexVec::try_constant(1, None).unwrap()),
             IndexVec::new(),
-            IndexVec::try_constant(1, None).unwrap(),
+            milp_core::coord::SpaceMap::from_entries(IndexVec::try_constant(1, None).unwrap()),
             IndexVec::new(),
         )
         .unwrap_err(),
@@ -1341,9 +1341,11 @@ fn postsolve_f64_primal_rejects_non_finite_overflow() {
     let map = BasisMap::new(
         2,
         1,
-        IndexVec::try_from_iter([None, Some(LpCol::new(0))]).unwrap(),
-        IndexVec::try_from_iter([LpCol::new(1)]).unwrap(),
-        IndexVec::try_from_iter([None]).unwrap(),
+        milp_core::coord::SpaceMap::from_entries(
+            IndexVec::try_from_iter([None, Some(milp_core::coord::PresolvedCol::new(0))]).unwrap(),
+        ),
+        IndexVec::try_from_iter([milp_core::coord::OrigCol::new(1)]).unwrap(),
+        milp_core::coord::SpaceMap::from_entries(IndexVec::try_from_iter([None]).unwrap()),
         IndexVec::new(),
     )
     .unwrap();

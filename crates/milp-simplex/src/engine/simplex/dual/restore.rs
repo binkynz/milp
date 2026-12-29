@@ -8,7 +8,7 @@ use milp_core::util::f64_max;
 use super::bounds::{
     BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, is_real_dual_feasible, place_nonbasics,
 };
-use crate::engine::basis::{RepairMode, Status};
+use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
 use crate::engine::simplex::perturb::PerturbOverlay;
 use crate::engine::simplex::pricing::{effective_dual_tol, price_row_transpose};
 use crate::engine::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
@@ -336,9 +336,12 @@ pub(in crate::engine::simplex) fn apply_dual_perturbation(
         let cost = ctx.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
         let mag = overlay.col_magnitude(col, effective_dual_tol(base_tol, cost));
         let sign = match status {
-            Status::AtLower => 1.0,
-            Status::AtUpper => -1.0,
-            Status::Fixed | Status::Free | Status::SuperBasic | Status::Basic(_) => continue,
+            Status::Nonbasic(NonbasicStatus::AtLower) => 1.0,
+            Status::Nonbasic(NonbasicStatus::AtUpper) => -1.0,
+            Status::Nonbasic(
+                NonbasicStatus::Fixed | NonbasicStatus::Free | NonbasicStatus::SuperBasic,
+            )
+            | Status::Basic(_) => continue,
         };
         if (overlay.cost_shift_checked(col)? + sign * mag)
             .abs()

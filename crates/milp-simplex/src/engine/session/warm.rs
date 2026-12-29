@@ -120,7 +120,7 @@ impl WarmEngine {
 
     /// Sanitizes every nonbasic status in `self.engine.basis` against `lp`.
     pub(super) fn sync_bounds(&mut self, lp: &ScaledLp) -> Result<(), Error> {
-        sanitize_basis_statuses(&mut self.engine.basis, lp)
+        self.engine.basis.sanitize_nonbasic_statuses(lp)
     }
 
     /// Restores `snapshot`, sanitizes nonbasic statuses against `lp`, synchronizes nonbasic
@@ -206,7 +206,7 @@ impl WarmEngine {
         let model = ctx.view.model();
         let polished_snap = polished.engine.basis.snapshot();
         self.engine.basis.restore_snapshot(&polished_snap)?;
-        sanitize_basis_statuses(&mut self.engine.basis, ctx.lp)?;
+        self.engine.basis.sanitize_nonbasic_statuses(ctx.lp)?;
         self.invalidate_weights();
         polished.engine.iterate.rescale_into(
             scaling,
@@ -291,31 +291,5 @@ fn fresh_weights(
 }
 
 pub(super) fn sanitize_partition(partition: &mut Partition, lp: &ScaledLp) -> Result<(), Error> {
-    for (idx, &range) in lp.bounds().as_slice().iter().enumerate() {
-        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
-        if let Some(status) = partition.status(col)
-            && status.is_nonbasic()
-        {
-            let next = status.sanitize_nonbasic(range);
-            if next != status {
-                partition.set_nonbasic_status(col, next)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn sanitize_basis_statuses(basis: &mut Basis, lp: &ScaledLp) -> Result<(), Error> {
-    for (idx, &range) in lp.bounds().as_slice().iter().enumerate() {
-        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
-        if let Some(status) = basis.partition().status(col)
-            && status.is_nonbasic()
-        {
-            let next = status.sanitize_nonbasic(range);
-            if next != status {
-                basis.set_nonbasic_status(col, next)?;
-            }
-        }
-    }
-    Ok(())
+    partition.sanitize_nonbasic_statuses(lp)
 }

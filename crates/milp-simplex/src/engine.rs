@@ -14,7 +14,7 @@ mod session;
 mod simplex;
 mod types;
 
-pub use self::basis::{BasisSnapshot, SolveScratch, Status};
+pub use self::basis::{BasisSnapshot, NonbasicStatus, SolveScratch, Status};
 pub use self::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate,
 };

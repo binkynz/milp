@@ -382,7 +382,7 @@ impl DualDriver<'_> {
             let _ = rebuild_dual_factor(self.ctx, self.state, self.weights, self.ws, control)?;
             return self.settle(control).map(|()| None);
         }
-        Ok(Some(PhaseOutcome::Optimal))
+        Ok(Some(PhaseOutcome::Solved(())))
     }
 
     fn on_blocked(

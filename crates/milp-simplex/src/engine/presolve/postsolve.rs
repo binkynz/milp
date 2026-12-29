@@ -98,14 +98,15 @@ impl Postsolve {
 
     /// Postsolves a sparse [`CertValue`] Farkas dual ray.
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`] (including when this postsolve carries a dualized
-    /// transform), [`Error::InvalidCertificate`], or [`Error::ExactOverflow`].
+    /// Returns [`Error::UnsupportedInDualizedMode`] when this postsolve carries a dualized
+    /// transform, or [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
     pub(crate) fn postsolve_cert_farkas(
         &self,
         red_ray: &[(LpRow, CertValue)],
     ) -> Result<Vec<(LpRow, CertValue)>, Error> {
         if self.dualized.is_some() {
-            return Err(Error::DimensionMismatch);
+            return Err(Error::UnsupportedInDualizedMode);
         }
         value::escalate(
             || {
@@ -130,15 +131,16 @@ impl Postsolve {
 
     /// Postsolves an unbounded [`CertValue`] ray `(base_point, ray)`.
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`] (including when this postsolve carries a dualized
-    /// transform), [`Error::InvalidCertificate`], or [`Error::ExactOverflow`].
+    /// Returns [`Error::UnsupportedInDualizedMode`] when this postsolve carries a dualized
+    /// transform, or [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
     pub(crate) fn postsolve_cert_unbounded_ray(
         &self,
         red_base: &IndexVec<LpCol, CertValue>,
         red_ray: &[(LpCol, CertValue)],
     ) -> Result<UnboundedPair<CertValue>, Error> {
         if self.dualized.is_some() {
-            return Err(Error::DimensionMismatch);
+            return Err(Error::UnsupportedInDualizedMode);
         }
         value::escalate(
             || {
@@ -313,7 +315,10 @@ impl Postsolve {
         red_base: &IndexVec<LpCol, S>,
         red_ray: &[(LpCol, S)],
     ) -> Result<Vec<(LpRow, S)>, Error> {
-        let dualized = self.dualized.as_ref().ok_or(Error::DimensionMismatch)?;
+        let dualized = self
+            .dualized
+            .as_ref()
+            .ok_or(Error::UnsupportedInDualizedMode)?;
         let (_dual_base, dual_ray) = self.postsolve_unbounded_ray(red_base, red_ray)?;
         dualized.uncrush_farkas(&dual_ray)
     }

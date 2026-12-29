@@ -380,7 +380,7 @@ impl PrimalDriver<'_> {
                 ray_hint: hint.map(Into::into),
             }));
         }
-        Ok(Some(PhaseOutcome::Optimal))
+        Ok(Some(PhaseOutcome::Solved(())))
     }
 
     fn on_unbounded(

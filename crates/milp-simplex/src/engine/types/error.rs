@@ -6,7 +6,7 @@ use milp_core::index::CapacityError;
 use milp_core::units::NotFiniteError;
 use milp_core::{invariant, sparse};
 
-use super::StopKind;
+use super::{CutId, EngineOutcome, StopKind};
 
 /// Algorithmic stage in which a numerical failure occurred.
 #[non_exhaustive]
@@ -111,9 +111,6 @@ pub enum ModelError {
     /// Duplicate row entry inside a basis column supplied to factorization.
     #[error("duplicate entry in basis column")]
     DuplicateBasisEntry,
-    /// A basic status was supplied where a nonbasic status is required.
-    #[error("status cannot be basic")]
-    ExpectedNonbasicStatus,
     /// An operation expected a nonbasic column, but the column is currently basic.
     #[error("column is already basic")]
     ColumnAlreadyBasic,
@@ -219,6 +216,12 @@ pub enum Error {
     /// Mismatched vector lengths or out-of-range typed slot index.
     #[error("dimension mismatch or out-of-range slot index")]
     DimensionMismatch,
+    /// Referenced cut identifier does not exist in the active delta table.
+    #[error("unknown cut identifier {0}")]
+    UnknownCut(CutId),
+    /// Requested postsolve operation does not match the model's dualized orientation.
+    #[error("operation unsupported in current dualized/primal postsolve mode")]
+    UnsupportedInDualizedMode,
     /// Invalid tuning parameter supplied to [`super::Policy`] or [`super::RunLimits`].
     #[error("invalid policy: {0}")]
     InvalidPolicy(#[from] PolicyError),
@@ -246,6 +249,34 @@ pub enum Error {
     /// Exact certificate failed validation or exact verification.
     #[error("invalid certificate: {0}")]
     InvalidCertificate(#[from] CertError),
+}
+
+impl Error {
+    /// Maps cooperative limits and recoverable numerical failures into [`EngineOutcome`],
+    /// propagating structural, capacity, invariant, and exact-overflow errors unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(self)` when `self` is a non-recoverable error.
+    pub(crate) fn into_breakdown_or_stop<S>(self, stage: Stage) -> Result<EngineOutcome<S>, Self> {
+        match self {
+            Self::LimitReached(kind) => Ok(EngineOutcome::Stopped(kind)),
+            Self::SingularBasis | Self::NumericalFailure { .. } => {
+                Ok(EngineOutcome::Breakdown(stage))
+            }
+            Self::Invariant(_)
+            | Self::Sparse(_)
+            | Self::Capacity(_)
+            | Self::DimensionMismatch
+            | Self::UnknownCut(_)
+            | Self::UnsupportedInDualizedMode
+            | Self::InvalidPolicy(_)
+            | Self::InvalidModel(_)
+            | Self::InvalidBound(_)
+            | Self::ExactOverflow
+            | Self::InvalidCertificate(_) => Err(self),
+        }
+    }
 }
 
 impl From<invariant::Error> for Error {

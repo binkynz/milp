@@ -7,13 +7,13 @@ use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 
 use super::warm::WarmEngine;
-use crate::engine::basis::{BasisSnapshot, Partition, Status};
+use crate::engine::basis::{BasisSnapshot, Partition};
 use crate::engine::lp::{
     BoundOverlay, LpDeltas, Model, ScaledLp, SharedLpCore, TrailMark, WorkingView,
 };
 use crate::engine::types::{
-    Coeff, ColumnKind, CutId, Error, LpCol, LpRow, Policy, Position, RunControl, checked_u32,
-    classify_col, logical_col, structural_col,
+    Coeff, ColumnKind, CutId, Error, LpCol, LpRow, Policy, RunControl, checked_u32, classify_col,
+    logical_col, structural_col,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,33 +312,21 @@ fn migrate_partition(
 ) -> Result<Partition, Error> {
     let new_rows = new_model.row_count();
     let old_rows = old_snap.row_count();
-    let mut part = Partition::logical_with_bounds(
+    let mut proj = crate::engine::basis::BasisProjector::new(
         new_model.all_var_bounds().iter().map(|(_, &iv)| iv),
         var_count,
         new_rows,
+        old_snap,
     )?;
-
-    let mut free_slots: Vec<(Position, Status)> = Vec::new();
     for lp_col in new_model.all_var_bounds().keys() {
-        let col = structural_col(lp_col);
-        if let Some(status) = old_snap.col_status().get(col).copied()
-            && status.is_nonbasic()
-        {
-            let bounds = new_model
-                .var_bounds(lp_col)
-                .ok_or(Error::DimensionMismatch)?;
-            part.set_nonbasic_status(col, status.sanitize_nonbasic_exact(bounds))?;
-        }
+        let bounds = new_model
+            .var_bounds(lp_col)
+            .ok_or(Error::DimensionMismatch)?;
+        proj.copy_nonbasic_var(lp_col, lp_col, bounds)?;
     }
     for row in new_model.all_row_bounds().keys().take(base_rows) {
-        let col = logical_col(var_count, row)?;
-        if let Some(status) = old_snap.col_status().get(col).copied()
-            && status.is_nonbasic()
-            && let Some(pos) = part.position_of(col)
-        {
-            let bounds = new_model.row_bounds(row).ok_or(Error::DimensionMismatch)?;
-            free_slots.push((pos, status.sanitize_nonbasic_exact(bounds)));
-        }
+        let bounds = new_model.row_bounds(row).ok_or(Error::DimensionMismatch)?;
+        proj.record_vacated_row(logical_col(var_count, row)?, row, bounds)?;
     }
     for (offset, &cut_slot) in new_cuts.iter().enumerate() {
         let Some(cut_id) = cut_slot else {
@@ -351,31 +339,21 @@ fn migrate_partition(
             Error::Capacity(CapacityError::u32_overflow(TableKind::Rows, usize::MAX))
         })?;
         let old_row = LpRow::new(checked_u32(old_row_idx, TableKind::Rows)?);
-        let old_col = logical_col(var_count, old_row)?;
-        if let Some(status) = old_snap.col_status().get(old_col).copied()
-            && status.is_nonbasic()
-        {
-            let new_row_idx = base_rows.checked_add(offset).ok_or_else(|| {
-                Error::Capacity(CapacityError::u32_overflow(TableKind::Rows, usize::MAX))
-            })?;
-            let new_row = LpRow::new(checked_u32(new_row_idx, TableKind::Rows)?);
-            let new_col = logical_col(var_count, new_row)?;
-            if let Some(pos) = part.position_of(new_col) {
-                let bounds = new_model
-                    .row_bounds(new_row)
-                    .ok_or(Error::DimensionMismatch)?;
-                free_slots.push((pos, status.sanitize_nonbasic_exact(bounds)));
+        let new_row_idx = base_rows.checked_add(offset).ok_or_else(|| {
+            Error::Capacity(CapacityError::u32_overflow(TableKind::Rows, usize::MAX))
+        })?;
+        let new_row = LpRow::new(checked_u32(new_row_idx, TableKind::Rows)?);
+        let bounds = new_model
+            .row_bounds(new_row)
+            .ok_or(Error::DimensionMismatch)?;
+        proj.record_vacated_row(logical_col(var_count, old_row)?, new_row, bounds)?;
+    }
+    let basic_targets =
+        old_snap.basic_cols().iter().filter_map(|(_, &old_col)| {
+            match classify_col(var_count, old_rows, old_col) {
+                Some(ColumnKind::Structural(lp_col)) => Some(lp_col),
+                Some(ColumnKind::Logical(_)) | None => None,
             }
-        }
-    }
-
-    let mut slot_iter = free_slots.into_iter();
-    for (_, &old_col) in old_snap.basic_cols().iter() {
-        if let Some(ColumnKind::Structural(lp_col)) = classify_col(var_count, old_rows, old_col)
-            && let Some((pos, leaving_status)) = slot_iter.next()
-        {
-            let _ = part.swap(pos, structural_col(lp_col), leaving_status)?;
-        }
-    }
-    Ok(part)
+        });
+    proj.finish(basic_targets)
 }

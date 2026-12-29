@@ -5,7 +5,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::f64_max;
 
 use super::{BOUND_PUSH_REL, CrossoverOutcome};
-use crate::engine::basis::{Basis, RepairMode, Status};
+use crate::engine::basis::{Basis, NonbasicStatus, RepairMode, Status};
 use crate::engine::lp::ScaledRange;
 use crate::engine::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use crate::engine::simplex::pricing::price_row_transpose;
@@ -19,7 +19,7 @@ struct LeaveCandidate {
     dist: f64,
     piv_abs: f64,
     pos: Position,
-    status: Status,
+    status: NonbasicStatus,
     bound: f64,
 }
 
@@ -88,7 +88,7 @@ pub(super) fn swap_fixed_logicals(
                 .partition()
                 .status(col)
                 .ok_or(Error::DimensionMismatch)?;
-            if st.is_basic() || matches!(st, Status::Fixed) {
+            if st.is_basic() || matches!(st, Status::Nonbasic(NonbasicStatus::Fixed)) {
                 continue;
             }
             let val = ws.work_row.get(col).ok_or(Error::DimensionMismatch)?.abs();
@@ -132,7 +132,7 @@ pub(super) fn swap_fixed_logicals(
             PivotRequest {
                 leaving: pos,
                 entering,
-                leaving_status: Status::Fixed,
+                leaving_status: NonbasicStatus::Fixed,
                 leaving_bound: fixed_val,
                 primal_step: 0.0,
                 dual_step,
@@ -180,7 +180,7 @@ pub(super) fn dual_push(
     for _pass in 0..MAX_DUAL_PUSH_PASSES {
         let mut viols: Vec<(f64, Col)> = Vec::new();
         for (col, &status) in state.basis.partition().col_status().iter() {
-            if status.is_basic() || matches!(status, Status::Fixed) {
+            if status.is_basic() || matches!(status, Status::Nonbasic(NonbasicStatus::Fixed)) {
                 continue;
             }
             let rc = *state
@@ -325,19 +325,23 @@ pub(super) fn dual_push(
     Ok(None)
 }
 
-fn nearest_bound_within(range: ScaledRange, x: f64, rel_tol: f64) -> Option<(f64, Status, f64)> {
+fn nearest_bound_within(
+    range: ScaledRange,
+    x: f64,
+    rel_tol: f64,
+) -> Option<(f64, NonbasicStatus, f64)> {
     if range.is_fixed() {
-        return Some((0.0, Status::Fixed, range.lower()));
+        return Some((0.0, NonbasicStatus::Fixed, range.lower()));
     }
     let lo_cand = range.is_lower_finite().then(|| {
         let d = (x - range.lower()).abs();
         let t = rel_tol * (1.0 + range.lower().abs());
-        (d, t, Status::AtLower, range.lower())
+        (d, t, NonbasicStatus::AtLower, range.lower())
     });
     let hi_cand = range.is_upper_finite().then(|| {
         let d = (range.upper() - x).abs();
         let t = rel_tol * (1.0 + range.upper().abs());
-        (d, t, Status::AtUpper, range.upper())
+        (d, t, NonbasicStatus::AtUpper, range.upper())
     });
     match (lo_cand, hi_cand) {
         (Some(l), Some(h)) => {

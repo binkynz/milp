@@ -10,7 +10,7 @@ use milp_exact::dyadic::mul_pow2;
 use super::push::primal_push;
 use super::{CrossoverCleanup, CrossoverOutcome, crossover_from_barrier};
 use crate::engine::barrier::BarrierPoint;
-use crate::engine::basis::{RepairMode, Status};
+use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
 use crate::engine::lp::{Model, ScaledLp, ScaledRange, Scaling, WorkingView};
 use crate::engine::simplex::{
     EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual,
@@ -111,7 +111,7 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
             .partition()
             .col_status()
             .iter()
-            .all(|(_, st)| !matches!(st, Status::SuperBasic)),
+            .all(|(_, st)| !matches!(st, Status::Nonbasic(NonbasicStatus::SuperBasic))),
         "expected zero SuperBasic columns after Ready crossover"
     );
 
@@ -166,7 +166,7 @@ fn crossover_handles_equality_ranged_and_free_variables() {
 
     // Strictly interior feasible point: x0 = 2.5, x1 = 1.5, x2 = 2.0 (eq = 4, ranged = 3.5).
     let (phase, obj) = run_crossover_cleanup(&model, &[2.5, 1.5, 2.0], &[0.0, 0.0]);
-    assert_eq!(phase, PhaseOutcome::Optimal);
+    assert_eq!(phase, PhaseOutcome::Solved(()));
     assert!((obj - (-12.0)).abs() < 1e-6, "obj={obj}");
 }
 
@@ -194,7 +194,7 @@ fn crossover_handles_dense_column_lp() {
     let x_struct = vec![1.0_f64; rows + 1];
     let y_dual = vec![0.0_f64; rows];
     let (phase, obj) = run_crossover_cleanup(&model, &x_struct, &y_dual);
-    assert_eq!(phase, PhaseOutcome::Optimal);
+    assert_eq!(phase, PhaseOutcome::Solved(()));
     assert!((obj - (-90.0)).abs() < 1e-6, "obj={obj}");
 }
 
@@ -214,7 +214,7 @@ fn crossover_repairs_singular_basis_without_leaving_superbasics() {
     let model = b.build().expect("model");
 
     let (phase, obj) = run_crossover_cleanup(&model, &[1.5, 1.5], &[0.0, 0.0]);
-    assert_eq!(phase, PhaseOutcome::Optimal);
+    assert_eq!(phase, PhaseOutcome::Solved(()));
     assert!((obj - (-6.0)).abs() < 1e-6, "obj={obj}");
 }
 
@@ -236,7 +236,7 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
     let mut state = EngineState::logical(view, &policy).expect("state");
     state
         .basis
-        .set_nonbasic_status(Col::new(x0.get()), Status::SuperBasic)
+        .set_nonbasic_status(Col::new(x0.get()), NonbasicStatus::SuperBasic)
         .expect("sb");
     *state.iterate.primal.get_mut(Col::new(x0.get())).expect("p") = 150.0;
     let mut ws = SimplexWorkspace::new();
@@ -277,7 +277,7 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
     let mut free_state = EngineState::logical(vfree, &policy).expect("st");
     free_state
         .basis
-        .set_nonbasic_status(Col::new(xf.get()), Status::SuperBasic)
+        .set_nonbasic_status(Col::new(xf.get()), NonbasicStatus::SuperBasic)
         .expect("sb");
     *free_state
         .iterate
@@ -325,26 +325,26 @@ fn complementarity_prepass_snaps_near_bound_active_vars_only() {
     // -> d / (d + r) << 0.01 -> snap to AtLower.
     assert_eq!(
         super::classify_initial_status(range, 0.002, 5.0, 1.0, 1e-5, 1e-9),
-        Status::AtLower
+        NonbasicStatus::AtLower
     );
     // Near upper bound with strong negative reduced cost -> snap to AtUpper.
     assert_eq!(
         super::classify_initial_status(range, 9.998, -5.0, 1.0, 1e-5, 1e-9),
-        Status::AtUpper
+        NonbasicStatus::AtUpper
     );
     // Genuinely interior with zero reduced cost -> stays SuperBasic.
     assert_eq!(
         super::classify_initial_status(range, 5.0, 0.0, 1.0, 1e-5, 1e-9),
-        Status::SuperBasic
+        NonbasicStatus::SuperBasic
     );
     // Near lower bound with opposite-sign reduced cost -> stays SuperBasic.
     assert_eq!(
         super::classify_initial_status(range, 0.002, -5.0, 1.0, 1e-5, 1e-9),
-        Status::SuperBasic
+        NonbasicStatus::SuperBasic
     );
     // Far from bound even with large reduced cost -> stays SuperBasic.
     assert_eq!(
         super::classify_initial_status(range, 1.0, 100.0, 1.0, 1e-5, 1e-9),
-        Status::SuperBasic
+        NonbasicStatus::SuperBasic
     );
 }

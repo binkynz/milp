@@ -167,7 +167,7 @@ fn standard_form_roundtrip_handles_mixed_bounds_and_ranged_rows() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     let outcome = solve_barrier(&lp, &policy, &mut ctrl).expect("barrier");
-    let BarrierOutcome::Converged(pt) = outcome else {
+    let BarrierOutcome::Solved(pt) = outcome else {
         panic!("expected converged, got {outcome:?}");
     };
     assert!(pt.primal_residual() < 1e-6, "p={}", pt.primal_residual());
@@ -280,7 +280,7 @@ fn hsd_converges_on_optimal_infeasible_and_unbounded() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     match solve_barrier(&opt_lp, &policy, &mut ctrl).expect("solve opt") {
-        BarrierOutcome::Converged(pt) => {
+        BarrierOutcome::Solved(pt) => {
             let mut obj = 0.0_f64;
             for (c, &cost) in opt_lp.min_costs().iter() {
                 obj += cost * (*pt.primal().get(c).expect("p"));
@@ -340,7 +340,7 @@ fn handles_empty_rows_empty_cols_and_budget_stops() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     match solve_barrier(&no_rows_lp, &policy, &mut ctrl).expect("nr") {
-        BarrierOutcome::Converged(pt) => {
+        BarrierOutcome::Solved(pt) => {
             assert!((pt.primal().get(Col::new(0)).copied().expect("x") - 5.0).abs() < 1e-12);
         }
         other @ (BarrierOutcome::PrimalInfeasible { .. }
@@ -393,7 +393,7 @@ fn barrier_is_bitwise_deterministic_across_runs() {
     assert_eq!(o1, o2);
     assert_eq!(ctrl1.tallies(), ctrl2.tallies());
 
-    let BarrierOutcome::Converged(pt) = o1 else {
+    let BarrierOutcome::Solved(pt) = o1 else {
         panic!("expected Converged on dense-column LP, got {o1:?}");
     };
     let view = WorkingView::from_model(&model);
@@ -513,7 +513,7 @@ fn handles_redundant_zero_equality_row_and_zero_pivot_guard() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     match solve_barrier(&lp, &policy, &mut ctrl).expect("solve") {
-        BarrierOutcome::Converged(pt) => {
+        BarrierOutcome::Solved(pt) => {
             let x_scaled = pt.primal().get(Col::new(0)).copied().expect("x");
             let col_exp = i32::from(scaling.col_exp(LpCol::new(0)).expect("exp"));
             let x_unscaled = mul_pow2(x_scaled, col_exp);
@@ -884,7 +884,7 @@ fn barrier_solves_sparse_grid_lp_and_dense_column_lp() {
     let grid_lp = build_scaled(&grid_model, &policy);
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    let BarrierOutcome::Converged(pt) = solve_barrier(&grid_lp, &policy, &mut ctrl).expect("grid")
+    let BarrierOutcome::Solved(pt) = solve_barrier(&grid_lp, &policy, &mut ctrl).expect("grid")
     else {
         panic!("expected Converged on grid LP");
     };
@@ -903,8 +903,7 @@ fn barrier_solves_sparse_grid_lp_and_dense_column_lp() {
     let dense_lp = build_scaled(&dense_model, &policy);
     let mut c2 = make_clock();
     let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
-    let BarrierOutcome::Converged(dpt) =
-        solve_barrier(&dense_lp, &policy, &mut ct2).expect("dense")
+    let BarrierOutcome::Solved(dpt) = solve_barrier(&dense_lp, &policy, &mut ct2).expect("dense")
     else {
         panic!("expected Converged on dense-column LP");
     };
@@ -1357,8 +1356,7 @@ fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
         &Policy::new().with_scaling(ScalingMode::Off),
     );
     let mut ctrl2 = RunControl::new(&mut clock, RunLimits::unbounded());
-    let BarrierOutcome::Converged(sol) =
-        solve_barrier(&lp2, &Policy::new(), &mut ctrl2).expect("s")
+    let BarrierOutcome::Solved(sol) = solve_barrier(&lp2, &Policy::new(), &mut ctrl2).expect("s")
     else {
         panic!("expected converged on boxed LP");
     };

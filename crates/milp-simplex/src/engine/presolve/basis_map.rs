@@ -1,35 +1,36 @@
-//! Original-to-reduced [`BasisMap`] with deterministic basis crush and uncrush projections.
+//! Original-to-reduced [`BasisMap`] typed with [`SpaceMap`] coordinates and unified
+//! [`BasisProjector`] crush/uncrush projections.
 
-use milp_core::index::IndexVec;
+use milp_core::coord::{OrigCol, OrigRow, PresolvedCol, PresolvedRow, SpaceMap};
+use milp_core::index::{IndexVec, Key};
 
-use crate::engine::basis::{BasisSnapshot, Partition};
+use crate::engine::basis::{BasisProjector, BasisSnapshot};
 use crate::engine::lp::Model;
-use crate::engine::types::{
-    ColumnKind, Error, LpCol, LpRow, classify_col, logical_col, structural_col,
-};
+use crate::engine::types::{ColumnKind, Error, LpCol, LpRow, classify_col, logical_col};
 
-/// Bijection between surviving reduced variables/rows and the original model space.
+/// Bijection between surviving reduced variables/rows and the original model space,
+/// storing typed [`SpaceMap`] forward tables so original and reduced spaces cannot mix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BasisMap {
     pub(super) orig_var_count: usize,
     pub(super) orig_row_count: usize,
-    pub(super) orig_to_red_col: IndexVec<LpCol, Option<LpCol>>,
-    pub(super) red_to_orig_col: IndexVec<LpCol, LpCol>,
-    pub(super) orig_to_red_row: IndexVec<LpRow, Option<LpRow>>,
-    pub(super) red_to_orig_row: IndexVec<LpRow, LpRow>,
+    pub(super) orig_to_red_col: SpaceMap<OrigCol, PresolvedCol>,
+    pub(super) red_to_orig_col: IndexVec<PresolvedCol, OrigCol>,
+    pub(super) orig_to_red_row: SpaceMap<OrigRow, PresolvedRow>,
+    pub(super) red_to_orig_row: IndexVec<PresolvedRow, OrigRow>,
 }
 
 impl BasisMap {
-    /// Creates an explicit basis map from computed index tables, validating dimensions.
+    /// Creates an explicit basis map from typed mapping tables, validating dimensions.
     /// # Errors
     /// Returns [`Error::DimensionMismatch`] when index table lengths disagree with counts.
     pub(crate) fn new(
         orig_var_count: usize,
         orig_row_count: usize,
-        orig_to_red_col: IndexVec<LpCol, Option<LpCol>>,
-        red_to_orig_col: IndexVec<LpCol, LpCol>,
-        orig_to_red_row: IndexVec<LpRow, Option<LpRow>>,
-        red_to_orig_row: IndexVec<LpRow, LpRow>,
+        orig_to_red_col: SpaceMap<OrigCol, PresolvedCol>,
+        red_to_orig_col: IndexVec<PresolvedCol, OrigCol>,
+        orig_to_red_row: SpaceMap<OrigRow, PresolvedRow>,
+        red_to_orig_row: IndexVec<PresolvedRow, OrigRow>,
     ) -> Result<Self, Error> {
         if orig_to_red_col.len() != orig_var_count
             || orig_to_red_row.len() != orig_row_count
@@ -55,9 +56,9 @@ impl BasisMap {
         Ok(Self {
             orig_var_count,
             orig_row_count,
-            orig_to_red_col: IndexVec::try_constant(orig_var_count, None)?,
+            orig_to_red_col: SpaceMap::from_entries(IndexVec::try_constant(orig_var_count, None)?),
             red_to_orig_col: IndexVec::new(),
-            orig_to_red_row: IndexVec::try_constant(orig_row_count, None)?,
+            orig_to_red_row: SpaceMap::from_entries(IndexVec::try_constant(orig_row_count, None)?),
             red_to_orig_row: IndexVec::new(),
         })
     }
@@ -75,18 +76,24 @@ impl BasisMap {
     /// Maps a reduced structural column back to its original index.
     #[must_use]
     pub(crate) fn orig_col(&self, red: LpCol) -> Option<LpCol> {
-        self.red_to_orig_col.get(red).copied()
+        self.red_to_orig_col
+            .get(PresolvedCol::from_index(red.get()))
+            .map(|c| LpCol::from_index(c.get()))
     }
     /// Maps a reduced constraint row back to its original index.
     #[must_use]
     pub(crate) fn orig_row(&self, red: LpRow) -> Option<LpRow> {
-        self.red_to_orig_row.get(red).copied()
+        self.red_to_orig_row
+            .get(PresolvedRow::from_index(red.get()))
+            .map(|r| LpRow::from_index(r.get()))
     }
     /// Maps an original structural column to its reduced index when retained.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn red_col(&self, orig: LpCol) -> Option<LpCol> {
-        self.orig_to_red_col.get(orig).copied().flatten()
+        self.orig_to_red_col
+            .get(OrigCol::from_index(orig.get()))
+            .map(|c| LpCol::from_index(c.get()))
     }
 
     /// Projects an original basis snapshot onto the reduced model while guaranteeing a valid
@@ -106,47 +113,36 @@ impl BasisMap {
         {
             return Err(Error::DimensionMismatch);
         }
-        let mut part = Partition::logical_with_bounds(
+        let mut proj = BasisProjector::new(
             red_model.all_var_bounds().iter().map(|(_, &iv)| iv),
             red_model.var_count(),
             red_model.row_count(),
+            orig_snap,
         )?;
-        let mut vacated = Vec::new();
-        for (red_c, &orig_c) in self.red_to_orig_col.iter() {
-            if let Some(&st) = orig_snap.col_status().get(structural_col(orig_c))
-                && st.is_nonbasic()
-            {
-                let target_iv = red_model
-                    .var_bounds(red_c)
-                    .ok_or(Error::DimensionMismatch)?;
-                part.set_nonbasic_status(
-                    structural_col(red_c),
-                    st.sanitize_nonbasic_exact(target_iv),
-                )?;
-            }
+        for (red_p, &orig_o) in self.red_to_orig_col.iter() {
+            let red_c = LpCol::from_index(red_p.get());
+            let orig_c = LpCol::from_index(orig_o.get());
+            let target_iv = red_model
+                .var_bounds(red_c)
+                .ok_or(Error::DimensionMismatch)?;
+            proj.copy_nonbasic_var(orig_c, red_c, target_iv)?;
         }
-        for (red_r, &orig_r) in self.red_to_orig_row.iter() {
-            let orig_l = logical_col(self.orig_var_count, orig_r)?;
-            if let Some(&st) = orig_snap.col_status().get(orig_l)
-                && st.is_nonbasic()
-                && let Some(pos) = part.position_of(logical_col(red_model.var_count(), red_r)?)
-            {
-                let target_iv = red_model
-                    .row_bounds(red_r)
-                    .ok_or(Error::DimensionMismatch)?;
-                vacated.push((pos, st.sanitize_nonbasic_exact(target_iv)));
-            }
+        for (red_p, &orig_o) in self.red_to_orig_row.iter() {
+            let red_r = LpRow::from_index(red_p.get());
+            let orig_r = LpRow::from_index(orig_o.get());
+            let target_iv = red_model
+                .row_bounds(red_r)
+                .ok_or(Error::DimensionMismatch)?;
+            proj.record_vacated_row(logical_col(self.orig_var_count, orig_r)?, red_r, target_iv)?;
         }
-        let mut slots = vacated.into_iter();
-        for (red_c, &orig_c) in self.red_to_orig_col.iter() {
-            if let Some(&st) = orig_snap.col_status().get(structural_col(orig_c))
-                && st.is_basic()
-                && let Some((pos, leaving_st)) = slots.next()
-            {
-                let _ = part.swap(pos, structural_col(red_c), leaving_st)?;
-            }
-        }
-        Ok(part.snapshot())
+        let basic_targets = self.red_to_orig_col.iter().filter_map(|(red_p, &orig_o)| {
+            let orig_c = LpCol::from_index(orig_o.get());
+            let st = orig_snap
+                .col_status()
+                .get(crate::engine::types::structural_col(orig_c))?;
+            st.is_basic().then_some(LpCol::from_index(red_p.get()))
+        });
+        Ok(proj.finish(basic_targets)?.snapshot())
     }
 
     /// Lifts a reduced basis snapshot back to the original model while guaranteeing a valid
@@ -167,46 +163,37 @@ impl BasisMap {
         {
             return Err(Error::DimensionMismatch);
         }
-        let mut part = Partition::logical_with_bounds(
+        let mut proj = BasisProjector::new(
             orig_model.all_var_bounds().iter().map(|(_, &iv)| iv),
             self.orig_var_count,
             self.orig_row_count,
+            red_snap,
         )?;
-        let mut vacated = Vec::new();
-        for (red_c, &orig_c) in self.red_to_orig_col.iter() {
-            if let Some(&st) = red_snap.col_status().get(structural_col(red_c))
-                && st.is_nonbasic()
-            {
-                let target_iv = orig_model
-                    .var_bounds(orig_c)
-                    .ok_or(Error::DimensionMismatch)?;
-                part.set_nonbasic_status(
-                    structural_col(orig_c),
-                    st.sanitize_nonbasic_exact(target_iv),
-                )?;
-            }
+        for (red_p, &orig_o) in self.red_to_orig_col.iter() {
+            let red_c = LpCol::from_index(red_p.get());
+            let orig_c = LpCol::from_index(orig_o.get());
+            let target_iv = orig_model
+                .var_bounds(orig_c)
+                .ok_or(Error::DimensionMismatch)?;
+            proj.copy_nonbasic_var(red_c, orig_c, target_iv)?;
         }
-        for (red_r, &orig_r) in self.red_to_orig_row.iter() {
-            let red_l = logical_col(red_vars, red_r)?;
-            if let Some(&st) = red_snap.col_status().get(red_l)
-                && st.is_nonbasic()
-                && let Some(pos) = part.position_of(logical_col(self.orig_var_count, orig_r)?)
-            {
-                let target_iv = orig_model
-                    .row_bounds(orig_r)
-                    .ok_or(Error::DimensionMismatch)?;
-                vacated.push((pos, st.sanitize_nonbasic_exact(target_iv)));
-            }
+        for (red_p, &orig_o) in self.red_to_orig_row.iter() {
+            let red_r = LpRow::from_index(red_p.get());
+            let orig_r = LpRow::from_index(orig_o.get());
+            let target_iv = orig_model
+                .row_bounds(orig_r)
+                .ok_or(Error::DimensionMismatch)?;
+            proj.record_vacated_row(logical_col(red_vars, red_r)?, orig_r, target_iv)?;
         }
-        let mut slots = vacated.into_iter();
-        for (_, &red_col) in red_snap.basic_cols().iter() {
-            if let Some(ColumnKind::Structural(red_c)) = classify_col(red_vars, red_rows, red_col)
-                && let Some(&orig_c) = self.red_to_orig_col.get(red_c)
-                && let Some((pos, leaving_st)) = slots.next()
-            {
-                let _ = part.swap(pos, structural_col(orig_c), leaving_st)?;
-            }
-        }
-        Ok(part.snapshot())
+        let basic_targets = red_snap.basic_cols().iter().filter_map(|(_, &red_col)| {
+            let Some(ColumnKind::Structural(red_c)) = classify_col(red_vars, red_rows, red_col)
+            else {
+                return None;
+            };
+            self.red_to_orig_col
+                .get(PresolvedCol::from_index(red_c.get()))
+                .map(|&orig_o| LpCol::from_index(orig_o.get()))
+        });
+        Ok(proj.finish(basic_targets)?.snapshot())
     }
 }

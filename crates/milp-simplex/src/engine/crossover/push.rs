@@ -5,7 +5,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::{f64_max, f64_min};
 
 use super::CrossoverOutcome;
-use crate::engine::basis::{Basis, RepairMode, Status};
+use crate::engine::basis::{Basis, NonbasicStatus, RepairMode, Status};
 use crate::engine::lp::ScaledRange;
 use crate::engine::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use crate::engine::simplex::pricing::price_row_transpose;
@@ -14,14 +14,14 @@ use crate::engine::types::{Col, Error, Position, RunControl};
 
 struct PushLeave {
     pos: Position,
-    status: Status,
+    status: NonbasicStatus,
     bound: f64,
     primal_step: f64,
 }
 
 #[derive(Clone, Copy)]
 enum PushTarget {
-    Bound { bound: f64, status: Status },
+    Bound { bound: f64, status: NonbasicStatus },
     Zero,
 }
 
@@ -41,7 +41,7 @@ pub(super) fn primal_push(
     let lp = ctx.lp;
     let mut superbasics: Vec<(f64, Col)> = Vec::new();
     for (col, &status) in state.basis.partition().col_status().iter() {
-        if matches!(status, Status::SuperBasic) {
+        if matches!(status, Status::Nonbasic(NonbasicStatus::SuperBasic)) {
             let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
             let x = *state
                 .iterate
@@ -59,7 +59,7 @@ pub(super) fn primal_push(
         }
         if !matches!(
             state.basis.partition().status(entering),
-            Some(Status::SuperBasic)
+            Some(Status::Nonbasic(NonbasicStatus::SuperBasic))
         ) {
             continue;
         }
@@ -167,7 +167,7 @@ pub(super) fn primal_push(
             PivotOutcome::SingularSlot(_) => {
                 state
                     .basis
-                    .set_nonbasic_status(entering, Status::SuperBasic)?;
+                    .set_nonbasic_status(entering, NonbasicStatus::SuperBasic)?;
             }
         }
         let _ = control.charge_ops(CounterFamily::Engine, Ops::new(1));
@@ -218,13 +218,13 @@ fn pick_leave(
         let cand = if slope.total_cmp(&0.0).is_lt() && range.is_lower_finite() {
             Some((
                 f64_max((range.lower() - x_b) / slope, 0.0),
-                Status::AtLower,
+                NonbasicStatus::AtLower,
                 range.lower(),
             ))
         } else if slope.total_cmp(&0.0).is_gt() && range.is_upper_finite() {
             Some((
                 f64_max((range.upper() - x_b) / slope, 0.0),
-                Status::AtUpper,
+                NonbasicStatus::AtUpper,
                 range.upper(),
             ))
         } else {
@@ -259,7 +259,7 @@ fn pick_leave(
         let val = lp.col_bounds(bc).ok_or(Error::DimensionMismatch)?.lower();
         return Ok(Some(PushLeave {
             pos,
-            status: Status::Fixed,
+            status: NonbasicStatus::Fixed,
             bound: val,
             primal_step: 0.0,
         }));
@@ -296,7 +296,7 @@ fn push_direction(range: ScaledRange, x: f64) -> PushPlan {
                     dir: -1.0,
                     target: PushTarget::Bound {
                         bound: range.lower(),
-                        status: Status::AtLower,
+                        status: NonbasicStatus::AtLower,
                     },
                 }
             } else {
@@ -304,7 +304,7 @@ fn push_direction(range: ScaledRange, x: f64) -> PushPlan {
                     dir: 1.0,
                     target: PushTarget::Bound {
                         bound: range.upper(),
-                        status: Status::AtUpper,
+                        status: NonbasicStatus::AtUpper,
                     },
                 }
             }
@@ -313,14 +313,14 @@ fn push_direction(range: ScaledRange, x: f64) -> PushPlan {
             dir: -1.0,
             target: PushTarget::Bound {
                 bound: range.lower(),
-                status: Status::AtLower,
+                status: NonbasicStatus::AtLower,
             },
         },
         (false, true) => PushPlan {
             dir: 1.0,
             target: PushTarget::Bound {
                 bound: range.upper(),
-                status: Status::AtUpper,
+                status: NonbasicStatus::AtUpper,
             },
         },
         (false, false) => {

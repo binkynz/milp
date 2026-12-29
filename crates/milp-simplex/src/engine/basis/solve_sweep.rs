@@ -276,7 +276,7 @@ pub(super) fn sweep_lower(
         }
         let (rows, mults) = factor
             .lower
-            .cols
+            .by_col()
             .line(raw)
             .ok_or(Error::DimensionMismatch)?;
         for (&row, &mult) in rows.iter().zip(mults) {
@@ -351,7 +351,7 @@ pub(super) fn sweep_lower_transpose(
         }
         let (cols, mults) = factor
             .lower
-            .rows
+            .by_row()
             .line(raw)
             .ok_or(Error::DimensionMismatch)?;
         for (&col, &mult) in cols.iter().zip(mults) {

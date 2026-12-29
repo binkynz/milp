@@ -292,7 +292,7 @@ pub(super) fn ftran_lower_and_etas(
     }
     let mut reach = Reach::new(marks, work);
     dfs.load(rhs, &factor.row_perm.inv)?;
-    if dfs.should_skip_dfs() || !reach.search(&factor.lower.cols, dfs)? {
+    if dfs.should_skip_dfs() || !reach.search(factor.lower.by_col(), dfs)? {
         reach.densify(&dfs.seeds)?;
         sweep_lower(factor, reach.work)?;
         for eta in factor.etas.iter() {
@@ -300,7 +300,7 @@ pub(super) fn ftran_lower_and_etas(
         }
         return Ok(false);
     }
-    reach.eliminate(&dfs.order, &factor.lower.cols, None)?;
+    reach.eliminate(&dfs.order, factor.lower.by_col(), None)?;
     for eta in factor.etas.iter() {
         reach.eta_forward(eta)?;
     }
@@ -392,7 +392,7 @@ fn ftran_core(
     let res = (|| {
         let mut reach = Reach::new(out, work);
         dfs.load(rhs, &factor.row_perm.inv)?;
-        if dfs.should_skip_dfs() || !reach.search(&factor.lower.cols, dfs)? {
+        if dfs.should_skip_dfs() || !reach.search(factor.lower.by_col(), dfs)? {
             reach.densify(&dfs.seeds)?;
             sweep_lower(factor, reach.work)?;
             for eta in factor.etas.iter() {
@@ -404,7 +404,7 @@ fn ftran_core(
             sweep_upper(factor, reach.work)?;
             return reach.emit(factor.col_perm.fwd.keys(), &factor.col_perm.fwd, zero_tol);
         }
-        reach.eliminate(&dfs.order, &factor.lower.cols, None)?;
+        reach.eliminate(&dfs.order, factor.lower.by_col(), None)?;
         for eta in factor.etas.iter() {
             reach.eta_forward(eta)?;
         }
@@ -480,12 +480,12 @@ pub(super) fn btran_core(
             reach.eta_transpose(eta)?;
         }
         reach.reseed(dfs)?;
-        if !reach.search(&factor.lower.rows, dfs)? {
+        if !reach.search(factor.lower.by_row(), dfs)? {
             reach.densify(&dfs.seeds)?;
             sweep_lower_transpose(factor, reach.work)?;
             return reach.emit(factor.row_perm.fwd.keys(), &factor.row_perm.fwd, zero_tol);
         }
-        reach.eliminate(&dfs.order, &factor.lower.rows, None)?;
+        reach.eliminate(&dfs.order, factor.lower.by_row(), None)?;
         reach.emit(dfs.order.iter().copied(), &factor.row_perm.fwd, zero_tol)
     })();
     if res.is_err() {

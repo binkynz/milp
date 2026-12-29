@@ -4,7 +4,6 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, i64_to_f64, usize_to_u64};
 
-use super::certify::{unscale_dual_vec, unscale_primal_vec};
 use super::recovery::ProblemFrame;
 use super::warm::WarmEngine;
 use crate::engine::lp::{ScaledLp, Scaling, WorkingView};
@@ -96,8 +95,8 @@ fn unscaled_max_rel_residual(
     warm: &WarmEngine,
 ) -> Option<f64> {
     let model = view.model();
-    let primal = unscale_primal_vec(scaling, warm.engine())?;
-    let dual = unscale_dual_vec(scaling, warm.engine())?;
+    let primal = scaling.unscale_primal_vec(&warm.engine().iterate.primal)?;
+    let dual = scaling.unscale_dual_vec(&warm.engine().iterate.dual)?;
     let mut p_peak = Peak::ZERO;
     let mut b_peak = Peak::ZERO;
     let mut d_peak = Peak::ZERO;

@@ -22,7 +22,7 @@ use super::recovery::{
 };
 use super::warm::WarmEngine;
 use super::{LpOutcome, Session, solve};
-use crate::engine::basis::{FactorPrecision, Partition, Status};
+use crate::engine::basis::{FactorPrecision, NonbasicStatus, Partition, Status};
 use crate::engine::cert::CertValue;
 use crate::engine::lp::{Model, ScaledLp, Scaling, SharedLpCore, WorkingView};
 use crate::engine::presolve::{Orientation, PresolveResult, presolve};
@@ -532,10 +532,10 @@ fn try_exact_dual_bound_solves_transpose_on_nonsymmetric_basis() {
     // Swap logicals out for structural columns x0, x1 to form B = [[1, 3], [0, 1]].
     let mut part = session.warm.basis().partition().clone();
     let _ = part
-        .swap(Position::new(0), structural_col(x0), Status::Fixed)
+        .swap(Position::new(0), structural_col(x0), NonbasicStatus::Fixed)
         .expect("swap x0");
     let _ = part
-        .swap(Position::new(1), structural_col(x1), Status::Fixed)
+        .swap(Position::new(1), structural_col(x1), NonbasicStatus::Fixed)
         .expect("swap x1");
     session
         .warm
@@ -1231,13 +1231,13 @@ fn free_variable_unbounded_lp_certifies_all_modes() {
     let hi_col = structural_col(z_hi);
     assert_ne!(
         state.basis.partition().status(box_col),
-        Some(Status::Fixed),
-        "non-fixed doubly-bounded column must not exit Phase-I as Status::Fixed"
+        Some(Status::Nonbasic(NonbasicStatus::Fixed)),
+        "non-fixed doubly-bounded column must not exit Phase-I as Status::Nonbasic(NonbasicStatus::Fixed)"
     );
     assert_ne!(
         state.basis.partition().status(hi_col),
-        Some(Status::AtLower),
-        "(-inf, b] column must not exit Phase-I as Status::AtLower"
+        Some(Status::Nonbasic(NonbasicStatus::AtLower)),
+        "(-inf, b] column must not exit Phase-I as Status::Nonbasic(NonbasicStatus::AtLower)"
     );
     let p_out =
         solve_primal(ctx, &mut state, &mut primal_w, &mut ws, &mut ctrl).expect("primal_handoff");
@@ -1266,7 +1266,7 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
             .tighten_col(x, BoundSide::Upper, Endpoint::Finite(3))
             .expect("x <= 3")
     );
-    let set_status = |sess: &mut Session, col: Col, st: Status| {
+    let set_status = |sess: &mut Session, col: Col, st: NonbasicStatus| {
         sess.problem
             .ensure_materialized(&mut sess.warm, &sess.policy)
             .expect("mat");
@@ -1276,7 +1276,7 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
             .restore_basis(sess.problem.active_lp(), &part.snapshot(), &sess.policy)
             .expect("install");
     };
-    set_status(&mut session, structural_col(x), Status::AtUpper);
+    set_status(&mut session, structural_col(x), NonbasicStatus::AtUpper);
     let child_upper_snap = session.basis_snapshot();
     session.undo(m1);
     session
@@ -1285,7 +1285,7 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
         .expect("mat undo1");
     assert_eq!(
         session.warm.basis().partition().status(structural_col(x)),
-        Some(Status::AtLower)
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
     );
 
     // (b) undo() relaxing fixed -> ranged: tighten y to [2, 2], set y Fixed, undo.
@@ -1300,7 +1300,7 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
             .tighten_col(y, BoundSide::Upper, Endpoint::Finite(2))
             .expect("y <= 2")
     );
-    set_status(&mut session, structural_col(y), Status::Fixed);
+    set_status(&mut session, structural_col(y), NonbasicStatus::Fixed);
     let child_fixed_snap = session.basis_snapshot();
     session.undo(m2);
     session
@@ -1309,7 +1309,7 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
         .expect("mat undo2");
     assert_eq!(
         session.warm.basis().partition().status(structural_col(y)),
-        Some(Status::AtLower)
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
     );
 
     // (c) Free -> bounded sanitization via ensure_materialized.
@@ -1324,7 +1324,7 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
     )
     .expect("sf");
     let mf = sf.mark();
-    set_status(&mut sf, structural_col(fx), Status::Free);
+    set_status(&mut sf, structural_col(fx), NonbasicStatus::Free);
     assert!(
         sf.tighten_col(fx, BoundSide::Lower, Endpoint::Finite(1))
             .expect("fx >= 1")
@@ -1338,7 +1338,7 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
         .expect("mat f1");
     assert_eq!(
         sf.warm.basis().partition().status(structural_col(fx)),
-        Some(Status::AtLower)
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
     );
     // Warm-start both Dual and Primal after sanitization.
     let mut cf = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
@@ -1365,14 +1365,14 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
         .expect("restore upper snap");
     assert_eq!(
         session.warm.basis().partition().status(structural_col(x)),
-        Some(Status::AtLower)
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
     );
     session
         .restore_basis(&child_fixed_snap)
         .expect("restore fixed snap");
     assert_eq!(
         session.warm.basis().partition().status(structural_col(y)),
-        Some(Status::AtLower)
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
     );
     let mut cw = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ctrl_warm = run_control_unbounded(&mut cw);
@@ -1406,7 +1406,9 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
     let c_status = session.warm.basis().partition().status(structural_col(x));
     assert!(matches!(
         c_status,
-        Some(Status::Basic(_) | Status::AtLower | Status::AtUpper)
+        Some(
+            Status::Basic(_) | Status::Nonbasic(NonbasicStatus::AtLower | NonbasicStatus::AtUpper)
+        )
     ));
 }
 
@@ -1669,7 +1671,7 @@ fn reduce_reports_ceiling_invariance_and_invariant_ordering() {
 
 #[test]
 fn solve_basis_unbounded_probes_logical_entering_columns() {
-    use crate::engine::basis::{Partition, Status};
+    use crate::engine::basis::{NonbasicStatus, Partition};
     use crate::engine::types::{Position, structural_col};
 
     // Case 1: AtLower logical with upper == +inf (min -x s.t. x >= 0).
@@ -1681,7 +1683,11 @@ fn solve_basis_unbounded_probes_logical_entering_columns() {
     let m1 = b1.build().expect("m1");
     let mut p1 = Partition::logical(1, 1).expect("p1");
     let _ = p1
-        .swap(Position::new(0), structural_col(x1), Status::AtLower)
+        .swap(
+            Position::new(0),
+            structural_col(x1),
+            NonbasicStatus::AtLower,
+        )
         .expect("swap");
     let mut c1 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ct1 = run_control_unbounded(&mut c1);
@@ -1701,7 +1707,11 @@ fn solve_basis_unbounded_probes_logical_entering_columns() {
     let m2 = b2.build().expect("m2");
     let mut p2 = Partition::logical(1, 1).expect("p2");
     let _ = p2
-        .swap(Position::new(0), structural_col(x2), Status::AtUpper)
+        .swap(
+            Position::new(0),
+            structural_col(x2),
+            NonbasicStatus::AtUpper,
+        )
         .expect("swap");
     let mut c2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ct2 = run_control_unbounded(&mut c2);
@@ -1721,7 +1731,7 @@ fn solve_basis_unbounded_probes_logical_entering_columns() {
     let m3 = b3.build().expect("m3");
     let mut p3 = Partition::logical(1, 1).expect("p3");
     let _ = p3
-        .swap(Position::new(0), structural_col(x3), Status::Free)
+        .swap(Position::new(0), structural_col(x3), NonbasicStatus::Free)
         .expect("swap");
     let mut c3 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ct3 = run_control_unbounded(&mut c3);

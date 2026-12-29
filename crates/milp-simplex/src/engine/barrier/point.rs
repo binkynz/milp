@@ -3,7 +3,7 @@
 use milp_core::index::IndexVec;
 use milp_core::util::total_eq_slice;
 
-use crate::engine::types::{Col, Error, LpCol, LpRow, RayHint, Stage, StopKind, canonical_zero};
+use crate::engine::types::{Col, EngineOutcome, Error, LpRow, Stage, canonical_zero};
 
 fn require_nonneg_finite(v: f64) -> Result<f64, Error> {
     let v = canonical_zero(v);
@@ -148,22 +148,4 @@ impl PartialEq for BarrierPoint {
 }
 
 /// Result returned by the Rank-2 interior-point barrier solver.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum BarrierOutcome {
-    /// Converged interior-point primal/dual solution ready for crossover and exact verification.
-    Converged(BarrierPoint),
-    /// Problem appears primal-infeasible; optional sparse dual-ray hint in row space.
-    PrimalInfeasible {
-        /// Sparse `(row, multiplier)` hint oriented for Farkas verification, if available.
-        ray_hint: Option<RayHint<LpRow>>,
-    },
-    /// Problem appears dual-infeasible (primal-unbounded); optional sparse primal-ray hint.
-    DualInfeasible {
-        /// Sparse `(col, direction)` recession-ray hint in structural space, if available.
-        ray_hint: Option<RayHint<LpCol>>,
-    },
-    /// Execution halted early due to a cooperative limit, cutoff, or cancellation.
-    Stopped(StopKind),
-    /// Numerical breakdown or iteration limit prevented reliable convergence in `stage`.
-    Breakdown(Stage),
-}
+pub(crate) type BarrierOutcome = EngineOutcome<BarrierPoint>;
