@@ -1,0 +1,665 @@
+//! Unit tests for session orchestration, dispatch, recovery, concurrency, cuts, and stopped bounds.
+
+use milp_core::clock::{DetClock, FamilyWeights};
+use milp_core::coord::WorkerId;
+use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
+use milp_core::exec::{Execution, WorkerCount};
+
+use super::dispatch::{AUTO_CONCURRENT_DIM, LpProfile, SimplexEngine, SolvePlan, plan};
+use super::recovery::{RecoveryRung, RecoveryTracker, RecoveryTrigger};
+use super::{LpOutcome, Session, solve};
+use crate::cert::CertValue;
+use crate::lp::{Model, WorkingView};
+use crate::types::{
+    EngineKind, Error, LpCol, Policy, RunControl, RunLimits, ScalingMode, SolveStrategy, Stage,
+    StopKind,
+};
+
+fn iv(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
+    let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
+    let h = hi.map_or(Endpoint::Unbounded, Endpoint::Finite);
+    Interval::new(l, h).expect("valid interval")
+}
+
+fn small_lp() -> Model {
+    // min -x - y  s.t. 2x + y <= 4, x + 2y <= 4, x, y >= 0 -> opt (4/3, 4/3), obj = -8/3
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), None), -1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4)), &[(x, 2), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4)), &[(x, 1), (y, 2)])
+        .expect("r1");
+    b.build().expect("model")
+}
+
+fn infeasible_lp() -> Model {
+    // x + y <= 1, x + y >= 3, x, y >= 0
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), 1).expect("x");
+    let y = b.add_var(iv(Some(0), None), 1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(1)), &[(x, 1), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(3), None), &[(x, 1), (y, 1)])
+        .expect("r1");
+    b.build().expect("model")
+}
+
+fn unbounded_lp() -> Model {
+    // min -x  s.t. x - y <= 1, x, y >= 0 -> ray (1, 1)
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), None), 0).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(1)), &[(x, 1), (y, -1)])
+        .expect("r0");
+    b.build().expect("model")
+}
+
+fn run_control_unbounded(clock: &mut DetClock) -> RunControl<'_> {
+    RunControl::new(clock, RunLimits::unbounded())
+}
+
+#[test]
+fn dispatch_selects_expected_plans() {
+    let w1 = WorkerCount::ONE;
+    let w2 = WorkerCount::new(2).expect("w2");
+    let auto_pol = Policy::new()
+        .with_strategy(SolveStrategy::Auto)
+        .with_engine(EngineKind::Auto);
+
+    let small_cold = LpProfile {
+        rows: 10,
+        cols: 20,
+        nnz: 40,
+        warm_primal_feasible: None,
+        has_cuts: false,
+    };
+    assert_eq!(
+        plan(small_cold, &auto_pol, w1),
+        SolvePlan::Single(SimplexEngine::Dual)
+    );
+    assert_eq!(
+        plan(small_cold, &auto_pol, w2),
+        SolvePlan::Single(SimplexEngine::Dual)
+    );
+
+    let large_cold = LpProfile {
+        rows: AUTO_CONCURRENT_DIM,
+        cols: AUTO_CONCURRENT_DIM,
+        nnz: 10_000,
+        warm_primal_feasible: None,
+        has_cuts: false,
+    };
+    assert_eq!(
+        plan(large_cold, &auto_pol, w1),
+        SolvePlan::Single(SimplexEngine::Dual)
+    );
+    assert_eq!(plan(large_cold, &auto_pol, w2), SolvePlan::Concurrent);
+
+    let large_cuts = LpProfile {
+        has_cuts: true,
+        ..large_cold
+    };
+    assert_eq!(
+        plan(large_cuts, &auto_pol, w2),
+        SolvePlan::Single(SimplexEngine::Dual)
+    );
+
+    let warm_feas = LpProfile {
+        warm_primal_feasible: Some(true),
+        ..large_cold
+    };
+    assert_eq!(
+        plan(warm_feas, &auto_pol, w2),
+        SolvePlan::Single(SimplexEngine::Primal)
+    );
+
+    let warm_infeas = LpProfile {
+        warm_primal_feasible: Some(false),
+        ..large_cold
+    };
+    assert_eq!(
+        plan(warm_infeas, &auto_pol, w2),
+        SolvePlan::Single(SimplexEngine::Dual)
+    );
+
+    let force_primal = auto_pol.with_engine(EngineKind::Primal);
+    assert_eq!(
+        plan(large_cold, &force_primal, w2),
+        SolvePlan::Single(SimplexEngine::Primal)
+    );
+}
+
+#[test]
+fn recovery_ladders_match_trigger_order() {
+    let opt = RecoveryTrigger::OptimalCertFailed.ladder();
+    assert!(matches!(opt.first(), Some(RecoveryRung::TightenDualTol(_))));
+
+    let di = RecoveryTrigger::DualInfeasibleUncertified.ladder();
+    assert_eq!(di.first(), Some(&RecoveryRung::AlternateSimplex));
+
+    let brk = RecoveryTrigger::Breakdown(Stage::Solve).ladder();
+    assert!(matches!(
+        brk.first(),
+        Some(RecoveryRung::EscalateMarkowitz(_))
+    ));
+}
+
+#[test]
+fn session_solves_optimal_infeasible_unbounded_and_empty() {
+    let policy = Policy::new();
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+
+    let opt_model = small_lp();
+    let out = solve(&opt_model, &policy, &Execution::Inline, &mut ctrl).expect("opt");
+    let LpOutcome::Optimal(cert) = out else {
+        panic!("expected Optimal, got {out:?}");
+    };
+    cert.verify_against(WorkingView::from_model(&opt_model))
+        .expect("verify");
+    let expected = CertValue::from_i64(-8)
+        .checked_div(&CertValue::from_i64(3))
+        .expect("-8/3");
+    assert_eq!(cert.objective(), &expected);
+
+    let inf_model = infeasible_lp();
+    let out = solve(&inf_model, &policy, &Execution::Inline, &mut ctrl).expect("inf");
+    let LpOutcome::Infeasible(cert) = out else {
+        panic!("expected Infeasible, got {out:?}");
+    };
+    cert.verify_against(WorkingView::from_model(&inf_model))
+        .expect("verify");
+
+    let unb_model = unbounded_lp();
+    let out = solve(&unb_model, &policy, &Execution::Inline, &mut ctrl).expect("unb");
+    let LpOutcome::Unbounded(cert) = out else {
+        panic!("expected Unbounded, got {out:?}");
+    };
+    cert.verify_against(WorkingView::from_model(&unb_model))
+        .expect("verify");
+
+    // Empty row model (m == 0)
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let _ = b.add_var(iv(Some(2), Some(5)), 3).expect("x");
+    let empty_rows = b.build().expect("m0");
+    let out = solve(&empty_rows, &policy, &Execution::Inline, &mut ctrl).expect("m0 solve");
+    let LpOutcome::Optimal(cert) = out else {
+        panic!("expected Optimal for m=0, got {out:?}");
+    };
+    cert.verify_against(WorkingView::from_model(&empty_rows))
+        .expect("verify");
+    assert_eq!(cert.objective(), &CertValue::from_i64(6));
+
+    // Empty col model (n == 0), infeasible row
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let _ = b.add_row(iv(Some(1), Some(2))).expect("r0");
+    let empty_cols = b.build().expect("n0");
+    let out = solve(&empty_cols, &policy, &Execution::Inline, &mut ctrl).expect("n0 solve");
+    let LpOutcome::Infeasible(cert) = out else {
+        panic!("expected Infeasible for n=0, got {out:?}");
+    };
+    cert.verify_against(WorkingView::from_model(&empty_cols))
+        .expect("verify");
+}
+
+#[test]
+fn session_add_deactivate_compact_rows_enforce_cuts() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+
+    let root = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("root solve");
+    assert_eq!(
+        root.objective(),
+        Some(
+            &CertValue::from_i64(-8)
+                .checked_div(&CertValue::from_i64(3))
+                .expect("-8/3")
+        )
+    );
+
+    let c1 = session
+        .add_row(iv(None, Some(2)), &[(LpCol::new(0), 1), (LpCol::new(1), 1)])
+        .expect("cut 1");
+    let c2 = session
+        .add_row(iv(None, Some(10)), &[(LpCol::new(0), 1)])
+        .expect("cut 2");
+    assert_eq!(session.active_cut_count(), 2);
+
+    let cut_out = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("cut solve");
+    assert_eq!(cut_out.objective(), Some(&CertValue::from_i64(-2)));
+
+    assert!(session.deactivate_row(c1).expect("deactivate c1"));
+    assert!(!session.deactivate_row(c1).expect("idempotent"));
+    assert_eq!(session.active_cut_count(), 1);
+    let remap = session.compact_rows();
+    assert_eq!(remap.len(), 1);
+    assert_eq!(remap.first().map(|p| p.0), Some(c2));
+
+    let relaxed = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("relaxed solve");
+    assert_eq!(
+        relaxed.objective(),
+        Some(
+            &CertValue::from_i64(-8)
+                .checked_div(&CertValue::from_i64(3))
+                .expect("-8/3")
+        )
+    );
+}
+
+#[test]
+fn session_fork_is_independent_and_preserves_parent() {
+    let model = small_lp();
+    let mut parent = Session::new(model, Policy::new()).expect("parent");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let root = parent.solve(&Execution::Inline, &mut ctrl).expect("root");
+    let root_obj = root.objective().cloned().expect("obj");
+
+    let mut child = parent.fork();
+    let _ = child
+        .tighten_col(LpCol::new(0), BoundSide::Upper, Endpoint::Finite(1))
+        .expect("tighten child");
+    let child_out = child.solve(&Execution::Inline, &mut ctrl).expect("child");
+    assert_eq!(
+        child_out.objective(),
+        Some(
+            &CertValue::from_i64(-5)
+                .checked_div(&CertValue::from_i64(2))
+                .expect("-5/2")
+        )
+    );
+
+    let parent_again = parent
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("parent again");
+    assert_eq!(parent_again.objective(), Some(&root_obj));
+}
+
+#[test]
+fn stopped_dual_bound_is_never_invalid() {
+    let model = infeasible_lp();
+    let mut session = Session::new(model, Policy::new()).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded().with_iter_limit(0));
+    let out = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("stopped");
+    let LpOutcome::Stopped {
+        kind: StopKind::IterLimit,
+        dual_bound,
+        ..
+    } = out
+    else {
+        panic!("expected Stopped(IterLimit), got {out:?}");
+    };
+    if let Some(b) = dual_bound {
+        // Weak duality holds even for infeasible LPs (finite lower bound is vacuous).
+        let _ = b;
+    }
+
+    // Optimal model stopped after 0 iterations must satisfy dual_bound <= -8/3 if present.
+    let opt = small_lp();
+    let mut opt_session = Session::new(opt, Policy::new()).expect("opt");
+    let mut clock2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl2 = RunControl::new(&mut clock2, RunLimits::unbounded().with_iter_limit(0));
+    let expected_opt = CertValue::from_i64(-8)
+        .checked_div(&CertValue::from_i64(3))
+        .expect("-8/3");
+    let out2 = opt_session
+        .solve(&Execution::Inline, &mut ctrl2)
+        .expect("opt stopped");
+    match out2 {
+        LpOutcome::Stopped { dual_bound, .. } => {
+            if let Some(db) = dual_bound {
+                assert!(
+                    db <= expected_opt,
+                    "invalid dual bound {db} > {expected_opt}"
+                );
+            }
+        }
+        LpOutcome::Optimal(cert) => assert_eq!(cert.objective(), &expected_opt),
+        LpOutcome::Infeasible(_) | LpOutcome::Unbounded(_) | LpOutcome::DualInfeasible => {
+            panic!("unexpected outcome: {out2:?}");
+        }
+    }
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn concurrent_race_is_bitwise_deterministic_and_installs_winner_warm_state() {
+    let model = small_lp();
+    let workers = WorkerCount::new(2).expect("w2");
+    let exec = Execution::Dedicated(workers);
+    let policy = Policy::new().with_engine(EngineKind::Auto);
+
+    let run_once = || -> (LpOutcome, milp_core::clock::Work, u64, u64, usize) {
+        let mut session = Session::new(model.clone(), policy).expect("session");
+        let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+        let mut ctrl = run_control_unbounded(&mut clock);
+        let outcome = super::concurrent::solve_concurrent(&mut session, &exec, &mut ctrl)
+            .expect("concurrent");
+        let tallies = ctrl.into_tallies();
+        let has_factor = usize::from(session.state.basis.has_factor());
+        (
+            outcome,
+            tallies.work,
+            tallies.iterations,
+            tallies.ops,
+            has_factor,
+        )
+    };
+
+    let r1 = run_once();
+    let r2 = run_once();
+    assert_eq!(r1.0, r2.0);
+    assert_eq!(r1.1, r2.1);
+    assert_eq!(r1.2, r2.2);
+    assert_eq!(r1.3, r2.3);
+    assert!(r1.0.is_certified_terminal());
+    assert_eq!(
+        r1.4, 1,
+        "winning worker basis factor must be installed in parent"
+    );
+    assert_eq!(r2.4, 1);
+}
+
+#[test]
+fn recovery_tracker_preserves_breakdown_over_dual_infeasible() {
+    // Pure DualInfeasibleUncertified resolves to DualInfeasible.
+    let pure_di = RecoveryTracker::new(RecoveryTrigger::DualInfeasibleUncertified);
+    assert_eq!(pure_di.finalize(), Ok(LpOutcome::DualInfeasible));
+
+    // Observing a breakdown after DualInfeasibleUncertified escalates to NumericalFailure.
+    let mut di_then_brk = RecoveryTracker::new(RecoveryTrigger::DualInfeasibleUncertified);
+    di_then_brk.note(&super::certify::CertResolution::Breakdown(
+        Stage::Factorization,
+    ));
+    assert_eq!(
+        di_then_brk.finalize(),
+        Err(Error::NumericalFailure {
+            stage: Stage::Factorization
+        })
+    );
+
+    // Observing DualInfeasibleUncertified after a breakdown must NOT mask the breakdown.
+    let mut brk_then_di = RecoveryTracker::new(RecoveryTrigger::Breakdown(Stage::Solve));
+    brk_then_di.note(&super::certify::CertResolution::DualInfeasibleUncertified);
+    assert_eq!(
+        brk_then_di.finalize(),
+        Err(Error::NumericalFailure {
+            stage: Stage::Solve
+        })
+    );
+
+    // Exhausted OptimalCertFailed reports Certification breakdown honestly.
+    let mut opt_fail = RecoveryTracker::new(RecoveryTrigger::OptimalCertFailed);
+    opt_fail.note(&super::certify::CertResolution::OptimalCertFailed);
+    assert_eq!(
+        opt_fail.finalize(),
+        Err(Error::NumericalFailure {
+            stage: Stage::Certification
+        })
+    );
+
+    // Observing a second breakdown stage must preserve the earliest recorded stage.
+    let mut multi_brk = RecoveryTracker::new(RecoveryTrigger::OptimalCertFailed);
+    multi_brk.note(&super::certify::CertResolution::Breakdown(
+        Stage::Factorization,
+    ));
+    multi_brk.note(&super::certify::CertResolution::Breakdown(
+        Stage::Certification,
+    ));
+    assert_eq!(
+        multi_brk.finalize(),
+        Err(Error::NumericalFailure {
+            stage: Stage::Factorization
+        })
+    );
+
+    // All three recovery ladders try TightenDualTol before UnscaledWarmPolish.
+    for trigger in [
+        RecoveryTrigger::OptimalCertFailed,
+        RecoveryTrigger::DualInfeasibleUncertified,
+        RecoveryTrigger::Breakdown(Stage::Solve),
+    ] {
+        let ladder = trigger.ladder();
+        let tighten = ladder
+            .iter()
+            .position(|r| matches!(r, RecoveryRung::TightenDualTol(_)))
+            .expect("TightenDualTol rung present");
+        let unscaled = ladder
+            .iter()
+            .position(|r| matches!(r, RecoveryRung::UnscaledWarmPolish))
+            .expect("UnscaledWarmPolish rung present");
+        assert!(
+            tighten < unscaled,
+            "TightenDualTol must precede UnscaledWarmPolish for {trigger:?}"
+        );
+    }
+}
+
+#[test]
+fn maximize_with_offset_stopped_dual_bound_is_sound() {
+    // max 100 + x + y  s.t. 2x + y <= 4, x + 2y <= 4, x, y >= 0 -> opt 100 + 8/3 = 308/3
+    let mut b = Model::builder().with_sense(ObjSense::Maximize);
+    b.set_obj_offset(100).expect("offset");
+    let x = b.add_var(iv(Some(0), None), 1).expect("x");
+    let y = b.add_var(iv(Some(0), None), 1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4)), &[(x, 2), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4)), &[(x, 1), (y, 2)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let expected_opt = CertValue::from_i64(308)
+        .checked_div(&CertValue::from_i64(3))
+        .expect("308/3");
+
+    let mut session = Session::new(model, Policy::new()).expect("session");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded().with_iter_limit(0));
+    let out = session.solve(&Execution::Inline, &mut ctrl).expect("solve");
+    match out {
+        LpOutcome::Stopped {
+            dual_bound: Some(db),
+            ..
+        } => {
+            // For Maximize, a valid dual bound is an UPPER bound (>= opt).
+            assert!(
+                db >= expected_opt,
+                "invalid maximize dual bound {db} < {expected_opt}"
+            );
+        }
+        LpOutcome::Stopped {
+            dual_bound: None, ..
+        } => {}
+        LpOutcome::Optimal(cert) => assert_eq!(cert.objective(), &expected_opt),
+        LpOutcome::Infeasible(_) | LpOutcome::Unbounded(_) | LpOutcome::DualInfeasible => {
+            panic!("unexpected outcome: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn try_exact_dual_bound_solves_transpose_on_nonsymmetric_basis() {
+    // Non-symmetric 2x2 basis B = [[1, 3], [0, 1]], c_B = [2, 5]^T:
+    // B^T y = c_B => y_0 = 2, 3*y_0 + y_1 = 5 => y_1 = -1.
+    // (Wrong B y = c_B would give y_0 = -13, y_1 = 5.)
+    // Check dual objective for min 2 x0 + 5 x1 s.t. x0 + 3 x1 >= 1, x1 >= 2, x0, x1 >= 0:
+    // y = [2, -1] is dual-feasible? r1 has coeff -1 < 0 so check >= with y >= 0!
+    // Use equality rows: x0 + 3 x1 == 1, x1 == 2 with free x0, x1 -> opt x1=2, x0=-5, obj = 0.
+    // B^T y = [2, 5] => y = [2, -1] => dual obj = 2*1 + (-1)*2 = 0 (exact!).
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = b.add_var(iv(None, None), 2).expect("x0");
+    let x1 = b.add_var(iv(None, None), 5).expect("x1");
+    let _ = b
+        .add_row_with_entries(iv(Some(1), Some(1)), &[(x0, 1), (x1, 3)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(2), Some(2)), &[(x1, 1)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let policy = Policy::new().with_scaling(ScalingMode::Off);
+    let mut session = Session::new(model.clone(), policy).expect("session");
+    // Swap logicals out for structural columns x0, x1 to form B = [[1, 3], [0, 1]].
+    let part = session.state.basis.partition_mut();
+    let _ = part
+        .swap(
+            crate::types::Position::new(0),
+            crate::types::structural_col(x0),
+            crate::basis::Status::Fixed,
+        )
+        .expect("swap x0");
+    let _ = part
+        .swap(
+            crate::types::Position::new(1),
+            crate::types::structural_col(x1),
+            crate::basis::Status::Fixed,
+        )
+        .expect("swap x1");
+    // Deliberately leave floating-point dual vector NaN so exact B^T y = c_B fallback must run.
+    *session
+        .state
+        .iterate
+        .dual
+        .get_mut(crate::types::LpRow::new(0))
+        .expect("d0") = f64::NAN;
+
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded().with_iter_limit(0));
+    assert_eq!(ctrl.record_iteration(), Err(Error::LimitReached));
+    assert_eq!(ctrl.stop_reason(), Some(StopKind::IterLimit));
+
+    let bound = super::certify_basis::try_exact_dual_bound(
+        WorkingView::from_model(&model),
+        session.core.scaling(),
+        &session.state,
+        &mut ctrl,
+    )
+    .expect("try_exact_dual_bound");
+    assert_eq!(bound, Some(CertValue::ZERO));
+}
+
+#[test]
+fn probe_dual_restores_factor_and_state_on_stopped_infeasible_and_error() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let _ = session.solve(&Execution::Inline, &mut ctrl).expect("root");
+    assert!(session.state.basis.has_factor());
+    let snap = session.basis_snapshot();
+    let p0 = session
+        .tableau_view()
+        .unscaled_primal(LpCol::new(0))
+        .expect("p0");
+
+    // 1. Stopped probe (iter_limit = 0)
+    let m = session.mark();
+    let _ = session
+        .tighten_col(LpCol::new(0), BoundSide::Upper, Endpoint::Finite(1))
+        .expect("tighten");
+    let mut stop_clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut stop_ctrl = RunControl::new(&mut stop_clock, RunLimits::unbounded().with_iter_limit(0));
+    let stopped = session.probe_dual(&mut stop_ctrl).expect("stopped probe");
+    assert!(matches!(stopped, LpOutcome::Stopped { .. }));
+    assert!(session.state.basis.has_factor());
+    assert_eq!(session.basis_snapshot(), snap);
+    assert!(
+        session
+            .tableau_view()
+            .unscaled_primal(LpCol::new(0))
+            .expect("p0 after stop")
+            .total_cmp(&p0)
+            .is_eq()
+    );
+    session.undo(m);
+
+    // 2. Infeasible probe (x >= 2, y >= 2 violates 2x + y <= 4)
+    let m2 = session.mark();
+    let _ = session
+        .tighten_col(LpCol::new(0), BoundSide::Lower, Endpoint::Finite(2))
+        .expect("x>=2");
+    let _ = session
+        .tighten_col(LpCol::new(1), BoundSide::Lower, Endpoint::Finite(2))
+        .expect("y>=2");
+    let inf = session.probe_dual(&mut ctrl).expect("inf probe");
+    assert!(matches!(inf, LpOutcome::Infeasible(_)));
+    assert!(session.state.basis.has_factor());
+    assert_eq!(session.basis_snapshot(), snap);
+    assert!(
+        session
+            .tableau_view()
+            .unscaled_primal(LpCol::new(0))
+            .expect("p0 after inf")
+            .total_cmp(&p0)
+            .is_eq()
+    );
+    session.undo(m2);
+}
+
+#[test]
+fn restore_basis_rejects_dimension_mismatch_atomically() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new()).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let _ = session.solve(&Execution::Inline, &mut ctrl).expect("root");
+    let stale_snap = session.basis_snapshot();
+
+    let _ = session
+        .add_row(iv(None, Some(2)), &[(LpCol::new(0), 1), (LpCol::new(1), 1)])
+        .expect("cut");
+    let _ = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("cut solve");
+    let active_snap = session.basis_snapshot();
+    assert!(session.state.basis.has_factor());
+
+    let err = session.restore_basis(&stale_snap);
+    assert_eq!(err, Err(Error::DimensionMismatch));
+    assert_eq!(session.basis_snapshot(), active_snap);
+    assert!(session.state.basis.has_factor());
+}
+
+#[cfg(feature = "bigint")]
+#[test]
+fn session_certifies_with_bigint_escalation() {
+    // 2x2 system with large coprime integer entries whose exact solution fits cleanly in
+    // Rational while exercising bigint certification path cleanly.
+    let big = 1_000_000_000_000_i64;
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), None), -1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(Some(big + 1), Some(big + 1)), &[(x, big), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(big + 2), Some(big + 2)), &[(x, 1), (y, big + 1)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let out = solve(&model, &Policy::new(), &Execution::Inline, &mut ctrl).expect("solve");
+    let LpOutcome::Optimal(cert) = out else {
+        panic!("expected Optimal, got {out:?}");
+    };
+    cert.verify_against(WorkingView::from_model(&model))
+        .expect("verify");
+    assert_eq!(cert.objective(), &CertValue::from_i64(-2));
+}

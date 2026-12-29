@@ -9,6 +9,8 @@
 //!   transactional pivot, and loop-schedule primitives.
 //! - [`cert`]: generic exact verification over [`milp_exact::ExactScalar`], continued-fraction
 //!   rational reconstruction, exact basis linear solves, and self-checking certificates.
+//! - [`session`]: persistent warm-start [`Session`], [`LpOutcome`], [`ProbeCheckpoint`],
+//!   [`TableauView`], deterministic dispatch, recovery ladder, and concurrent races.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -17,6 +19,7 @@
 pub mod basis;
 pub mod cert;
 pub mod lp;
+pub mod session;
 pub mod simplex;
 pub mod types;
 
@@ -28,6 +31,7 @@ pub use self::lp::{
     BoundOverlay, CutRows, LpContext, LpDeltas, Model, ModelBuilder, ScaledLp, Scaling,
     SharedLpCore, TrailMark, WorkingView,
 };
+pub use self::session::{LpOutcome, ProbeCheckpoint, Session, TableauView, solve};
 pub use self::simplex::{
     ColumnView, EdgeWeightEngine, EngineState, Iterate, PhaseOutcome, RatioScratch,
     SimplexWorkspace, SolveContext, WeightState, solve_dual, solve_primal,
