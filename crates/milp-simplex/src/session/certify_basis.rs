@@ -228,6 +228,68 @@ pub(super) fn solve_basis_unbounded(
             Err(err) => return Err(err),
         }
     }
+    if let Some(cert) = probe_logical_unbounded(view, partition, &base_point, control)? {
+        return Ok(Some(cert));
+    }
+    Ok(None)
+}
+
+fn probe_logical_unbounded(
+    view: WorkingView<'_>,
+    partition: &Partition,
+    base_point: &IndexVec<LpCol, CertValue>,
+    control: &mut RunControl<'_>,
+) -> Result<Option<UnboundedRayCertificate>, Error> {
+    let (var_count, row_count) = (view.model().var_count(), view.model().row_count());
+    let mut probes = Vec::new();
+    for row in view.model().all_row_bounds().keys() {
+        let log_col = crate::types::logical_col(var_count, row)?;
+        let Some(status) = partition.status(log_col) else {
+            continue;
+        };
+        let bounds = view.row_bounds(row).ok_or(Error::DimensionMismatch)?;
+        let signs: &[i64] = match (status, *bounds.lower(), *bounds.upper()) {
+            (Status::AtLower, _, Endpoint::Unbounded) => &[1],
+            (Status::AtUpper, Endpoint::Unbounded, _) => &[-1],
+            (Status::Free, Endpoint::Unbounded, Endpoint::Unbounded) => &[1, -1],
+            (
+                Status::Basic(_)
+                | Status::AtLower
+                | Status::AtUpper
+                | Status::Fixed
+                | Status::Free
+                | Status::SuperBasic,
+                _,
+                _,
+            ) => continue,
+        };
+        for &sign in signs {
+            probes.push((row, sign));
+        }
+    }
+    for (row, sign) in probes.into_iter().take(MAX_UNBOUNDED_BASIS_CANDIDATES) {
+        let mut rhs = vec![CertValue::ZERO; row_count];
+        *rhs.get_mut(row.index()).ok_or(Error::DimensionMismatch)? = CertValue::from_i64(sign);
+        let d_b = solve_basis_exact(view, partition.basic_cols().as_slice(), &rhs, control)?;
+        let mut ray = Vec::with_capacity(d_b.len());
+        for ((_, &col), val) in partition.basic_cols().iter().zip(d_b) {
+            if !val.is_zero()
+                && let Some(ColumnKind::Structural(lp_col)) =
+                    classify_col(var_count, row_count, col)
+            {
+                ray.push((lp_col, val));
+            }
+        }
+        if ray.is_empty() {
+            continue;
+        }
+        ray.sort_unstable_by_key(|&(col, _)| col);
+        match UnboundedRayCertificate::verify(view, base_point.clone(), ray) {
+            Ok(cert) => return Ok(Some(cert)),
+            Err(Error::InvalidCertificate(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
     Ok(None)
 }
 

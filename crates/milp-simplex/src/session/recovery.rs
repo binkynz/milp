@@ -460,6 +460,8 @@ pub(super) fn run_unscaled_polish(
         } else {
             let polished_snap = polish_state.basis.snapshot();
             warm.state.basis.restore_snapshot(&polished_snap)?;
+            warm.dual_weights.invalidate();
+            warm.primal_weights.invalidate();
             transform_iterate(
                 ctx.view,
                 scaling,

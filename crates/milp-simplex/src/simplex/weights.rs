@@ -112,7 +112,7 @@ impl<K: Key> EdgeWeightEngine<K> {
 
     /// Returns `true` when weights have never been initialized or dimensions changed.
     #[must_use]
-    pub(super) fn needs_init(&self, len: usize, col_count: u32) -> bool {
+    pub(crate) fn needs_init(&self, len: usize, col_count: u32) -> bool {
         match &self.state {
             WeightState::Dantzig => false,
             WeightState::Devex { weights, .. } => {

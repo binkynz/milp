@@ -408,6 +408,86 @@ fn value_to_rational_overflow_escalation() {
     assert_eq!(sol.first().map(CertValue::to_rational), Some(expected));
 }
 
+#[cfg(feature = "bigint")]
+#[test]
+fn bigint_error_charges_work_and_latches_true_stop_kind() {
+    use milp_core::clock::{Deadline, WorkMark};
+
+    use crate::types::StopKind;
+
+    // LimitReached with rem_ops = Some(limit) charges ops.max(limit) and latches WorkStop.
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(
+        &mut clock,
+        RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(500))),
+    );
+    let rem = ctrl.remaining_factor_ops().expect("rem");
+    let err = super::solve::charge_bigint_result::<()>(
+        Err(milp_exact::linear::Error::LimitReached),
+        3,
+        Some(rem),
+        &mut ctrl,
+    );
+    assert_eq!(err, Err(Error::LimitReached));
+    assert!(ctrl.tallies().ops >= rem);
+    assert_eq!(ctrl.stop_reason(), Some(StopKind::WorkStop));
+
+    // WorkBudget deadline is latched as WorkBudget (not IterLimit).
+    let mut clock_b = make_clock();
+    let mut ctrl_b = RunControl::new(
+        &mut clock_b,
+        RunLimits::unbounded().with_budget_deadline(Deadline::at(WorkMark::new(500))),
+    );
+    let rem_b = ctrl_b.remaining_factor_ops().expect("rem_b");
+    let err_b = super::solve::charge_bigint_result::<()>(
+        Err(milp_exact::linear::Error::LimitReached),
+        0,
+        Some(rem_b),
+        &mut ctrl_b,
+    );
+    assert_eq!(err_b, Err(Error::LimitReached));
+    assert_eq!(ctrl_b.stop_reason(), Some(StopKind::WorkBudget));
+    assert!(ctrl_b.clock().now() >= WorkMark::new(500));
+
+    // Active ClockStack frames bound remaining_factor_ops; zero Factorisation rate returns None.
+    // Forgetting the RAII guard releases the exclusive borrow while leaving the frame pushed
+    // inside the clock's stack Vec (freed when the clock drops).
+    let mut clock_f = make_clock();
+    std::mem::forget(clock_f.push_budget_with_stop(
+        milp_core::clock::BudgetCap::new(milp_core::clock::Work::new(200)),
+        milp_core::clock::StopCap::new(milp_core::clock::Work::new(100)),
+    ));
+    let ctrl_f = RunControl::new(&mut clock_f, RunLimits::unbounded());
+    let rate = u64::from(
+        ctrl_f
+            .clock()
+            .weights()
+            .rate(milp_core::clock::CounterFamily::Factorisation),
+    )
+    .max(1);
+    assert_eq!(ctrl_f.remaining_factor_ops(), Some(100_u64.div_ceil(rate)));
+    let zero_weights =
+        FamilyWeights::default().with_rate(milp_core::clock::CounterFamily::Factorisation, 0);
+    let mut clock_z = DetClock::new(WorkerId::MAIN, zero_weights);
+    let ctrl_z = RunControl::new(
+        &mut clock_z,
+        RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(500))),
+    );
+    assert_eq!(ctrl_z.remaining_factor_ops(), None);
+
+    // Non-limit error still records actual ops performed before propagating Err.
+    let mut clock_s = make_clock();
+    let mut ctrl_s = RunControl::new(&mut clock_s, RunLimits::unbounded());
+    let err_s = super::solve::charge_bigint_result::<()>(
+        Err(milp_exact::linear::Error::Singular),
+        17,
+        None,
+        &mut ctrl_s,
+    );
+    assert_eq!(err_s, Err(Error::SingularBasis));
+    assert_eq!(ctrl_s.tallies().ops, 17);
+}
+
 proptest! {
     #[test]
     fn cert_value_roundtrip_and_cf_recon(num in -1000_i64..=1000_i64, den in 1_i64..=200_i64) {

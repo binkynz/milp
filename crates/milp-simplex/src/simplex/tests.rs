@@ -2148,3 +2148,613 @@ proptest! {
         prop_assert_eq!(d_cert.objective(), p_cert.objective());
     }
 }
+
+#[test]
+fn dual_cutoff_safety_masked_and_dual_tol_violations() {
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+
+    // (a) Masked subproblem must NOT trigger Cutoff (both with rows and empty rows).
+    let mut bm = Model::builder();
+    let x0 = bm
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            10,
+        )
+        .expect("x0");
+    let x1 = bm
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            -100,
+        )
+        .expect("x1");
+    let _ = bm
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(1), Endpoint::Finite(5)).expect("iv"),
+            &[(x0, 1), (x1, 1)],
+        )
+        .expect("r0");
+    let model = bm.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let mut mask = BitSet::new(3);
+    let _ = mask.insert(structural_col(x0));
+    let _ = mask.insert(Col::new(2)); // logical row 0
+    let (out, _, _, _) = run_dual(
+        view,
+        &policy,
+        RunLimits::unbounded().with_cutoff(0.0).expect("cut"),
+        ColumnView::Mask(&mask),
+    );
+    assert_eq!(out, PhaseOutcome::Optimal);
+
+    // Empty-row masked subproblem also skips cutoff.
+    let mut be = Model::builder();
+    let e0 = be
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            10,
+        )
+        .expect("e0");
+    let _ = be
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            -100,
+        )
+        .expect("e1");
+    let em = be.build().expect("em");
+    let mut emask = BitSet::new(2);
+    let _ = emask.insert(structural_col(e0));
+    let (eout, _, _, _) = run_dual(
+        WorkingView::from_model(&em),
+        &policy,
+        RunLimits::unbounded().with_cutoff(-10.0).expect("cut"),
+        ColumnView::Mask(&emask),
+    );
+    assert_eq!(eout, PhaseOutcome::Optimal);
+
+    // (b) Slight dual_tol violation on unbounded column rejects safe_dual_lower_bound.
+    let mut bu = Model::builder();
+    let ux = bu
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            0,
+        )
+        .expect("ux");
+    let um = bu.build().expect("um");
+    let unbounded_view = WorkingView::from_model(&um);
+    let ulp = scaled_lp(unbounded_view, &policy);
+    let mut ust = EngineState::logical(unbounded_view, &policy).expect("ust");
+    *ust.iterate
+        .reduced_costs
+        .get_mut(structural_col(ux))
+        .expect("rc") = -1e-10; // within dual_tol = 1e-9, violates unbounded upper side
+    assert_eq!(
+        ust.iterate
+            .safe_dual_lower_bound(&ulp, ust.basis.partition(), policy.dual_tol()),
+        None
+    );
+
+    // Large-range bounded column [0, 1e12] with rc = -1e-10 subtracts finite penalty -100.
+    let mut bl = Model::builder();
+    let lx = bl
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(1_000_000_000_000)).expect("iv"),
+            0,
+        )
+        .expect("lx");
+    let lm = bl.build().expect("lm");
+    let lview = WorkingView::from_model(&lm);
+    let llp = scaled_lp(lview, &policy);
+    let mut lst = EngineState::logical(lview, &policy).expect("lst");
+    *lst.iterate
+        .reduced_costs
+        .get_mut(structural_col(lx))
+        .expect("rc") = -1e-10;
+    let lb = lst
+        .iterate
+        .safe_dual_lower_bound(&llp, lst.basis.partition(), policy.dual_tol())
+        .expect("finite lb");
+    assert!(lb <= -99.9, "expected penalty subtracted, got lb={lb}");
+}
+
+#[test]
+fn pivot_work_limit_keeps_basis_iterate_and_weights_consistent() {
+    let mut b = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(10)).expect("iv");
+    let x0 = b.add_var(iv, -3).expect("x0");
+    let x1 = b.add_var(iv, -2).expect("x1");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(2), Endpoint::Finite(6)).expect("iv"),
+            &[(x0, 2), (x1, 1)],
+        )
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(1), Endpoint::Finite(6)).expect("iv"),
+            &[(x0, 1), (x1, 2)],
+        )
+        .expect("r1");
+    let model = b.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new();
+    let lp = scaled_lp(view, &policy);
+    let ctx = SolveContext::new(&lp, view, &policy);
+    let col_u32 = u32::try_from(model.col_count()).expect("u32");
+
+    let mut state = EngineState::logical(view, &policy).expect("state");
+    let mut weights = EdgeWeightEngine::<Position>::new(
+        policy.pricing(),
+        model.row_count(),
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("weights");
+    let mut ws = SimplexWorkspace::new();
+
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    state
+        .basis
+        .refactorize_with(&lp, &policy, &mut ws.lu, &mut ctrl)
+        .expect("lu");
+    weights
+        .reset_dual(&lp, state.basis.partition())
+        .expect("reset");
+    state
+        .iterate
+        .sync_all_nonbasic(&lp, state.basis.partition())
+        .expect("sync");
+    state
+        .iterate
+        .recompute_primal(&lp, &state.basis, &mut ws, &policy, &mut ctrl)
+        .expect("primal");
+    state
+        .iterate
+        .recompute_duals(&lp, &state.basis, &mut ws, &policy, &mut ctrl)
+        .expect("duals");
+
+    // Set budget so it is NOT reached before the pivot, but trips during CounterFamily::Update.
+    let mut clock2 = make_clock();
+    let upd_cost = u64::from(
+        clock2
+            .weights()
+            .rate(milp_core::clock::CounterFamily::Update),
+    );
+    let before = clock2.now().get();
+    let deadline = milp_core::clock::Deadline::at(milp_core::clock::WorkMark::new(
+        before.saturating_add(upd_cost.max(1)),
+    ));
+    let mut ctrl2 = RunControl::new(
+        &mut clock2,
+        RunLimits::unbounded().with_budget_deadline(deadline),
+    );
+    let out = state
+        .basis
+        .pivot_with(
+            &lp,
+            crate::basis::PivotSpec {
+                leaving: Position::new(0),
+                entering: structural_col(x0),
+                leaving_status: Status::AtLower,
+                residual: 0.0,
+            },
+            &policy,
+            &mut ws.solve,
+            &mut ctrl2,
+        )
+        .expect("pivot completes transactionally");
+    assert_eq!(out, crate::basis::PivotOutcome::Applied);
+    assert_eq!(ctrl2.stop_reason(), Some(StopKind::WorkBudget));
+    assert!(state.basis.partition().is_basic(structural_col(x0)));
+
+    // Full solve_dual stopped by a tight work budget leaves basis/iterate consistent & warm-starts.
+    let mut st2 = EngineState::logical(view, &policy).expect("st2");
+    let mut w2 = EdgeWeightEngine::<Position>::new(
+        policy.pricing(),
+        model.row_count(),
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("w2");
+    let mut ws2 = SimplexWorkspace::new();
+    let mut c_stop = make_clock();
+    let mut ctrl_stop = RunControl::new(
+        &mut c_stop,
+        RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
+            milp_core::clock::WorkMark::new(150),
+        )),
+    );
+    let stopped = solve_dual(ctx, &mut st2, &mut w2, &mut ws2, &mut ctrl_stop).expect("dual");
+    assert_eq!(stopped, PhaseOutcome::Stopped(StopKind::WorkBudget));
+    st2.basis.partition().validate().expect("valid partition");
+    let mut c_finish = make_clock();
+    let mut ctrl_finish = RunControl::new(&mut c_finish, RunLimits::unbounded());
+    let done = solve_dual(ctx, &mut st2, &mut w2, &mut ws2, &mut ctrl_finish).expect("warm");
+    assert_eq!(done, PhaseOutcome::Optimal);
+}
+
+#[test]
+fn primal_small_blocking_entry_reports_breakdown_not_dual_infeasible() {
+    // Equivalent to 1e-10 * x + y <= 1, x >= 0, 0 <= y <= 1, min -x starting from y basic
+    // so FTRAN(A_x) = [1e-10] in (zero_tol, pivot_tol] with ScalingMode::Off.
+    let mut b = Model::builder();
+    let x = b
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            -1,
+        )
+        .expect("x");
+    let y = b
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(1)).expect("iv"),
+            0,
+        )
+        .expect("y");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(10_000_000_000)).expect("iv"),
+            &[(x, 1), (y, 10_000_000_000)],
+        )
+        .expect("r0");
+    let model = b.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let lp = scaled_lp(view, &policy);
+    let mut state = EngineState::logical(view, &policy).expect("state");
+    let _ = state
+        .basis
+        .partition_mut()
+        .swap(Position::new(0), structural_col(y), Status::AtUpper)
+        .expect("swap");
+    let ctx = SolveContext::new(&lp, view, &policy);
+    let col_u32 = u32::try_from(model.col_count()).expect("u32");
+    let mut weights = EdgeWeightEngine::<Col>::new(
+        policy.pricing(),
+        model.col_count(),
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("weights");
+    let mut ws = SimplexWorkspace::new();
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let outcome = solve_primal(ctx, &mut state, &mut weights, &mut ws, &mut ctrl).expect("primal");
+    assert_eq!(outcome, PhaseOutcome::Breakdown(crate::types::Stage::Solve));
+
+    // Also test collect_primal_breakpoints directly on 1e-10 * x <= 1, min -x, x >= 0.
+    let mut b2 = Model::builder();
+    let x2 = b2
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            -1,
+        )
+        .expect("x2");
+    let _ = b2
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(1)).expect("iv"),
+            &[(x2, 1)],
+        )
+        .expect("r0");
+    let m2 = b2.build().expect("m2");
+    let v2 = WorkingView::from_model(&m2);
+    let lp2 = scaled_lp(v2, &policy);
+    let st2 = EngineState::logical(v2, &policy).expect("st2");
+    let mut ws2 = SimplexWorkspace::new();
+    ws2.ensure_dims(1, 2).expect("dims");
+    ws2.alpha.set(Position::new(0), -1e-10).expect("small");
+    let phase_costs = IndexVec::try_constant(1, 0.0).expect("pc");
+    let overlay = PerturbOverlay::new(0);
+    let (blocked, min_small_ratio) = super::primal_pricing::collect_primal_breakpoints(
+        &lp2,
+        &overlay,
+        &st2,
+        &phase_costs,
+        (1.0, f64::INFINITY),
+        &policy,
+        &mut ws2,
+    )
+    .expect("collect");
+    assert!(blocked);
+    let expected = (1.0 + policy.primal_tol()) / 1e-10;
+    assert!((min_small_ratio - expected).abs() <= 1e2);
+
+    // Small blocking row (alpha_1 = -1e-10, u_1 = 1) must preempt a larger pivot (alpha_2 = -1, u_2 = 1e12)
+    // for both infinite travel and finite travel = 1e11.
+    let mut b3 = Model::builder();
+    let x3 = b3
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            -1,
+        )
+        .expect("x3");
+    let _ = b3
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(1)).expect("iv"),
+            &[(x3, 1)],
+        )
+        .expect("r0");
+    let _ = b3
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(1_000_000_000_000)).expect("iv"),
+            &[(x3, 1)],
+        )
+        .expect("r1");
+    let m3 = b3.build().expect("m3");
+    let v3 = WorkingView::from_model(&m3);
+    let lp3 = scaled_lp(v3, &policy);
+    let st3 = EngineState::logical(v3, &policy).expect("st3");
+    let mut ws3 = SimplexWorkspace::new();
+    ws3.ensure_dims(2, 3).expect("dims");
+    ws3.alpha.set(Position::new(0), -1e-10).expect("small");
+    ws3.alpha.set(Position::new(1), -1.0).expect("large");
+    let pc3 = IndexVec::try_constant(2, 0.0).expect("pc3");
+    let ov3 = PerturbOverlay::new(0);
+    let entering = super::primal_pricing::EnteringCol {
+        col: structural_col(x3),
+        sign: 1.0,
+        rc: -1.0,
+    };
+    let c_inf = super::primal_pricing::choose_primal_step(
+        &lp3,
+        &ov3,
+        &st3,
+        &pc3,
+        entering,
+        f64::INFINITY,
+        PricingRule::Weighted,
+        super::primal_phase::PrimalPhase::PhaseTwo,
+        &policy,
+        &mut ws3,
+    )
+    .expect("inf step");
+    assert!(matches!(
+        c_inf,
+        super::primal_pricing::PrimalStepChoice::SmallBlock
+    ));
+    let c_fin = super::primal_pricing::choose_primal_step(
+        &lp3,
+        &ov3,
+        &st3,
+        &pc3,
+        entering,
+        1e11,
+        PricingRule::Weighted,
+        super::primal_phase::PrimalPhase::PhaseTwo,
+        &policy,
+        &mut ws3,
+    )
+    .expect("fin step");
+    assert!(matches!(
+        c_fin,
+        super::primal_pricing::PrimalStepChoice::SmallBlock
+    ));
+}
+
+#[test]
+fn empty_rows_cutoff_uses_safe_lower_bound_and_handles_cancellation() {
+    let policy = Policy::new()
+        .with_scaling(crate::types::ScalingMode::Off)
+        .with_dual_tol(1e-7)
+        .expect("dtol");
+    // Direct solve_dual / solve_primal on row_count == 0 with cost inside dual_tol and cutoff = 0.0:
+    // must NOT falsely return StopKind::Cutoff on [0, 1e12] or [0, +inf).
+    let loose_tol_policy = Policy::new()
+        .with_scaling(crate::types::ScalingMode::Off)
+        .with_dual_tol(0.5)
+        .expect("loose dtol");
+    let mut b_fin = Model::builder();
+    let _ = b_fin
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(1_000_000_000_000)).expect("iv"),
+            -1,
+        )
+        .expect("xf");
+    let m_fin = b_fin.build().expect("m_fin");
+    let (out_fin, _, _, _) = run_dual(
+        WorkingView::from_model(&m_fin),
+        &loose_tol_policy,
+        RunLimits::unbounded().with_cutoff(0.0).expect("cut"),
+        ColumnView::All,
+    );
+    assert_eq!(out_fin, PhaseOutcome::Optimal);
+
+    let mut b_inf = Model::builder();
+    let _ = b_inf
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            -1,
+        )
+        .expect("xi");
+    let m_inf = b_inf.build().expect("m_inf");
+    let (out_inf, _, _, _) = run_dual(
+        WorkingView::from_model(&m_inf),
+        &loose_tol_policy,
+        RunLimits::unbounded().with_cutoff(0.0).expect("cut"),
+        ColumnView::All,
+    );
+    assert_eq!(out_inf, PhaseOutcome::Optimal);
+
+    // Synthesize a scaled cost of -1e-8 (inside dual_tol = 1e-7) on [0, 1e12].
+    let mut b2 = Model::builder();
+    let x2 = b2
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(1_000_000_000_000)).expect("iv"),
+            -1,
+        )
+        .expect("x2");
+    let m2 = b2.build().expect("m2");
+    let v2 = WorkingView::from_model(&m2);
+    let lp2 = ScaledLp::materialize(
+        v2,
+        &crate::lp::Scaling::equilibrate(v2, 0, 0).expect("no scale"),
+    )
+    .expect("lp2");
+    let mut st2 = EngineState::logical(v2, &policy).expect("st2");
+    *st2.iterate
+        .reduced_costs
+        .get_mut(structural_col(x2))
+        .expect("rc") = -1e-8;
+    let lb2 = st2
+        .iterate
+        .safe_dual_lower_bound(&lp2, st2.basis.partition(), policy.dual_tol())
+        .expect("finite");
+    assert!(lb2 <= -9999.0, "expected <= -9999, got {lb2}");
+
+    // Cancellation in c_j - (A^T y)_j where c_j = 1e8, a_1 = 1, y_1 = 1e8, a_2 = 1, y_2 = 1e-9.
+    let mut bc = Model::builder();
+    let xc = bc
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv"),
+            100_000_000,
+        )
+        .expect("xc");
+    let r0 = bc
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(1)).expect("iv"),
+            &[(xc, 1)],
+        )
+        .expect("r0");
+    let r1 = bc
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(1)).expect("iv"),
+            &[(xc, 1)],
+        )
+        .expect("r1");
+    let mc = bc.build().expect("mc");
+    let vc = WorkingView::from_model(&mc);
+    let lpc = scaled_lp(vc, &policy);
+    let mut stc = EngineState::logical(vc, &policy).expect("stc");
+    *stc.iterate.dual.get_mut(r0).expect("d0") = 1e8;
+    *stc.iterate.dual.get_mut(r1).expect("d1") = 1e-9;
+    *stc.iterate
+        .reduced_costs
+        .get_mut(structural_col(xc))
+        .expect("rc") = 0.0;
+    assert_eq!(
+        stc.iterate
+            .safe_dual_lower_bound(&lpc, stc.basis.partition(), f64::INFINITY),
+        None
+    );
+
+    // Same cancellation on bounded [0, 1e12] subtracts conservative cancellation margin.
+    let mut bcb = Model::builder();
+    let xcb = bcb
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(1_000_000_000_000)).expect("iv"),
+            100_000_000,
+        )
+        .expect("xcb");
+    let rb0 = bcb
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(1), Endpoint::Finite(1)).expect("iv"),
+            &[(xcb, 1)],
+        )
+        .expect("rb0");
+    let rb1 = bcb
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(1), Endpoint::Finite(1)).expect("iv"),
+            &[(xcb, 1)],
+        )
+        .expect("rb1");
+    let mcb = bcb.build().expect("mcb");
+    let vcb = WorkingView::from_model(&mcb);
+    let lpcb = scaled_lp(vcb, &policy);
+    let mut stcb = EngineState::logical(vcb, &policy).expect("stcb");
+    *stcb.iterate.dual.get_mut(rb0).expect("d0") = 1e8;
+    *stcb.iterate.dual.get_mut(rb1).expect("d1") = 1e-9;
+    *stcb
+        .iterate
+        .reduced_costs
+        .get_mut(structural_col(xcb))
+        .expect("rc") = 0.0;
+    let cancel_lb = stcb
+        .iterate
+        .safe_dual_lower_bound(&lpcb, stcb.basis.partition(), f64::INFINITY)
+        .expect("finite cancel lb");
+    assert!(
+        cancel_lb <= -1e3,
+        "expected cancel margin <= -1e3, got {cancel_lb}"
+    );
+
+    // unscale_safe_min_lower_bound preserves safety margin under huge min_obj_offset.
+    let unscaled = super::pricing::unscale_safe_min_lower_bound(-1e-10, 0, 1_000_000_000_000_000)
+        .expect("unscaled");
+    assert!(unscaled < 1e15, "expected < 1e15, got {unscaled}");
+}
+
+#[test]
+fn primal_reset_after_stopped_pivot_invalidates_weights() {
+    let mut b = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(10)).expect("iv");
+    let x0 = b.add_var(iv, -3).expect("x0");
+    let x1 = b.add_var(iv, -2).expect("x1");
+    let _ = b.add_row_with_entries(iv, &[(x0, 2), (x1, 1)]).expect("r0");
+    let _ = b.add_row_with_entries(iv, &[(x0, 1), (x1, 2)]).expect("r1");
+    let model = b.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let lp = scaled_lp(view, &policy);
+    let ctx = SolveContext::new(&lp, view, &policy);
+    let col_u32 = u32::try_from(model.col_count()).expect("col_u32");
+
+    let mut st = EngineState::logical(view, &policy).expect("st");
+    let mut pw = EdgeWeightEngine::<Col>::new(
+        policy.pricing(),
+        model.col_count(),
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("pw");
+    let mut ws = SimplexWorkspace::new();
+    let mut c_prep = make_clock();
+    let mut ctrl_prep = RunControl::new(&mut c_prep, RunLimits::unbounded());
+    st.basis
+        .refactorize_with(&lp, &policy, &mut ws.lu, &mut ctrl_prep)
+        .expect("lu");
+    pw.reset_primal(&lp, &st.basis, &mut ws, &policy, &mut ctrl_prep)
+        .expect("init pw");
+    assert!(!pw.needs_init(model.col_count(), col_u32));
+
+    // Trigger a stop before calling finish_primal_weights with a huge ref_norm_sq so
+    // WeightOutcome::ResetRequired fires on a stopped controller.
+    let mut c_stop = make_clock();
+    let mut ctrl_stop = RunControl::new(
+        &mut c_stop,
+        RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
+            milp_core::clock::WorkMark::new(0),
+        )),
+    );
+    assert!(ctrl_stop.check_stop().is_some());
+    let pivot = WeightPivot {
+        leaving: structural_col(x0),
+        entering: structural_col(x1),
+        pivot_alpha: 0.1,
+        ref_norm_sq: 1e308,
+    };
+    super::primal_phase::finish_primal_weights(ctx, &st, &mut pw, pivot, &mut ws, &mut ctrl_stop)
+        .expect("invalidates cleanly without Err");
+    assert!(
+        pw.needs_init(model.col_count(), col_u32),
+        "weights must be marked uninitialized when reset occurs after stop"
+    );
+
+    // Warm-starting solve_primal after invalidation must succeed to optimality.
+    let mut c_warm = make_clock();
+    let mut ctrl_warm = RunControl::new(&mut c_warm, RunLimits::unbounded());
+    let outcome = solve_primal(ctx, &mut st, &mut pw, &mut ws, &mut ctrl_warm).expect("warm");
+    assert_eq!(outcome, PhaseOutcome::Optimal);
+
+    // Calling reset_primal directly on a non-logical freshly factored basis with a stopped
+    // controller must still clear initialized even though ftran_with returns Err(LimitReached).
+    let mut c_stop2 = make_clock();
+    let mut ctrl_stop2 = RunControl::new(
+        &mut c_stop2,
+        RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
+            milp_core::clock::WorkMark::new(0),
+        )),
+    );
+    assert!(!pw.needs_init(model.col_count(), col_u32));
+    let reset_err = pw.reset_primal(&lp, &st.basis, &mut ws, &policy, &mut ctrl_stop2);
+    assert_eq!(reset_err, Err(crate::types::Error::LimitReached));
+    assert!(pw.needs_init(model.col_count(), col_u32));
+}

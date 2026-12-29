@@ -4,7 +4,7 @@
 
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::sparse::Lines;
-use milp_core::util::u32_to_usize;
+use milp_core::util::{f64_max, u32_to_usize};
 
 use super::dd_refine::DdBasis;
 use super::dense::{DenseLimits, DenseSink, DenseTrailingLu};
@@ -296,7 +296,9 @@ fn factorize_single_tier(
 
     for step in 0..dim {
         let active_dim = dim.saturating_sub(step);
-        if DenseTrailingLu::should_switch(active_dim, work.active.live_nnz()) {
+        let has_singletons =
+            work.active.row_deg.head(1).is_some() || work.active.col_deg.head(1).is_some();
+        if !has_singletons && DenseTrailingLu::should_switch(active_dim, work.active.live_nnz()) {
             work.dense
                 .load_from_active(&work.active, &mut work.load.col_map)?;
             let mut record = |sp, pr, pc, pv| work.pivots.record_pivot(sp, pr, pc, pv);
@@ -415,10 +417,19 @@ fn run_sparse_pivot(
         });
     }
 
+    let row_scale = work
+        .row_buf
+        .iter()
+        .fold(1.0_f64, |acc, &(_, v)| f64_max(acc, v.abs()));
     work.emit_lower.clear();
     for &(row, a_ik) in &work.col_buf {
         let mult = a_ik * inv_piv;
-        if mult.abs().total_cmp(&limits.zero_tol).is_le() {
+        if !mult.is_finite() {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Factorization,
+            });
+        }
+        if (mult.abs() * row_scale).total_cmp(&limits.zero_tol).is_le() {
             continue;
         }
         work.emit_lower.push((row, mult));

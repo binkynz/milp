@@ -17,6 +17,7 @@ use super::weights::EdgeWeightEngine;
 use super::{
     ColumnView, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, handle_empty_rows,
 };
+use crate::basis::Status;
 use crate::types::{
     Col, Error, LpCol, LpRow, Position, RunControl, Stage, logical_col, structural_col,
 };
@@ -383,7 +384,13 @@ pub(super) fn update_idle_counts(
             });
         }
         let slack_tol = PURGE_SLACK_MULT * effective_dual_tol(base_tol, cost);
-        if status.dual_violation(rc, slack_tol).total_cmp(&0.0).is_eq() {
+        let is_idle = match status {
+            Status::AtLower => rc.total_cmp(&slack_tol).is_gt(),
+            Status::AtUpper => (-rc).total_cmp(&slack_tol).is_gt(),
+            Status::Fixed => true,
+            Status::Free | Status::SuperBasic | Status::Basic(_) => false,
+        };
+        if is_idle {
             *slot = slot.saturating_add(1);
         } else {
             *slot = 0;

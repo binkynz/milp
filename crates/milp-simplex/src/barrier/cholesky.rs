@@ -256,9 +256,6 @@ impl NumericFactor {
             }
             let dj = *diag_d.get(col_idx).ok_or(Error::DimensionMismatch)?;
             let da_kj = dj * a_kj;
-            if da_kj == 0.0 {
-                continue;
-            }
             let (rows, col_vals) = std_lp.col(col_idx)?;
             for (&row, &a_ij) in rows.iter().zip(col_vals) {
                 let new_i = *symbolic
@@ -267,11 +264,15 @@ impl NumericFactor {
                     .get(row.index())
                     .ok_or(Error::DimensionMismatch)?;
                 if new_i == new_k {
-                    diag_k += da_kj * a_ij;
-                    flops = flops.saturating_add(2);
+                    if da_kj != 0.0 {
+                        diag_k += da_kj * a_ij;
+                        flops = flops.saturating_add(2);
+                    }
                 } else if new_i < new_k {
-                    *work.y.get_mut(new_i).ok_or(Error::DimensionMismatch)? += da_kj * a_ij;
-                    flops = flops.saturating_add(2);
+                    if da_kj != 0.0 {
+                        *work.y.get_mut(new_i).ok_or(Error::DimensionMismatch)? += da_kj * a_ij;
+                        flops = flops.saturating_add(2);
+                    }
                     // Gilbert-Peierls reach: push each unmarked path bottom-up onto path_stack,
                     // then append reversed to pattern so ancestors precede descendants. Iterating
                     // pattern in reverse then performs topologically ordered forward substitution.

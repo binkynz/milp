@@ -232,7 +232,7 @@ fn eliminate_leaving_row(
             eta_elim.add(r, val)?;
         }
         while let Some((rank_j, val)) = eta_elim.pop_next()? {
-            if val.abs().total_cmp(&zero_tol).is_le() {
+            if val == 0.0 {
                 continue;
             }
             let j = factor
@@ -256,11 +256,15 @@ fn eliminate_leaving_row(
                     stage: Stage::Factorization,
                 });
             }
-            if mult.abs().total_cmp(&zero_tol).is_le() {
+            let row_entries = factor.upper.mat.row_entries(j);
+            let row_scale = row_entries.map_or(1.0_f64, |(_, j_vals)| {
+                j_vals.iter().fold(1.0_f64, |acc, &v| f64_max(acc, v.abs()))
+            });
+            if (mult.abs() * row_scale).total_cmp(&zero_tol).is_le() {
                 continue;
             }
             eta_elim.push_entry(j, mult);
-            if let Some((j_cols, j_vals)) = factor.upper.mat.row_entries(j) {
+            if let Some((j_cols, j_vals)) = row_entries {
                 for (&k, &u_jk) in j_cols.iter().zip(j_vals) {
                     let rank_k = factor
                         .upper

@@ -387,3 +387,41 @@ pub(super) fn build_recession_ray_hint(
     }
     (!ray.is_empty()).then_some(ray)
 }
+
+/// Evaluates the objective cutoff using a safe Lagrangian lower bound when unshifted, fresh,
+/// unmasked, and dual-feasible. Returns `Ok(Some(stop))` when cutoff triggers.
+pub(super) fn try_dual_cutoff(
+    ctx: crate::simplex::SolveContext<'_>,
+    state: &EngineState,
+    dual_tol: f64,
+    control: &mut crate::types::RunControl<'_>,
+) -> Result<Option<crate::types::StopKind>, Error> {
+    if !matches!(ctx.col_view, ColumnView::All)
+        || control.limits().cutoff().is_none()
+        || !is_real_dual_feasible(ctx.lp, state, ctx.col_view, dual_tol)?
+    {
+        return Ok(None);
+    }
+    let Some(lb) = state
+        .iterate
+        .safe_dual_lower_bound(ctx.lp, state.basis.partition(), dual_tol)
+    else {
+        return Ok(None);
+    };
+    let Some(unscaled) = super::pricing::unscale_safe_min_lower_bound(
+        lb,
+        ctx.cost_exp,
+        ctx.view.min_obj_offset().get(),
+    ) else {
+        return Ok(None);
+    };
+    if control.check_min_cutoff(unscaled).is_err() {
+        Ok(Some(
+            control
+                .stop_reason()
+                .unwrap_or(crate::types::StopKind::Cutoff),
+        ))
+    } else {
+        Ok(None)
+    }
+}

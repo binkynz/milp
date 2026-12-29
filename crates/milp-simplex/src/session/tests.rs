@@ -1196,6 +1196,8 @@ fn recovery_scaled_unscaled_polish_retains_dd() {
     }
     assert_eq!(state.basis.precision(), FactorPrecision::Dd);
     assert!(state.basis.has_factor());
+    assert!(dw.needs_init(model.row_count(), col_u32));
+    assert!(pw.needs_init(model.col_count(), col_u32));
 }
 
 #[test]
@@ -1382,4 +1384,515 @@ fn free_variable_unbounded_lp_certifies_all_modes() {
         p_out,
         crate::simplex::PhaseOutcome::DualInfeasible { .. }
     ));
+}
+
+#[test]
+fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
+    use crate::basis::Status;
+    use crate::types::structural_col;
+
+    // min -x - y s.t. x >= 0, y in [0, 5], x + y <= 10 (y is bounded, x is lower-bounded only).
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), Some(5)), -1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(10)), &[(x, 1), (y, 1)])
+        .expect("r0");
+    let model = b.build().expect("model");
+    let mut session = Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("s");
+
+    // (a) undo() relaxing upper-bounded -> upper-unbounded: tighten x <= 3, set x AtUpper, undo.
+    let m1 = session.mark();
+    assert!(
+        session
+            .tighten_col(x, BoundSide::Upper, Endpoint::Finite(3))
+            .expect("x <= 3")
+    );
+    session.ensure_materialized().expect("mat1");
+    session
+        .state
+        .basis
+        .set_nonbasic_status(structural_col(x), Status::AtUpper)
+        .expect("set x AtUpper");
+    let child_upper_snap = session.basis_snapshot();
+    session.undo(m1);
+    session.ensure_materialized().expect("mat undo1");
+    assert_eq!(
+        session.state.basis.partition().status(structural_col(x)),
+        Some(Status::AtLower)
+    );
+
+    // (b) undo() relaxing fixed -> ranged: tighten y to [2, 2], set y Fixed, undo.
+    let m2 = session.mark();
+    assert!(
+        session
+            .tighten_col(y, BoundSide::Lower, Endpoint::Finite(2))
+            .expect("y >= 2")
+    );
+    assert!(
+        session
+            .tighten_col(y, BoundSide::Upper, Endpoint::Finite(2))
+            .expect("y <= 2")
+    );
+    session.ensure_materialized().expect("mat2");
+    session
+        .state
+        .basis
+        .set_nonbasic_status(structural_col(y), Status::Fixed)
+        .expect("set y Fixed");
+    let child_fixed_snap = session.basis_snapshot();
+    session.undo(m2);
+    session.ensure_materialized().expect("mat undo2");
+    assert_eq!(
+        session.state.basis.partition().status(structural_col(y)),
+        Some(Status::AtLower)
+    );
+
+    // (c) Free -> bounded sanitization via ensure_materialized.
+    let mut bf = Model::builder().with_sense(ObjSense::Minimize);
+    let fx = bf.add_var(iv(None, None), 0).expect("fx");
+    let _ = bf
+        .add_row_with_entries(iv(None, Some(5)), &[(fx, 1)])
+        .expect("rf");
+    let mut sf = Session::new(
+        bf.build().expect("mf"),
+        Policy::new().with_scaling(ScalingMode::Off),
+    )
+    .expect("sf");
+    let mf = sf.mark();
+    sf.ensure_materialized().expect("mat f0");
+    sf.state
+        .basis
+        .set_nonbasic_status(structural_col(fx), Status::Free)
+        .expect("set free");
+    assert!(
+        sf.tighten_col(fx, BoundSide::Lower, Endpoint::Finite(1))
+            .expect("fx >= 1")
+    );
+    assert!(
+        sf.tighten_col(fx, BoundSide::Upper, Endpoint::Finite(4))
+            .expect("fx <= 4")
+    );
+    sf.ensure_materialized().expect("mat f1");
+    assert_eq!(
+        sf.state.basis.partition().status(structural_col(fx)),
+        Some(Status::AtLower)
+    );
+    // Warm-start both Dual and Primal after sanitization.
+    let mut cf = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrlf = run_control_unbounded(&mut cf);
+    assert!(
+        sf.solve_single(SimplexEngine::Dual, &mut ctrlf)
+            .expect("dual after free->bounded")
+            .is_certified_terminal()
+    );
+    assert!(
+        sf.solve_single(SimplexEngine::Primal, &mut ctrlf)
+            .expect("primal after free->bounded")
+            .is_certified_terminal()
+    );
+    sf.undo(mf);
+    sf.ensure_materialized().expect("mat f undo");
+
+    // (d) restore_basis(&child_snap) on parent bounds sanitizes both AtUpper and Fixed,
+    // and both Dual/Primal warm starts succeed afterward.
+    session
+        .restore_basis(&child_upper_snap)
+        .expect("restore upper snap");
+    assert_eq!(
+        session.state.basis.partition().status(structural_col(x)),
+        Some(Status::AtLower)
+    );
+    session
+        .restore_basis(&child_fixed_snap)
+        .expect("restore fixed snap");
+    assert_eq!(
+        session.state.basis.partition().status(structural_col(y)),
+        Some(Status::AtLower)
+    );
+    let mut cw = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl_warm = run_control_unbounded(&mut cw);
+    assert!(
+        session
+            .solve_single(SimplexEngine::Dual, &mut ctrl_warm)
+            .expect("dual after restore")
+            .is_certified_terminal()
+    );
+    assert!(
+        session
+            .solve_single(SimplexEngine::Primal, &mut ctrl_warm)
+            .expect("primal after restore")
+            .is_certified_terminal()
+    );
+
+    // (e) migrate_partition sanitizes nonbasic statuses across cut rebuilds.
+    let _ = session
+        .add_row(iv(None, Some(8)), &[(x, 1)])
+        .expect("add cut");
+    session.ensure_materialized().expect("mat cut");
+    session
+        .state
+        .basis
+        .partition()
+        .validate()
+        .expect("migrated partition valid");
+    let c_status = session.state.basis.partition().status(structural_col(x));
+    assert!(matches!(
+        c_status,
+        Some(Status::Basic(_) | Status::AtLower | Status::AtUpper)
+    ));
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn concurrent_respects_nonzero_parent_clock_relative_deadline_and_cancel() {
+    use milp_core::clock::{CancelToken, Deadline, Work};
+
+    let model = small_lp();
+    let workers = WorkerCount::new(2).expect("w2");
+    let exec = Execution::Dedicated(workers);
+    let policy = Policy::new().with_engine(EngineKind::Auto);
+
+    // Measure unbounded concurrent work as baseline.
+    let mut base_session = Session::new(model.clone(), policy).expect("base");
+    let mut base_clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut base_ctrl = run_control_unbounded(&mut base_clock);
+    let _ = super::concurrent::solve_concurrent(&mut base_session, &exec, &mut base_ctrl)
+        .expect("base race");
+    let full_work = base_ctrl.tallies().work;
+
+    // 1. Non-zero parent clock with tight relative deadline stops within budget.
+    let mut session = Session::new(model.clone(), policy).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    clock.charge(Work::new(100_000));
+    let deadline = Deadline::at(clock.now().saturating_add(Work::new(1)));
+    let mut ctrl = RunControl::new(
+        &mut clock,
+        RunLimits::unbounded().with_stop_deadline(deadline),
+    );
+    let out = super::concurrent::solve_concurrent(&mut session, &exec, &mut ctrl).expect("race");
+    assert!(
+        matches!(
+            out,
+            LpOutcome::Stopped {
+                kind: StopKind::WorkStop,
+                ..
+            }
+        ),
+        "expected Stopped(WorkStop), got {out:?}"
+    );
+    assert!(
+        ctrl.tallies().work < full_work,
+        "tight relative deadline must stop strictly before full solve work ({:?} vs {full_work:?})",
+        ctrl.tallies().work
+    );
+
+    // 2. Non-zero parent clock with tight relative budget_deadline stops within budget.
+    let mut session2 = Session::new(model.clone(), policy).expect("s2");
+    let mut clock2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    clock2.charge(Work::new(50_000));
+    let budget = Deadline::at(clock2.now().saturating_add(Work::new(1)));
+    let mut ctrl2 = RunControl::new(
+        &mut clock2,
+        RunLimits::unbounded().with_budget_deadline(budget),
+    );
+    let out2 = super::concurrent::solve_concurrent(&mut session2, &exec, &mut ctrl2).expect("b");
+    assert!(
+        matches!(
+            out2,
+            LpOutcome::Stopped {
+                kind: StopKind::WorkBudget,
+                ..
+            }
+        ),
+        "expected Stopped(WorkBudget), got {out2:?}"
+    );
+    assert!(
+        ctrl2.tallies().work < full_work,
+        "tight relative budget must stop strictly before full solve work ({:?} vs {full_work:?})",
+        ctrl2.tallies().work
+    );
+
+    // 3. Iter limit subtracts parent iterations already recorded.
+    let mut session_it = Session::new(model.clone(), policy).expect("sit");
+    let mut clock_it = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl_it = RunControl::new(&mut clock_it, RunLimits::unbounded().with_iter_limit(2));
+    assert!(ctrl_it.record_iteration().is_ok());
+    let out_it =
+        super::concurrent::solve_concurrent(&mut session_it, &exec, &mut ctrl_it).expect("iter");
+    assert!(matches!(
+        out_it,
+        LpOutcome::Stopped {
+            kind: StopKind::IterLimit,
+            ..
+        }
+    ));
+    assert!(ctrl_it.tallies().iterations <= 3);
+
+    // 4. Extra cancel token attached via RunControl::with_cancel cancels concurrent race.
+    let mut session3 = Session::new(model.clone(), policy).expect("s3");
+    let mut clock3 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let extra_cancel = CancelToken::new();
+    extra_cancel.cancel();
+    let mut ctrl3 = RunControl::new(&mut clock3, RunLimits::unbounded()).with_cancel(&extra_cancel);
+    let out3 =
+        super::concurrent::solve_concurrent(&mut session3, &exec, &mut ctrl3).expect("cancel");
+    assert!(matches!(
+        out3,
+        LpOutcome::Stopped {
+            kind: StopKind::Cancelled,
+            ..
+        }
+    ));
+
+    // 5. Active ClockStack push_budget and push_stop frames bound concurrent execution.
+    // Forgetting the RAII guard releases the exclusive borrow while leaving the frame pushed
+    // inside the clock's stack Vec (freed when the clock drops).
+    let mut session4 = Session::new(model.clone(), policy).expect("s4");
+    let mut clock4 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    std::mem::forget(clock4.push_budget(milp_core::clock::BudgetCap::new(Work::new(1))));
+    let mut ctrl4 = run_control_unbounded(&mut clock4);
+    let out4 = super::concurrent::solve_concurrent(&mut session4, &exec, &mut ctrl4).expect("fb");
+    assert!(matches!(
+        out4,
+        LpOutcome::Stopped {
+            kind: StopKind::WorkBudget | StopKind::WorkStop,
+            ..
+        }
+    ));
+
+    let mut session5 = Session::new(model.clone(), policy).expect("s5");
+    let mut clock5 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    std::mem::forget(clock5.push_stop(milp_core::clock::StopCap::new(Work::new(1))));
+    let mut ctrl5 = run_control_unbounded(&mut clock5);
+    let out5 = super::concurrent::solve_concurrent(&mut session5, &exec, &mut ctrl5).expect("fs");
+    assert!(matches!(
+        out5,
+        LpOutcome::Stopped {
+            kind: StopKind::WorkStop,
+            ..
+        }
+    ));
+
+    // 6. Combined clock cancel token + RunControl::with_cancel honors either source.
+    let mut session6 = Session::new(model, policy).expect("s6");
+    let clk_tok = CancelToken::new();
+    let ctrl_tok = CancelToken::new();
+    clk_tok.cancel();
+    let mut clock6 = DetClock::with_cancel(WorkerId::MAIN, FamilyWeights::default(), clk_tok);
+    let mut ctrl6 = RunControl::new(&mut clock6, RunLimits::unbounded()).with_cancel(&ctrl_tok);
+    let out6 = super::concurrent::solve_concurrent(&mut session6, &exec, &mut ctrl6).expect("comb");
+    assert!(matches!(
+        out6,
+        LpOutcome::Stopped {
+            kind: StopKind::Cancelled,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn reduce_reports_ceiling_invariance_and_invariant_ordering() {
+    use milp_core::clock::{ClockDelta, UnweightedStats, Work};
+
+    use super::concurrent::WorkerReport;
+    use crate::types::Tallies;
+
+    let model = small_lp();
+    let weights = FamilyWeights::default();
+    let w0 = WorkerId::new(0);
+    let w1 = WorkerId::new(1);
+
+    let make_cert = || {
+        let mut s = Session::new(model.clone(), Policy::new()).expect("s");
+        let mut c = DetClock::new(w0, weights);
+        let mut ct = run_control_unbounded(&mut c);
+        s.solve(&Execution::Inline, &mut ct).expect("solve")
+    };
+    let cert_out = make_cert();
+
+    let run_reduce = |loser_work: u64, loser_result: Result<LpOutcome, Error>| {
+        let mut s = Session::new(model.clone(), Policy::new()).expect("s");
+        let mut c = DetClock::new(w0, weights);
+        let mut ct = run_control_unbounded(&mut c);
+        let reports = vec![
+            WorkerReport {
+                worker: w0,
+                finish_work: 100,
+                delta: ClockDelta::new(w0, UnweightedStats::ZERO, Work::new(100)),
+                tallies: Tallies::default(),
+                result: Ok(cert_out.clone()),
+                warm: None,
+            },
+            WorkerReport {
+                worker: w1,
+                finish_work: loser_work,
+                delta: ClockDelta::new(w1, UnweightedStats::ZERO, Work::new(loser_work)),
+                tallies: Tallies::default(),
+                result: loser_result,
+                warm: None,
+            },
+        ];
+        let res = super::concurrent::reduce_reports(&mut s, reports, weights, &mut ct);
+        (res, ct.tallies().work)
+    };
+
+    let ceiling_stop = Ok(LpOutcome::Stopped {
+        kind: StopKind::RaceCeiling,
+        dual_bound: None,
+        primal: None,
+    });
+    let (r_early, w_early) = run_reduce(80, ceiling_stop.clone());
+    let (r_late, w_late) = run_reduce(120, ceiling_stop);
+    let (r_lim, w_lim) = run_reduce(105, Err(Error::LimitReached));
+    assert!(matches!(r_early, Ok(LpOutcome::Optimal(_))));
+    assert!(matches!(r_late, Ok(LpOutcome::Optimal(_))));
+    assert!(matches!(r_lim, Ok(LpOutcome::Optimal(_))));
+    assert_eq!(w_early, Work::new(200));
+    assert_eq!(w_late, Work::new(200));
+    assert_eq!(w_lim, Work::new(200));
+
+    let inv_err = |msg: &'static str| {
+        Err(Error::Invariant(Box::new(
+            milp_core::invariant::Error::new(milp_core::invariant::Origin::Simplex, msg),
+        )))
+    };
+
+    // Invariant strictly after win_work (100) must NOT override the certified winner.
+    let (r_after, _) = run_reduce(101, inv_err("late"));
+    assert!(matches!(r_after, Ok(LpOutcome::Optimal(_))));
+
+    // Invariant at or before win_work (100) MUST override the certified winner without merging
+    // sibling tallies from other racing workers.
+    let (r_tie, _) = run_reduce(100, inv_err("tie"));
+    assert_eq!(r_tie, inv_err("tie"));
+    let (r_before, _) = run_reduce(50, inv_err("early"));
+    assert_eq!(r_before, inv_err("early"));
+
+    let mut s_inv = Session::new(model, Policy::new()).expect("s_inv");
+    let mut clk_inv = DetClock::new(w0, weights);
+    let mut ctrl_inv = run_control_unbounded(&mut clk_inv);
+    let sib_t = Tallies {
+        iterations: 77,
+        ..Tallies::default()
+    };
+    let inv_t = Tallies {
+        iterations: 3,
+        ..Tallies::default()
+    };
+    let inv_reports = vec![
+        WorkerReport {
+            worker: w0,
+            finish_work: 100,
+            delta: ClockDelta::new(w0, UnweightedStats::ZERO, Work::new(100)),
+            tallies: Tallies::default(),
+            result: Ok(cert_out),
+            warm: None,
+        },
+        WorkerReport {
+            worker: w1,
+            finish_work: 50,
+            delta: ClockDelta::new(w1, UnweightedStats::ZERO, Work::new(50)),
+            tallies: inv_t,
+            result: inv_err("early"),
+            warm: None,
+        },
+        WorkerReport {
+            worker: WorkerId::new(2),
+            finish_work: 105,
+            delta: ClockDelta::new(WorkerId::new(2), UnweightedStats::ZERO, Work::new(105)),
+            tallies: sib_t,
+            result: Ok(LpOutcome::Stopped {
+                kind: StopKind::RaceCeiling,
+                dual_bound: None,
+                primal: None,
+            }),
+            warm: None,
+        },
+    ];
+    let res_inv =
+        super::concurrent::reduce_reports(&mut s_inv, inv_reports, weights, &mut ctrl_inv);
+    assert_eq!(res_inv, inv_err("early"));
+    assert_eq!(ctrl_inv.tallies().iterations, 3);
+}
+
+#[test]
+fn solve_basis_unbounded_probes_logical_entering_columns() {
+    use crate::basis::{Partition, Status};
+    use crate::types::{Position, structural_col};
+
+    // Case 1: AtLower logical with upper == +inf (min -x s.t. x >= 0).
+    let mut b1 = Model::builder().with_sense(ObjSense::Minimize);
+    let x1 = b1.add_var(iv(None, None), -1).expect("x1");
+    let _ = b1
+        .add_row_with_entries(iv(Some(0), None), &[(x1, 1)])
+        .expect("r0");
+    let m1 = b1.build().expect("m1");
+    let mut p1 = Partition::logical(1, 1).expect("p1");
+    let _ = p1
+        .swap(Position::new(0), structural_col(x1), Status::AtLower)
+        .expect("swap");
+    let mut c1 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct1 = run_control_unbounded(&mut c1);
+    let cert1 = super::certify_basis::solve_basis_unbounded(
+        WorkingView::from_model(&m1),
+        &p1,
+        None,
+        &mut ct1,
+    )
+    .expect("ok1")
+    .expect("cert1");
+    cert1
+        .verify_against(WorkingView::from_model(&m1))
+        .expect("verify1");
+
+    // Case 2: AtUpper logical with lower == -inf (min x s.t. x <= 0).
+    let mut b2 = Model::builder().with_sense(ObjSense::Minimize);
+    let x2 = b2.add_var(iv(None, None), 1).expect("x2");
+    let _ = b2
+        .add_row_with_entries(iv(None, Some(0)), &[(x2, 1)])
+        .expect("r0");
+    let m2 = b2.build().expect("m2");
+    let mut p2 = Partition::logical(1, 1).expect("p2");
+    let _ = p2
+        .swap(Position::new(0), structural_col(x2), Status::AtUpper)
+        .expect("swap");
+    let mut c2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct2 = run_control_unbounded(&mut c2);
+    let cert2 = super::certify_basis::solve_basis_unbounded(
+        WorkingView::from_model(&m2),
+        &p2,
+        None,
+        &mut ct2,
+    )
+    .expect("ok2")
+    .expect("cert2");
+    cert2
+        .verify_against(WorkingView::from_model(&m2))
+        .expect("verify2");
+
+    // Case 3: Free logical (min -x s.t. free row x).
+    let mut b3 = Model::builder().with_sense(ObjSense::Minimize);
+    let x3 = b3.add_var(iv(None, None), -1).expect("x3");
+    let _ = b3
+        .add_row_with_entries(iv(None, None), &[(x3, 1)])
+        .expect("r0");
+    let m3 = b3.build().expect("m3");
+    let mut p3 = Partition::logical(1, 1).expect("p3");
+    let _ = p3
+        .swap(Position::new(0), structural_col(x3), Status::Free)
+        .expect("swap");
+    let mut c3 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct3 = run_control_unbounded(&mut c3);
+    let cert3 = super::certify_basis::solve_basis_unbounded(
+        WorkingView::from_model(&m3),
+        &p3,
+        None,
+        &mut ct3,
+    )
+    .expect("ok3")
+    .expect("cert3");
+    cert3
+        .verify_against(WorkingView::from_model(&m3))
+        .expect("verify3");
 }

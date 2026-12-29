@@ -309,6 +309,10 @@ pub(super) fn finish_primal_weights(
     let w_out = weights.update_primal(pivot, &ws.work_row, &ws.edge_dots)?;
     weights.note_devex_entering(pivot.entering);
     if matches!(w_out, super::weights::WeightOutcome::ResetRequired) {
+        if control.is_stopped() {
+            weights.invalidate();
+            return Ok(());
+        }
         weights.reset_primal(ctx.lp, &state.basis, ws, ctx.policy, control)?;
     }
     Ok(())

@@ -7,7 +7,7 @@
 
 use super::dual_bounds::{
     DualPhase, LeavingRow, build_farkas_hint, build_recession_ray_hint, is_real_dual_feasible,
-    normalize_nonbasic_statuses, place_nonbasics,
+    normalize_nonbasic_statuses, place_nonbasics, try_dual_cutoff,
 };
 use super::dual_restore::{
     apply_dual_perturbation, is_pivot_row_consistent, is_primal_consistent, reapply_cost_shifts,
@@ -18,7 +18,7 @@ use super::dual_step::{
     select_leaving_row,
 };
 use super::overlay::PerturbOverlay;
-use super::pricing::{price_row_transpose, unscale_min_objective};
+use super::pricing::price_row_transpose;
 use super::schedule::{LoopAction, LoopSchedule, PivotObs, ShiftState};
 use super::weights::{EdgeWeightEngine, WeightPivot};
 use super::{
@@ -147,20 +147,9 @@ impl DualLoop {
             && !self.schedule.is_shifted()
             && self.schedule.pivots_since_recompute() == 0
             && state.basis.eta_count() == 0
-            && is_real_dual_feasible(ctx.lp, state, ctx.col_view, ctx.policy.dual_tol())?
+            && let Some(stop) = try_dual_cutoff(ctx, state, ctx.policy.dual_tol(), control)?
         {
-            let dual_obj = unscale_min_objective(
-                state
-                    .iterate
-                    .dual_objective(ctx.lp, state.basis.partition()),
-                ctx.cost_exp,
-                ctx.view.min_obj_offset().get(),
-            );
-            if control.check_min_cutoff(dual_obj).is_err() {
-                return Ok(Some(PhaseOutcome::Stopped(
-                    control.stop_reason().unwrap_or(StopKind::Cutoff),
-                )));
-            }
+            return Ok(Some(PhaseOutcome::Stopped(stop)));
         }
         control.record_iteration()?;
         ws.unit.clear();

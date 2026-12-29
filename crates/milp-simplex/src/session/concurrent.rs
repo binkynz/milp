@@ -13,7 +13,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use milp_core::clock::{
-    ClockDelta, CounterFamily, DetClock, FamilyWeights, GlobalClock, Ops, UnweightedStats, Work,
+    CancelToken, ClockDelta, CounterFamily, Deadline, DetClock, FamilyWeights, GlobalClock, Ops,
+    UnweightedStats, Work, WorkMark,
 };
 use milp_core::coord::WorkerId;
 use milp_core::exec::{Execution, WorkerCount};
@@ -25,7 +26,7 @@ use crate::simplex::{EdgeWeightEngine, EngineState};
 use crate::types::{Col, Error, Position, RunControl, RunLimits, Stage, StopKind, Tallies};
 
 /// Worker state snapshot returned to the parent session so warm basis and edge weights persist.
-struct WorkerWarmState {
+pub(super) struct WorkerWarmState {
     state: EngineState,
     dual_weights: EdgeWeightEngine<Position>,
     primal_weights: EdgeWeightEngine<Col>,
@@ -38,13 +39,13 @@ struct RaceConfig<'a> {
     cancel: Option<&'a milp_core::clock::CancelToken>,
 }
 
-struct WorkerReport {
-    worker: WorkerId,
-    finish_work: u64,
-    delta: ClockDelta,
-    tallies: Tallies,
-    result: Result<LpOutcome, Error>,
-    warm: Option<WorkerWarmState>,
+pub(super) struct WorkerReport {
+    pub(super) worker: WorkerId,
+    pub(super) finish_work: u64,
+    pub(super) delta: ClockDelta,
+    pub(super) tallies: Tallies,
+    pub(super) result: Result<LpOutcome, Error>,
+    pub(super) warm: Option<WorkerWarmState>,
 }
 
 /// Returns the deterministic, profile-aware concurrent engine roster for `workers`.
@@ -64,6 +65,48 @@ pub(super) fn worker_roster(workers: WorkerCount, profile: LpProfile) -> Vec<Eng
         }
     } else {
         vec![EngineChoice::Dual]
+    }
+}
+
+fn relative_limits(control: &RunControl<'_>) -> Result<RunLimits, Error> {
+    let now = control.clock().now();
+    let parent = control.limits();
+    let mut limits = RunLimits::unbounded();
+    if let Some(iter_limit) = parent.iter_limit() {
+        limits = limits.with_iter_limit(iter_limit.saturating_sub(control.tallies().iterations));
+    }
+    let mut rem_budget = parent.budget_deadline().remaining(now);
+    if let Some(frame_budget) = control.clock().stack().current_budget_remaining() {
+        rem_budget = Some(rem_budget.map_or(frame_budget, |cur| cur.min(frame_budget)));
+    }
+    if let Some(rem) = rem_budget {
+        limits = limits.with_budget_deadline(Deadline::at(WorkMark::ZERO.saturating_add(rem)));
+    }
+    let mut rem_stop = parent.stop_deadline().remaining(now);
+    if let Some(frame_stop) = control.clock().stack().current_stop_deadline() {
+        let frame_rem = frame_stop.saturating_since(now);
+        rem_stop = Some(rem_stop.map_or(frame_rem, |cur| cur.min(frame_rem)));
+    }
+    if let Some(rem) = rem_stop {
+        limits = limits.with_stop_deadline(Deadline::at(WorkMark::ZERO.saturating_add(rem)));
+    }
+    if let Some(cutoff) = parent.cutoff() {
+        limits = limits.with_cutoff(cutoff.get())?;
+    }
+    Ok(limits)
+}
+
+fn combined_cancel_token(control: &RunControl<'_>) -> Option<CancelToken> {
+    match (control.clock().cancel_token(), control.cancel_token()) {
+        (Some(a), Some(b)) => {
+            let (a, b) = (a.clone(), b.clone());
+            Some(CancelToken::with_hook(move || {
+                a.is_cancelled() || b.is_cancelled()
+            }))
+        }
+        (Some(a), None) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
     }
 }
 
@@ -97,8 +140,8 @@ pub(super) fn solve_concurrent(
     let solve_id = sub_exec.next_solve_id();
     let ceiling = Arc::new(AtomicU64::new(u64::MAX));
     let weights = control.clock().weights();
-    let limits = control.limits();
-    let cancel = control.clock().cancel_token().cloned();
+    let limits = relative_limits(control)?;
+    let cancel = combined_cancel_token(control);
     let roster = Arc::new(roster);
     let template = Arc::new(session.fork());
 
@@ -217,7 +260,7 @@ fn charge_merged_work(control: &mut RunControl<'_>, merged_work: Work, merged_ta
     *control.tallies_mut() = combined;
 }
 
-fn reduce_reports(
+pub(super) fn reduce_reports(
     session: &mut Session,
     mut reports: Vec<WorkerReport>,
     weights: FamilyWeights,
@@ -239,8 +282,19 @@ fn reduce_reports(
     let mut global = GlobalClock::new(weights);
     let deltas = reports.iter().map(|r| match win_work {
         Some(cap) => {
-            let capped = Work::new(r.delta.work().get().min(cap));
-            let stats = if r.delta.work().get() <= cap {
+            let hit_ceiling = matches!(
+                r.result,
+                Ok(LpOutcome::Stopped {
+                    kind: StopKind::RaceCeiling,
+                    ..
+                }) | Err(Error::LimitReached)
+            );
+            let capped = if hit_ceiling {
+                Work::new(cap)
+            } else {
+                Work::new(r.delta.work().get().min(cap))
+            };
+            let stats = if !hit_ceiling && r.delta.work().get() <= cap {
                 *r.delta.stats()
             } else {
                 UnweightedStats::ZERO
@@ -251,15 +305,21 @@ fn reduce_reports(
     });
     global.merge_deltas(deltas);
 
-    // Internal invariant violations must never be masked by a sibling worker.
-    if let Some(inv_idx) = reports
-        .iter()
-        .position(|r| matches!(r.result, Err(Error::Invariant(_))))
-    {
-        let mut merged = Tallies::default();
-        for report in &reports {
-            merged.merge(&report.tallies);
-        }
+    // Internal invariant violations must never be masked by a sibling worker unless
+    // they occur strictly after a certified winner has already completed.
+    if let Some(inv_idx) = reports.iter().position(|r| {
+        matches!(r.result, Err(Error::Invariant(_)))
+            && win_work.is_none_or(|cap| r.finish_work <= cap)
+    }) {
+        let mut merged = if win_work.is_some() {
+            reports.get(inv_idx).map(|r| r.tallies).unwrap_or_default()
+        } else {
+            let mut acc = Tallies::default();
+            for report in &reports {
+                acc.merge(&report.tallies);
+            }
+            acc
+        };
         merged.work = global.level_work();
         charge_merged_work(control, global.level_work(), &merged);
         let failed = reports

@@ -1369,6 +1369,9 @@ fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
 #[cfg(feature = "bigint")]
 #[test]
 fn exact_val_normalization_and_bigint_postsolve_escalation() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
     use milp_exact::Rational;
 
     assert_eq!(
@@ -1380,16 +1383,16 @@ fn exact_val_normalization_and_bigint_postsolve_escalation() {
         super::ExactVal::ONE
     );
 
-    let mut b = Model::builder();
-    let f = b.add_var(free(), 1).unwrap();
-    let y = b.add_var(fin(0, 10), 2).unwrap();
-    let _ = b
-        .add_row_with_entries(fin(1, 1), &[(f, 1), (y, 1)])
+    let mut builder = Model::builder();
+    let free_var = builder.add_var(free(), 1).unwrap();
+    let bounded_var = builder.add_var(fin(0, 10), 2).unwrap();
+    let _ = builder
+        .add_row_with_entries(fin(1, 1), &[(free_var, 1), (bounded_var, 1)])
         .unwrap();
-    let model = b.build().unwrap();
+    let model = builder.build().unwrap();
 
-    let mut c = clock();
-    let mut ctrl = RunControl::new(&mut c, RunLimits::unbounded());
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
     let post = match presolve(&model, Orientation::Primal, &mut ctrl).unwrap() {
         PresolveResult::Reduced(red) => red.postsolve,
         PresolveResult::Solved(_) => {
@@ -1410,4 +1413,59 @@ fn exact_val_normalization_and_bigint_postsolve_escalation() {
         .postsolve_primal_dual::<Rational>(&big_red_p, &big_red_d)
         .unwrap();
     assert_eq!(op.len(), 2);
+
+    // Negating 2^383 (`-Value::MIN`) normalizes back to Small(Value::MIN) with matching Hash/Eq.
+    let hash_of = |val: &super::ExactVal| {
+        let mut hasher = DefaultHasher::new();
+        val.hash(&mut hasher);
+        hasher.finish()
+    };
+    let v_min = Value::new(milp_exact::wide::Wide::MIN, milp_exact::wide::Wide::ONE).unwrap();
+    let pos_min = super::ExactVal::from_rational(-v_min.to_rational());
+    assert!(pos_min.to_value().is_none(), "2^383 must be Big");
+    let neg = pos_min.negate().unwrap();
+    let expected_min = super::ExactVal::from_value(v_min);
+    assert_eq!(neg.to_value(), Some(v_min));
+    assert_eq!(neg, expected_min);
+    assert_eq!(hash_of(&neg), hash_of(&expected_min));
+}
+
+#[test]
+fn postsolve_f64_primal_rejects_non_finite_overflow() {
+    use crate::types::{Coeff, Error, LpCol, LpRow, Stage};
+
+    // orig has 2 cols (col 0 substituted out via col 0 + 2 * col 1 = 0), red keeps col 1.
+    let map = super::BasisMap::new(
+        2,
+        1,
+        IndexVec::try_from_iter([None, Some(LpCol::new(0))]).unwrap(),
+        IndexVec::try_from_iter([LpCol::new(1)]).unwrap(),
+        IndexVec::try_from_iter([None]).unwrap(),
+        IndexVec::new(),
+    )
+    .unwrap();
+    let op = super::RecoveryOp::SubstituteFreeCol {
+        col: LpCol::new(0),
+        row: LpRow::new(0),
+        coeff: Coeff::try_from(1_i64).unwrap(),
+        rhs: Coeff::ZERO,
+        min_obj_col: Coeff::ZERO,
+        row_entries: vec![(LpCol::new(1), Coeff::try_from(2_i64).unwrap())],
+        col_other_entries: Vec::new(),
+    };
+    let post = super::Postsolve::new(map, vec![op]);
+    let huge = IndexVec::try_constant(1, f64::MAX).unwrap();
+    assert_eq!(
+        post.postsolve_f64_primal(&huge),
+        Err(Error::NumericalFailure {
+            stage: Stage::Presolve
+        })
+    );
+    let nan = IndexVec::try_constant(1, f64::NAN).unwrap();
+    assert_eq!(
+        post.postsolve_f64_primal(&nan),
+        Err(Error::NumericalFailure {
+            stage: Stage::Presolve
+        })
+    );
 }

@@ -25,15 +25,6 @@ enum PushTarget {
     Zero,
 }
 
-impl PushTarget {
-    const fn bound(self) -> f64 {
-        match self {
-            Self::Bound { bound, .. } => bound,
-            Self::Zero => 0.0,
-        }
-    }
-}
-
 struct PushPlan {
     dir: f64,
     target: PushTarget,
@@ -89,7 +80,11 @@ pub(super) fn primal_push(
             control,
         )?;
 
-        let Some(leave) = pick_leave(ctx, state, ws, plan.dir, x_e, plan.target.bound())? else {
+        let mut leave_opt = pick_leave(ctx, state, ws, plan.dir, x_e, plan.target)?;
+        if leave_opt.is_none() && matches!(plan.target, PushTarget::Zero) {
+            leave_opt = pick_leave(ctx, state, ws, -plan.dir, x_e, plan.target)?;
+        }
+        let Some(leave) = leave_opt else {
             if let PushTarget::Bound { bound, status } = plan.target {
                 let step = bound - x_e;
                 for &pos in ws.alpha.touched() {
@@ -185,11 +180,14 @@ fn pick_leave(
     ws: &SimplexWorkspace,
     dir: f64,
     x_e: f64,
-    own_bound: f64,
+    target: PushTarget,
 ) -> Result<Option<PushLeave>, Error> {
     let lp = ctx.lp;
     let piv_tol = ctx.policy.pivot_tol();
-    let max_theta = (own_bound - x_e).abs();
+    let max_theta = match target {
+        PushTarget::Bound { bound, .. } => (bound - x_e).abs(),
+        PushTarget::Zero => f64::INFINITY,
+    };
     let mut best_fixed: Option<(f64, Position)> = None;
     let mut best_block: Option<(f64, f64, PushLeave)> = None;
 

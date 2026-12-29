@@ -15,7 +15,7 @@ use super::primal_phase::{
     refresh_phase1_state, restore_nonbasic_bounds,
 };
 use super::primal_pricing::{
-    EnteringCol, build_unbounded_ray_hint, collect_primal_breakpoints, entering_travel,
+    EnteringCol, PrimalStepChoice, build_unbounded_ray_hint, choose_primal_step, entering_travel,
     refine_reduced_cost, select_entering,
 };
 use super::ratio::PrimalBreakpoint;
@@ -170,32 +170,33 @@ impl PrimalLoop {
             return Ok(None);
         };
         let travel = entering_travel(ctx.lp, &self.overlay, state, entering)?;
-        collect_primal_breakpoints(
+        match choose_primal_step(
             ctx.lp,
             &self.overlay,
             state,
             &self.phase_costs,
-            entering.sign,
-            ctx.policy.primal_tol(),
-            ctx.policy.pivot_tol(),
+            entering,
+            travel,
+            self.schedule.pricing_rule(),
+            self.phase,
+            ctx.policy,
             ws,
-        )?;
-        let choice =
-            ws.ratio
-                .select_primal(self.schedule.pricing_rule(), self.phase, entering.rc.abs());
-        let Some((blocking, max_ratio)) = choice else {
-            return if travel.is_finite() {
+        )? {
+            PrimalStepChoice::Pivot(blocking) => {
+                self.execute_pivot(ctx, state, weights, entering, blocking, ws, control)
+            }
+            PrimalStepChoice::Flip => {
                 self.flip_entering(ctx, state, weights, entering, travel, ws, control)?;
                 Ok(None)
-            } else {
+            }
+            PrimalStepChoice::Unbounded => {
                 self.on_unbounded(ctx, state, weights, entering, ws, control)
-            };
-        };
-        if travel.is_finite() && travel.total_cmp(&max_ratio).is_le() {
-            self.flip_entering(ctx, state, weights, entering, travel, ws, control)?;
-            return Ok(None);
+            }
+            PrimalStepChoice::SmallBlock if self.is_fresh(state) => {
+                self.refuse_pivot(ctx, state, weights, entering.col, ws, control)
+            }
+            PrimalStepChoice::SmallBlock => self.clean_refresh(ctx, state, weights, ws, control),
         }
-        self.execute_pivot(ctx, state, weights, entering, blocking, ws, control)
     }
 
     #[expect(

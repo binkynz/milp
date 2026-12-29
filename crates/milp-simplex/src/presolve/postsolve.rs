@@ -11,7 +11,7 @@ use super::basis_map::BasisMap;
 use super::ops::RecoveryOp;
 use super::replay::{apply_farkas_op, apply_primal_dual_op, recover_substituted_primal};
 use super::{PostsolveScalar, RawFarkas, RawRay, RawSolution};
-use crate::types::{Error, LpCol, LpRow};
+use crate::types::{Error, LpCol, LpRow, Stage};
 
 /// Postsolved exact `(primal, dual)` vector pair.
 pub type PrimalDualPair<S> = (IndexVec<LpCol, S>, IndexVec<LpRow, S>);
@@ -136,7 +136,8 @@ impl Postsolve {
 
     /// Fast floating-point primal postsolve (used for stopped hints).
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`] on wrong vector length.
+    /// Returns [`Error::DimensionMismatch`] on wrong vector length or [`Error::NumericalFailure`]
+    /// if any recovered entry is non-finite.
     pub fn postsolve_f64_primal(
         &self,
         red_primal: &IndexVec<LpCol, f64>,
@@ -180,6 +181,11 @@ impl Postsolve {
                 | RecoveryOp::TightenBySingletonRow { .. }
                 | RecoveryOp::TightenByRow { .. } => {}
             }
+        }
+        if !primal.as_slice().iter().all(|v| v.is_finite()) {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Presolve,
+            });
         }
         Ok(primal)
     }

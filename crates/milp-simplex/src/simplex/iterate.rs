@@ -3,7 +3,7 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::IndexVec;
 use milp_core::units::Peak;
-use milp_core::util::usize_to_u64;
+use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use super::SimplexWorkspace;
 use super::pricing::resting_value;
@@ -343,5 +343,109 @@ impl Iterate {
             }
         }
         obj
+    }
+
+    /// Conservative Lagrangian lower bound for cutoff checks when dual-feasible.
+    ///
+    /// Returns `None` if basic dual residuals exceed `dual_tol`, if any variable has a
+    /// sign-violating reduced cost (including cancellation error) on an unbounded side,
+    /// or if any term is non-finite.
+    #[must_use]
+    pub(super) fn safe_dual_lower_bound(
+        &self,
+        lp: &ScaledLp,
+        partition: &Partition,
+        dual_tol: f64,
+    ) -> Option<f64> {
+        let dual_res = self.max_dual_residual(lp, partition);
+        if !dual_res.is_finite() || dual_res.total_cmp(&dual_tol).is_gt() {
+            return None;
+        }
+        let var_count = lp.var_count();
+        let row_count = lp.row_count();
+        let mut lb = 0.0_f64;
+        let mut mag_sum = 1.0_f64;
+        for (col, &status) in partition.col_status().iter() {
+            let range = lp.col_bounds(col)?;
+            let (rc, abs_sum, nnz) = match classify_col(var_count, row_count, col)? {
+                ColumnKind::Structural(lp_col) => {
+                    let cost = lp.min_cost(col)?;
+                    let (rows, vals) = lp.col(lp_col)?;
+                    let mut val = cost;
+                    let mut sum = cost.abs();
+                    for (&row, &a) in rows.iter().zip(vals) {
+                        let prod = a * (*self.dual.get(row)?);
+                        val -= prod;
+                        sum += prod.abs();
+                    }
+                    let rc = if status.is_basic() {
+                        val
+                    } else {
+                        *self.reduced_costs.get(col)?
+                    };
+                    (rc, f64_max(sum, rc.abs()), rows.len())
+                }
+                ColumnKind::Logical(row) => {
+                    let y = *self.dual.get(row)?;
+                    let rc = if status.is_basic() {
+                        y
+                    } else {
+                        *self.reduced_costs.get(col)?
+                    };
+                    (rc, f64_max(y.abs(), rc.abs()), 1)
+                }
+            };
+            if !rc.is_finite() || !abs_sum.is_finite() {
+                return None;
+            }
+            let factor = f64_max(
+                1e-12,
+                f64::from(u32::try_from(nnz.saturating_add(2)).ok()?) * f64::EPSILON,
+            );
+            let rc_err = factor * abs_sum;
+            if rc == 0.0 && rc_err == 0.0 {
+                continue;
+            }
+            let r_lo = rc - rc_err;
+            let r_hi = rc + rc_err;
+            if !(r_lo.is_finite() && r_hi.is_finite()) {
+                return None;
+            }
+            let (term, abs_term) = if range.is_fixed() {
+                let bound = range.lower();
+                let (c0, c1) = (r_lo * bound, r_hi * bound);
+                (f64_min(c0, c1), f64_max(c0.abs(), c1.abs()))
+            } else if range.is_lower_finite() && range.is_upper_finite() {
+                let (lo, hi) = (range.lower(), range.upper());
+                let (c0, c1, c2, c3) = (r_lo * lo, r_lo * hi, r_hi * lo, r_hi * hi);
+                (
+                    f64_min(f64_min(c0, c1), f64_min(c2, c3)),
+                    f64_max(f64_max(c0.abs(), c1.abs()), f64_max(c2.abs(), c3.abs())),
+                )
+            } else if range.is_lower_finite() {
+                if r_lo.total_cmp(&0.0).is_le() {
+                    return None;
+                }
+                let lo = range.lower();
+                let (c0, c1) = (r_lo * lo, r_hi * lo);
+                (f64_min(c0, c1), f64_max(c0.abs(), c1.abs()))
+            } else if range.is_upper_finite() {
+                if r_hi.total_cmp(&0.0).is_ge() {
+                    return None;
+                }
+                let hi = range.upper();
+                let (c0, c1) = (r_lo * hi, r_hi * hi);
+                (f64_min(c0, c1), f64_max(c0.abs(), c1.abs()))
+            } else {
+                return None;
+            };
+            if !(term.is_finite() && abs_term.is_finite()) {
+                return None;
+            }
+            lb += term;
+            mag_sum += abs_term;
+        }
+        let safe = lb - 1e-10 * mag_sum;
+        safe.is_finite().then_some(safe)
     }
 }

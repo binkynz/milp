@@ -266,15 +266,7 @@ fn certify_infeasible(
             Ok(Some(cert)) => return Ok(CertResolution::Done(LpOutcome::Infeasible(cert))),
             Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
             Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
-            Err(Error::LimitReached) => {
-                return Ok(CertResolution::Done(build_stopped(
-                    view,
-                    scaling,
-                    state,
-                    control.stop_reason().unwrap_or(StopKind::IterLimit),
-                    control,
-                )?));
-            }
+            Err(Error::LimitReached) => return stopped_on_limit(view, scaling, state, control),
             Err(err) => return Err(err),
         }
     }
@@ -336,15 +328,7 @@ fn certify_unbounded(
             Ok(Some(cert)) => return Ok(CertResolution::Done(LpOutcome::Unbounded(cert))),
             Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
             Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
-            Err(Error::LimitReached) => {
-                return Ok(CertResolution::Done(build_stopped(
-                    view,
-                    scaling,
-                    state,
-                    control.stop_reason().unwrap_or(StopKind::IterLimit),
-                    control,
-                )?));
-            }
+            Err(Error::LimitReached) => return stopped_on_limit(view, scaling, state, control),
             Err(err) => return Err(err),
         }
     }

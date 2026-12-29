@@ -280,7 +280,7 @@ fn snap_remaining_superbasics(ctx: SolveContext<'_>, state: &mut EngineState) ->
     Ok(())
 }
 
-fn refresh_state(
+pub(super) fn refresh_state(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     ws: &mut SimplexWorkspace,
@@ -295,9 +295,13 @@ fn refresh_state(
         &mut ws.lu,
         control,
     )?;
-    state
-        .iterate
-        .sync_all_nonbasic(ctx.lp, state.basis.partition())?;
+    for (col, &status) in state.basis.partition().col_status().iter() {
+        if status.is_nonbasic() && !matches!(status, Status::SuperBasic) {
+            state
+                .iterate
+                .sync_nonbasic(ctx.lp, state.basis.partition(), col)?;
+        }
+    }
     state
         .iterate
         .recompute_primal(ctx.lp, &state.basis, ws, ctx.policy, control)?;

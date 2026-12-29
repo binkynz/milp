@@ -7,7 +7,7 @@ use super::cholesky::{CholeskyWork, FactorStatus, NumericFactor};
 use super::hsd_space::{HsdPoint, HsdResiduals, assemble_normal_rhs};
 use super::hsd_step_dir::{
     RefineBuffers, StepDirection, apply_step, build_scaling, compute_dx_component,
-    max_step_lengths, projected_mu,
+    compute_homog_denom, max_step_lengths, projected_mu,
 };
 use super::standard::{StandardForm, VarKind};
 use super::symbolic::SymbolicFactor;
@@ -21,23 +21,23 @@ const FRAC_TO_BOUNDARY: f64 = 0.99;
 /// Reusable working memory and adaptive regularization state for Mehrotra steps.
 #[derive(Clone, Debug)]
 pub(super) struct StepState {
-    reg_p: f64,
-    reg_d: f64,
-    diag_d: Vec<f64>,
-    c_hat: Vec<f64>,
-    p_rhs: Vec<f64>,
-    p_vec: Vec<f64>,
-    d_xp: Vec<f64>,
-    q_rhs: Vec<f64>,
-    q_vec: Vec<f64>,
-    d_xq: Vec<f64>,
-    r_hat_d: Vec<f64>,
-    r_xz: Vec<f64>,
-    r_wv: Vec<f64>,
-    r_p_scaled: Vec<f64>,
-    refine: RefineBuffers,
-    aff: StepDirection,
-    corr: StepDirection,
+    pub(super) reg_p: f64,
+    pub(super) reg_d: f64,
+    pub(super) diag_d: Vec<f64>,
+    pub(super) c_hat: Vec<f64>,
+    pub(super) p_rhs: Vec<f64>,
+    pub(super) p_vec: Vec<f64>,
+    pub(super) d_xp: Vec<f64>,
+    pub(super) q_rhs: Vec<f64>,
+    pub(super) q_vec: Vec<f64>,
+    pub(super) d_xq: Vec<f64>,
+    pub(super) r_hat_d: Vec<f64>,
+    pub(super) r_xz: Vec<f64>,
+    pub(super) r_wv: Vec<f64>,
+    pub(super) r_p_scaled: Vec<f64>,
+    pub(super) refine: RefineBuffers,
+    pub(super) aff: StepDirection,
+    pub(super) corr: StepDirection,
 }
 
 #[derive(Clone, Copy)]
@@ -226,14 +226,20 @@ impl StepState {
         let std_lp = ctx.std_lp;
         let symbolic = ctx.symbolic;
         let mut factored = false;
-        let mut boxed_tau_term = 0.0_f64;
         let mut reg_update = RegUpdate::Hold;
+        let mut factored_reg_p = self.reg_p;
         let mut factored_reg_d = self.reg_d;
 
         for _ in 0..MAX_REG_RETRIES {
-            boxed_tau_term =
-                build_scaling(std_lp, pt, self.reg_p, &mut self.diag_d, &mut self.c_hat)?;
+            factored_reg_p = self.reg_p;
             factored_reg_d = self.reg_d;
+            build_scaling(
+                std_lp,
+                pt,
+                factored_reg_p,
+                &mut self.diag_d,
+                &mut self.c_hat,
+            )?;
             let status = numeric.factorize(
                 std_lp,
                 symbolic,
@@ -288,19 +294,14 @@ impl StepState {
             &mut self.d_xp,
         )?;
 
-        let mut denom = pt.kappa / pt.tau + boxed_tau_term;
-        for &pr in &self.p_vec {
-            denom += factored_reg_d * pr * pr;
-        }
-        for (j, &dxp) in self.d_xp.iter().enumerate() {
-            let (rows, coeffs) = std_lp.col(j)?;
-            let mut atp = 0.0_f64;
-            for (&r, &a) in rows.iter().zip(coeffs) {
-                atp += a * (*self.p_vec.get(r.index()).ok_or(Error::DimensionMismatch)?);
-            }
-            let cj = *self.c_hat.get(j).ok_or(Error::DimensionMismatch)?;
-            denom += (atp - cj) * dxp;
-        }
+        let denom = compute_homog_denom(
+            std_lp,
+            pt,
+            &self.p_vec,
+            &self.d_xp,
+            factored_reg_p,
+            factored_reg_d,
+        )?;
         if !denom.is_finite() || denom.total_cmp(&0.0).is_le() {
             self.bump_reg();
             return Ok(None);
@@ -405,8 +406,16 @@ impl StepState {
             btq += b * q;
         }
         let mut ctdx = 0.0_f64;
-        for (&ch, &dxq) in self.c_hat.iter().zip(&self.d_xq) {
-            ctdx += ch * dxq;
+        for ((&kind, &cj), &dxq) in std_lp.kinds.iter().zip(&std_lp.costs).zip(&self.d_xq) {
+            let c_tilde = match kind {
+                VarKind::Boxed { upper, box_idx } => {
+                    let wk = *pt.w.get(box_idx).ok_or(Error::DimensionMismatch)?;
+                    let vk = *pt.v.get(box_idx).ok_or(Error::DimensionMismatch)?;
+                    cj + (vk / wk) * upper
+                }
+                VarKind::Lower | VarKind::Free => cj,
+            };
+            ctdx += c_tilde * dxq;
         }
         let dtau = (r_hat_g - btq + ctdx) / meta.denom;
         if !dtau.is_finite() {

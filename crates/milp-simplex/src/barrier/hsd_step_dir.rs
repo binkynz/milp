@@ -127,8 +127,7 @@ pub(super) fn build_scaling(
     reg_p: f64,
     diag_d: &mut [f64],
     c_hat_out: &mut [f64],
-) -> Result<f64, Error> {
-    let mut boxed_tau_term = 0.0_f64;
+) -> Result<(), Error> {
     for (j, ((&kind, &cj), (&xj, &zj))) in std_lp
         .kinds
         .iter()
@@ -158,7 +157,6 @@ pub(super) fn build_scaling(
                     });
                 }
                 let ratio_u = vk / wk;
-                boxed_tau_term += ratio_u * upper * upper;
                 (zj / xj + ratio_u + reg_p, cj - ratio_u * upper)
             }
             VarKind::Free => (reg_p, cj),
@@ -172,7 +170,7 @@ pub(super) fn build_scaling(
         *diag_d.get_mut(j).ok_or(Error::DimensionMismatch)? = dj;
         *c_hat_out.get_mut(j).ok_or(Error::DimensionMismatch)? = c_hat;
     }
-    Ok(boxed_tau_term)
+    Ok(())
 }
 
 pub(super) fn compute_dx_component(
@@ -191,6 +189,45 @@ pub(super) fn compute_dx_component(
         *dst = dj * (aty - rj);
     }
     Ok(())
+}
+
+/// Computes the cancellation-free positive-definite homogenizing denominator
+/// `kappa/tau + reg_d * ||p||^2 + sum_{non-boxed} (A^T p - c_j) d_xp_j`
+/// plus `sum_{boxed} [(v/w) (u - d_xp_j)^2 + (z/x + reg_p) d_xp_j^2]`.
+pub(super) fn compute_homog_denom(
+    std_lp: &StandardForm,
+    pt: &HsdPoint,
+    p_vec: &[f64],
+    d_xp: &[f64],
+    reg_p: f64,
+    reg_d: f64,
+) -> Result<f64, Error> {
+    let mut denom = pt.kappa / pt.tau;
+    for &pr in p_vec {
+        denom += reg_d * pr * pr;
+    }
+    for (j, (&kind, &dxp)) in std_lp.kinds.iter().zip(d_xp).enumerate() {
+        match kind {
+            VarKind::Boxed { upper, box_idx } => {
+                let xj = *pt.x.get(j).ok_or(Error::DimensionMismatch)?;
+                let zj = *pt.z.get(j).ok_or(Error::DimensionMismatch)?;
+                let wk = *pt.w.get(box_idx).ok_or(Error::DimensionMismatch)?;
+                let vk = *pt.v.get(box_idx).ok_or(Error::DimensionMismatch)?;
+                let diff = upper - dxp;
+                denom += (vk / wk) * diff * diff + (zj / xj + reg_p) * dxp * dxp;
+            }
+            VarKind::Lower | VarKind::Free => {
+                let (rows, coeffs) = std_lp.col(j)?;
+                let mut atp = 0.0_f64;
+                for (&r, &a) in rows.iter().zip(coeffs) {
+                    atp += a * (*p_vec.get(r.index()).ok_or(Error::DimensionMismatch)?);
+                }
+                let cj = *std_lp.costs.get(j).ok_or(Error::DimensionMismatch)?;
+                denom += (atp - cj) * dxp;
+            }
+        }
+    }
+    Ok(denom)
 }
 
 pub(super) fn max_step_lengths(

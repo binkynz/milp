@@ -7,8 +7,8 @@ use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 
 use super::{
-    CrossoverCleanup, CrossoverOutcome, EdgeWeightEngine, PhaseOutcome, SimplexWorkspace,
-    SolveContext, crossover_from_barrier, solve_dual, solve_primal,
+    CrossoverCleanup, CrossoverOutcome, EdgeWeightEngine, EngineState, PhaseOutcome,
+    SimplexWorkspace, SolveContext, crossover_from_barrier, solve_dual, solve_primal,
 };
 use crate::basis::Status;
 use crate::lp::{Model, ScaledLp, Scaling, WorkingView};
@@ -210,4 +210,106 @@ fn crossover_repairs_singular_basis_without_leaving_superbasics() {
     let (phase, obj) = run_crossover_cleanup(&model, &[1.5, 1.5], &[0.0, 0.0]);
     assert_eq!(phase, PhaseOutcome::Optimal);
     assert!((obj - (-6.0)).abs() < 1e-6, "obj={obj}");
+}
+
+#[test]
+fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+
+    // (a) Intermediate refresh_state preserves SuperBasic x = 150.0 on [100, 200].
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = b.add_var(iv(Some(100), Some(200)), 1).expect("x0");
+    let _ = b
+        .add_row_with_entries(iv(Some(0), Some(500)), &[(x0, 1)])
+        .expect("r0");
+    let model = b.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let scaling = Scaling::identity(model.var_count(), model.row_count()).expect("id");
+    let lp = ScaledLp::materialize(view, &scaling).expect("lp");
+    let ctx = SolveContext::new(&lp, view, &policy);
+    let mut state = EngineState::logical(view, &policy).expect("state");
+    state
+        .basis
+        .set_nonbasic_status(Col::new(x0.get()), Status::SuperBasic)
+        .expect("sb");
+    *state.iterate.primal.get_mut(Col::new(x0.get())).expect("p") = 150.0;
+    let mut ws = SimplexWorkspace::new();
+    ws.ensure_dims(1, 2).expect("dims");
+    let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    super::crossover::refresh_state(
+        ctx,
+        &mut state,
+        &mut ws,
+        crate::basis::RepairMode::EjectToSuperBasic,
+        &mut ctrl,
+    )
+    .expect("refresh");
+    assert!(
+        (state
+            .iterate
+            .primal
+            .get(Col::new(x0.get()))
+            .copied()
+            .expect("x")
+            - 150.0)
+            .abs()
+            < 1e-12
+    );
+
+    // (b) Free variable starting at 0.0 enters basis during primal_push without stalling.
+    let mut bf = Model::builder().with_sense(ObjSense::Minimize);
+    let xf = bf.add_var(iv(None, None), 1).expect("xf");
+    let _ = bf
+        .add_row_with_entries(iv(Some(-5), Some(5)), &[(xf, 1)])
+        .expect("r0");
+    let mfree = bf.build().expect("mfree");
+    let vfree = WorkingView::from_model(&mfree);
+    let free_scaling = Scaling::identity(mfree.var_count(), mfree.row_count()).expect("id");
+    let lp_free = ScaledLp::materialize(vfree, &free_scaling).expect("lp");
+    let ctx_free = SolveContext::new(&lp_free, vfree, &policy);
+    let mut free_state = EngineState::logical(vfree, &policy).expect("st");
+    free_state
+        .basis
+        .set_nonbasic_status(Col::new(xf.get()), Status::SuperBasic)
+        .expect("sb");
+    *free_state
+        .iterate
+        .primal
+        .get_mut(Col::new(xf.get()))
+        .expect("p") = 0.0;
+    let mut ws_free = SimplexWorkspace::new();
+    ws_free.ensure_dims(1, 2).expect("dims");
+    free_state
+        .basis
+        .refactorize_with(&lp_free, &policy, &mut ws_free.lu, &mut ctrl)
+        .expect("lu");
+    free_state
+        .iterate
+        .recompute_primal(
+            &lp_free,
+            &free_state.basis,
+            &mut ws_free,
+            &policy,
+            &mut ctrl,
+        )
+        .expect("primal");
+    free_state
+        .iterate
+        .recompute_duals(
+            &lp_free,
+            &free_state.basis,
+            &mut ws_free,
+            &policy,
+            &mut ctrl,
+        )
+        .expect("duals");
+    let stop =
+        super::crossover_push::primal_push(ctx_free, &mut free_state, &mut ws_free, &mut ctrl)
+            .expect("push");
+    assert!(stop.is_none());
+    assert!(
+        free_state.basis.partition().is_basic(Col::new(xf.get())),
+        "free variable at 0.0 must pivot into basis"
+    );
 }

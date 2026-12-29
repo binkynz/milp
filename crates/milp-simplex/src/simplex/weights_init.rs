@@ -110,6 +110,7 @@ impl EdgeWeightEngine<Col> {
         policy: &Policy,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
+        self.initialized = false;
         let partition = basis.partition();
         let var_count = lp.var_count();
         let row_count = lp.row_count();

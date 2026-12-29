@@ -114,7 +114,8 @@ impl DenseTrailingLu {
         Ok(())
     }
 
-    /// Runs in-place partial-pivoting LU and appends the resulting factors to `sink`.
+    /// Runs in-place partial-pivoting LU (with column pivoting fallback when a column lacks an
+    /// admissible pivot) and appends the resulting factors to `sink`.
     ///
     /// Returns `Ok(Some(info))` when a trailing block is rank-deficient.
     pub(super) fn factorize_and_emit(
@@ -126,13 +127,10 @@ impl DenseTrailingLu {
     ) -> Result<Option<SingularInfo>, Error> {
         let side = self.row_ids.len();
         for p in 0..side {
-            let best_r = self.select_pivot_row(p, side)?;
-            if best_r != p {
-                self.swap_rows(p, best_r, side)?;
-            }
-            let piv_val = self
+            let mut best_r = self.select_pivot_row(p, side)?;
+            let mut piv_val = self
                 .data
-                .get(p.saturating_mul(side).saturating_add(p))
+                .get(best_r.saturating_mul(side).saturating_add(p))
                 .copied()
                 .ok_or(Error::DimensionMismatch)?;
             if !piv_val.is_finite() {
@@ -141,19 +139,31 @@ impl DenseTrailingLu {
                 });
             }
             if piv_val.abs().total_cmp(&limits.pivot_tol).is_lt() {
-                return Ok(Some(SingularInfo {
-                    rank: base_step.saturating_add(p),
-                    missing_rows: self
-                        .row_ids
-                        .get(p..)
-                        .ok_or(Error::DimensionMismatch)?
-                        .to_vec(),
-                    singular_cols: self
-                        .col_ids
-                        .get(p..)
-                        .ok_or(Error::DimensionMismatch)?
-                        .to_vec(),
-                }));
+                let Some((alt_r, alt_c, alt_val)) =
+                    self.select_trailing_pivot(p, side, limits.pivot_tol)?
+                else {
+                    return Ok(Some(SingularInfo {
+                        rank: base_step.saturating_add(p),
+                        missing_rows: self
+                            .row_ids
+                            .get(p..)
+                            .ok_or(Error::DimensionMismatch)?
+                            .to_vec(),
+                        singular_cols: self
+                            .col_ids
+                            .get(p..)
+                            .ok_or(Error::DimensionMismatch)?
+                            .to_vec(),
+                    }));
+                };
+                if alt_c != p {
+                    self.swap_cols(p, alt_c, side);
+                }
+                best_r = alt_r;
+                piv_val = alt_val;
+            }
+            if best_r != p {
+                self.swap_rows(p, best_r, side)?;
             }
             let inv_piv = 1.0 / piv_val;
             if !inv_piv.is_finite() {
@@ -166,6 +176,47 @@ impl DenseTrailingLu {
 
         self.emit_factors(base_step, limits.zero_tol, sink)?;
         Ok(None)
+    }
+
+    fn select_trailing_pivot(
+        &self,
+        start: usize,
+        side: usize,
+        pivot_tol: f64,
+    ) -> Result<Option<(usize, usize, f64)>, Error> {
+        let mut best: Option<(usize, usize, f64, f64, LpRow, Position)> = None;
+        for (r, row_slice) in self.data.chunks_exact(side).enumerate().skip(start) {
+            let row_id = *self.row_ids.get(r).ok_or(Error::DimensionMismatch)?;
+            for (c, &val) in row_slice.iter().enumerate().skip(start.saturating_add(1)) {
+                if !val.is_finite() {
+                    return Err(Error::NumericalFailure {
+                        stage: Stage::Factorization,
+                    });
+                }
+                let mag = val.abs();
+                if mag.total_cmp(&pivot_tol).is_lt() {
+                    continue;
+                }
+                let col_id = *self.col_ids.get(c).ok_or(Error::DimensionMismatch)?;
+                let better = best.is_none_or(|(_, _, _, best_mag, best_r, best_c)| {
+                    mag.total_cmp(&best_mag)
+                        .then_with(|| best_r.cmp(&row_id))
+                        .then_with(|| best_c.cmp(&col_id))
+                        .is_gt()
+                });
+                if better {
+                    best = Some((r, c, val, mag, row_id, col_id));
+                }
+            }
+        }
+        Ok(best.map(|(r, c, val, _, _, _)| (r, c, val)))
+    }
+
+    fn swap_cols(&mut self, col_a: usize, col_b: usize, side: usize) {
+        self.col_ids.swap(col_a, col_b);
+        for row_slice in self.data.chunks_exact_mut(side) {
+            row_slice.swap(col_a, col_b);
+        }
     }
 
     fn select_pivot_row(&self, col: usize, side: usize) -> Result<usize, Error> {
@@ -219,6 +270,9 @@ impl DenseTrailingLu {
         let piv_tail = upper_part
             .get(p.saturating_mul(side).saturating_add(next_row)..)
             .ok_or(Error::DimensionMismatch)?;
+        let row_scale = piv_tail
+            .iter()
+            .fold(1.0_f64, |acc, &v| milp_core::util::f64_max(acc, v.abs()));
 
         for row_slice in lower_part.chunks_exact_mut(side) {
             let mult_slot = row_slice.get_mut(p).ok_or(Error::DimensionMismatch)?;
@@ -228,7 +282,7 @@ impl DenseTrailingLu {
                     stage: Stage::Factorization,
                 });
             }
-            if mult.abs().total_cmp(&limits.zero_tol).is_le() {
+            if (mult.abs() * row_scale).total_cmp(&limits.zero_tol).is_le() {
                 *mult_slot = 0.0;
                 continue;
             }
@@ -293,7 +347,7 @@ impl DenseTrailingLu {
             self.emit_lower.clear();
             for (r, sub_row) in self.data.chunks_exact(side).enumerate().skip(next_idx) {
                 let mult = *sub_row.get(p).ok_or(Error::DimensionMismatch)?;
-                if mult.abs().total_cmp(&zero_tol).is_gt() {
+                if mult != 0.0 {
                     let row_id = *self.row_ids.get(r).ok_or(Error::DimensionMismatch)?;
                     self.emit_lower.push((row_id, mult));
                 }

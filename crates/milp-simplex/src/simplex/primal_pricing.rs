@@ -3,7 +3,7 @@
 
 use milp_core::domain::BoundSide;
 use milp_core::index::{BitSet, IndexVec};
-use milp_core::util::f64_max;
+use milp_core::util::{f64_max, f64_min};
 
 use super::overlay::PerturbOverlay;
 use super::pricing::effective_dual_tol;
@@ -13,7 +13,7 @@ use super::schedule::PricingRule;
 use super::weights::EdgeWeightEngine;
 use super::{ColumnView, EngineState, SimplexWorkspace};
 use crate::lp::ScaledLp;
-use crate::types::{Col, ColumnKind, Error, LpCol, Position, Stage, classify_col};
+use crate::types::{Col, ColumnKind, Error, LpCol, Policy, Position, Stage, classify_col};
 
 const HARRIS_SLACK_FRACTION: f64 = 0.5;
 
@@ -188,6 +188,9 @@ pub(super) fn entering_travel(
 }
 
 /// Populates `ws.ratio` with primal breakpoints along `ws.alpha` for `entering`.
+///
+/// Returns `true` when at least one sub-`pivot_tol` entry above `zero_tol` blocks the entering
+/// direction before `travel` (meaning omitting it could hide a finite blocking bound).
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit inputs keep primal ratio collection allocation-free"
@@ -197,17 +200,22 @@ pub(super) fn collect_primal_breakpoints(
     overlay: &PerturbOverlay,
     state: &EngineState,
     phase_costs: &IndexVec<Position, f64>,
-    sign: f64,
-    primal_tol: f64,
-    pivot_tol: f64,
+    step_info: (f64, f64),
+    policy: &Policy,
     ws: &mut SimplexWorkspace,
-) -> Result<(), Error> {
+) -> Result<(bool, f64), Error> {
+    let (sign, travel) = step_info;
+    let primal_tol = policy.primal_tol();
+    let pivot_tol = policy.pivot_tol();
+    let zero_tol = policy.zero_tol();
     ws.ratio.clear_primal();
     let slack = primal_tol * HARRIS_SLACK_FRACTION;
+    let mut blocked_by_small = false;
+    let mut min_small_ratio = f64::INFINITY;
     for &pos in ws.alpha.touched() {
         let alpha = ws.alpha.get(pos).ok_or(Error::DimensionMismatch)?;
         let rate = alpha.abs();
-        if rate.total_cmp(&pivot_tol).is_le() {
+        if rate.total_cmp(&zero_tol).is_le() {
             continue;
         }
         let col = state
@@ -238,6 +246,25 @@ pub(super) fn collect_primal_breakpoints(
         } else {
             [None, None]
         };
+        if rate.total_cmp(&pivot_tol).is_le() {
+            for side in sides.into_iter().flatten() {
+                let bound = overlay.effective_endpoint(lp, col, side)?;
+                let gap = (bound - x) * heading;
+                if gap.is_nan() {
+                    return Err(Error::NumericalFailure {
+                        stage: Stage::Solve,
+                    });
+                }
+                if gap.is_finite()
+                    && (travel.is_infinite() || gap.total_cmp(&(travel * rate)).is_le())
+                {
+                    blocked_by_small = true;
+                    min_small_ratio =
+                        f64_min(min_small_ratio, f64_max((gap + primal_tol) / rate, 0.0));
+                }
+            }
+            continue;
+        }
         for side in sides.into_iter().flatten() {
             let bound = overlay.effective_endpoint(lp, col, side)?;
             let gap = (bound - x) * heading;
@@ -259,7 +286,68 @@ pub(super) fn collect_primal_breakpoints(
             });
         }
     }
-    Ok(())
+    Ok((blocked_by_small, min_small_ratio))
+}
+
+/// Result of primal ratio-test selection over `ws.alpha`.
+pub(super) enum PrimalStepChoice {
+    /// Blocking basic variable and relaxed ratio limit.
+    Pivot(PrimalBreakpoint),
+    /// Entering variable hits its own opposite bound first.
+    Flip,
+    /// Unbounded improving direction with no blocking entry above `zero_tol`.
+    Unbounded,
+    /// No admissible pivot above `pivot_tol`, but an entry in `(zero_tol, pivot_tol]` blocks.
+    SmallBlock,
+}
+
+/// Runs breakpoint collection and ratio-test selection for `entering`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps primal driver concise and allocation-free"
+)]
+pub(super) fn choose_primal_step(
+    lp: &ScaledLp,
+    overlay: &PerturbOverlay,
+    state: &EngineState,
+    phase_costs: &IndexVec<Position, f64>,
+    entering: EnteringCol,
+    travel: f64,
+    rule: PricingRule,
+    phase: PrimalPhase,
+    policy: &Policy,
+    ws: &mut SimplexWorkspace,
+) -> Result<PrimalStepChoice, Error> {
+    let (blocked, min_small_ratio) = collect_primal_breakpoints(
+        lp,
+        overlay,
+        state,
+        phase_costs,
+        (entering.sign, travel),
+        policy,
+        ws,
+    )?;
+    let Some((blocking, max_ratio)) = ws.ratio.select_primal(rule, phase, entering.rc.abs()) else {
+        return Ok(if blocked {
+            PrimalStepChoice::SmallBlock
+        } else if travel.is_finite() {
+            PrimalStepChoice::Flip
+        } else {
+            PrimalStepChoice::Unbounded
+        });
+    };
+    let is_flip = travel.is_finite() && travel.total_cmp(&max_ratio).is_le();
+    let chosen_step = if is_flip { travel } else { blocking.exact };
+    if blocked
+        && chosen_step.total_cmp(&0.0).is_gt()
+        && min_small_ratio.total_cmp(&chosen_step).is_lt()
+    {
+        Ok(PrimalStepChoice::SmallBlock)
+    } else if is_flip {
+        Ok(PrimalStepChoice::Flip)
+    } else {
+        Ok(PrimalStepChoice::Pivot(blocking))
+    }
 }
 
 /// Constructs a sparse normalized recession-ray hint in structural space when primal simplex

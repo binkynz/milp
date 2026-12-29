@@ -10,7 +10,8 @@ use crate::basis::{Basis, BasisSnapshot, Partition, Status};
 use crate::lp::{BoundOverlay, Model, ScaledLp, SharedLpCore, WorkingView};
 use crate::simplex::{EdgeWeightEngine, Iterate};
 use crate::types::{
-    Coeff, ColumnKind, CutId, Error, LpRow, Position, classify_col, logical_col, structural_col,
+    Coeff, Col, ColumnKind, CutId, Error, LpRow, Position, classify_col, logical_col,
+    structural_col,
 };
 
 impl Session {
@@ -61,6 +62,7 @@ impl Session {
                 let scaled = ScaledLp::materialize(view, self.active_core.scaling())?;
                 self.active_lp = Arc::new(scaled);
             }
+            sanitize_basis_statuses(&mut self.state.basis, &self.active_lp)?;
             self.dirty = DirtyState::Clean;
         }
         Ok(())
@@ -68,14 +70,14 @@ impl Session {
 
     fn rebuild_active_core(&mut self) -> Result<(), Error> {
         let base = self.core.model();
-        let old_cuts = std::mem::take(&mut self.materialized_cuts);
         let old_snap = self.state.basis.snapshot();
         let old_row_count = self.active_core.model().row_count();
         let var_count = base.var_count();
         let base_rows = base.row_count();
+        let mut next_cuts = Vec::new();
 
-        if self.deltas.cuts.active_count() == 0 {
-            self.active_core = Arc::clone(&self.core);
+        let next_core = if self.deltas.cuts.active_count() == 0 {
+            Arc::clone(&self.core)
         } else {
             let mut builder = Model::builder().with_sense(base.sense());
             builder.set_obj_offset(base.obj_offset().get())?;
@@ -102,11 +104,13 @@ impl Session {
                     .map(|(&c, &v)| (c, v.get()))
                     .collect();
                 let _ = builder.add_row_with_entries(to_i64_interval(cut.bounds())?, &entries)?;
-                self.materialized_cuts.push(cut.id());
+                next_cuts.push(Some(cut.id()));
             }
             let ext_model = builder.build()?;
-            self.active_core = SharedLpCore::new(ext_model, &self.policy)?;
-        }
+            SharedLpCore::new(ext_model, &self.policy)?
+        };
+        let old_cuts = std::mem::replace(&mut self.materialized_cuts, next_cuts);
+        self.active_core = next_core;
 
         let new_rows = self.active_core.model().row_count();
         let new_cols = self.active_core.model().col_count();
@@ -151,6 +155,45 @@ pub(super) fn to_i64_interval(iv: Interval<Coeff>) -> Result<Interval<i64>, Erro
     Interval::new(lo, hi).map_err(|_| Error::InvalidBound("inverted interval"))
 }
 
+pub(super) fn sanitize_partition(partition: &mut Partition, lp: &ScaledLp) -> Result<(), Error> {
+    for (idx, &range) in lp.bounds().as_slice().iter().enumerate() {
+        let col = Col::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+        if let Some(status) = partition.status(col)
+            && status.is_nonbasic()
+        {
+            let next = status.sanitize_nonbasic(range);
+            if next != status {
+                partition.set_nonbasic_status(col, next)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_basis_statuses(basis: &mut Basis, lp: &ScaledLp) -> Result<(), Error> {
+    for (idx, &range) in lp.bounds().as_slice().iter().enumerate() {
+        let col = Col::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+        if let Some(status) = basis.partition().status(col)
+            && status.is_nonbasic()
+        {
+            let next = status.sanitize_nonbasic(range);
+            if next != status {
+                basis.set_nonbasic_status(col, next)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_interval(status: Status, iv: Interval<Coeff>) -> Status {
+    match (status, iv.lower().as_finite(), iv.upper().as_finite()) {
+        (_, Some(lo), Some(hi)) if lo == hi => Status::Fixed,
+        (Status::AtUpper, _, Some(_)) | (_, None, Some(_)) => Status::AtUpper,
+        (_, Some(_), _) => Status::AtLower,
+        (_, None, None) => Status::Free,
+    }
+}
+
 /// Migrates a warm basis partition across appended/deactivated cut rows.
 ///
 /// New cut rows keep their logical slack basic so warm dual re-solve preserves the full base
@@ -161,8 +204,8 @@ fn migrate_partition(
     old_snap: &BasisSnapshot,
     var_count: usize,
     base_rows: usize,
-    old_cuts: &[CutId],
-    new_cuts: &[CutId],
+    old_cuts: &[Option<CutId>],
+    new_cuts: &[Option<CutId>],
 ) -> Result<Partition, Error> {
     let new_rows = new_model.row_count();
     let old_rows = old_snap.row_count();
@@ -179,7 +222,10 @@ fn migrate_partition(
         if let Some(status) = old_snap.col_status().get(col).copied()
             && status.is_nonbasic()
         {
-            part.set_nonbasic_status(col, status)?;
+            let bounds = new_model
+                .var_bounds(lp_col)
+                .ok_or(Error::DimensionMismatch)?;
+            part.set_nonbasic_status(col, sanitize_interval(status, bounds))?;
         }
     }
     for row in new_model.all_row_bounds().keys().take(base_rows) {
@@ -188,11 +234,15 @@ fn migrate_partition(
             && status.is_nonbasic()
             && let Some(pos) = part.position_of(col)
         {
-            free_slots.push((pos, status));
+            let bounds = new_model.row_bounds(row).ok_or(Error::DimensionMismatch)?;
+            free_slots.push((pos, sanitize_interval(status, bounds)));
         }
     }
-    for (offset, &cut_id) in new_cuts.iter().enumerate() {
-        let Some(old_offset) = old_cuts.iter().position(|&id| id == cut_id) else {
+    for (offset, &cut_slot) in new_cuts.iter().enumerate() {
+        let Some(cut_id) = cut_slot else {
+            continue;
+        };
+        let Some(old_offset) = old_cuts.iter().position(|&id| id == Some(cut_id)) else {
             continue;
         };
         let old_row = LpRow::new(
@@ -209,7 +259,10 @@ fn migrate_partition(
             );
             let new_col = logical_col(var_count, new_row)?;
             if let Some(pos) = part.position_of(new_col) {
-                free_slots.push((pos, status));
+                let bounds = new_model
+                    .row_bounds(new_row)
+                    .ok_or(Error::DimensionMismatch)?;
+                free_slots.push((pos, sanitize_interval(status, bounds)));
             }
         }
     }

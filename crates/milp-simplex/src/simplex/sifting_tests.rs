@@ -304,3 +304,96 @@ fn sifting_respects_nested_column_view_mask() {
         "excluded negative-cost column used: obj={obj}"
     );
 }
+
+#[test]
+fn sifting_update_idle_counts_does_not_mark_zero_rc_idle() {
+    let mut b = Model::builder();
+    let x_lo_zero = b.add_var(ge(0), 0).unwrap();
+    let x_lo_pos = b.add_var(ge(0), 10).unwrap();
+    let x_hi_zero = b.add_var(fin(0, 5), 0).unwrap();
+    let x_hi_neg = b.add_var(fin(0, 5), -10).unwrap();
+    let x_fix = b.add_var(fin(2, 2), 0).unwrap();
+    let x_free = b
+        .add_var(
+            Interval::new(Endpoint::Unbounded, Endpoint::Unbounded).unwrap(),
+            0,
+        )
+        .unwrap();
+    let _ = b
+        .add_row_with_entries(
+            le(10),
+            &[
+                (x_lo_zero, 1),
+                (x_lo_pos, 1),
+                (x_hi_zero, 1),
+                (x_hi_neg, 1),
+                (x_fix, 1),
+                (x_free, 1),
+            ],
+        )
+        .unwrap();
+    let model = b.build().unwrap();
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let core = SharedLpCore::new(model.clone(), &policy).unwrap();
+    let view = WorkingView::from_model(core.model());
+    let ctx = SolveContext::new(core.scaled(), view, &policy);
+    let mut state = EngineState::logical(view, &policy).unwrap();
+    state
+        .basis
+        .set_nonbasic_status(
+            crate::types::Col::new(x_hi_zero.get()),
+            crate::basis::Status::AtUpper,
+        )
+        .unwrap();
+    state
+        .basis
+        .set_nonbasic_status(
+            crate::types::Col::new(x_hi_neg.get()),
+            crate::basis::Status::AtUpper,
+        )
+        .unwrap();
+
+    let mut mask = milp_core::index::BitSet::new(u32::try_from(model.col_count()).unwrap());
+    for i in 0..model.var_count() {
+        let _ = mask.insert(crate::types::Col::new(u32::try_from(i).unwrap()));
+    }
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(crate::types::Col::new(x_lo_zero.get()))
+        .unwrap() = 0.0;
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(crate::types::Col::new(x_lo_pos.get()))
+        .unwrap() = 1.0;
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(crate::types::Col::new(x_hi_zero.get()))
+        .unwrap() = 0.0;
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(crate::types::Col::new(x_hi_neg.get()))
+        .unwrap() = -1.0;
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(crate::types::Col::new(x_fix.get()))
+        .unwrap() = 0.0;
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(crate::types::Col::new(x_free.get()))
+        .unwrap() = 0.0;
+
+    let mut idle = milp_core::index::IndexVec::try_constant(model.var_count(), 2_u8).unwrap();
+    super::sifting::update_idle_counts(ctx, &state, &mask, &mut idle).unwrap();
+    assert_eq!(*idle.get(x_lo_zero).unwrap(), 0);
+    assert_eq!(*idle.get(x_lo_pos).unwrap(), 3);
+    assert_eq!(*idle.get(x_hi_zero).unwrap(), 0);
+    assert_eq!(*idle.get(x_hi_neg).unwrap(), 3);
+    assert_eq!(*idle.get(x_fix).unwrap(), 3);
+    assert_eq!(*idle.get(x_free).unwrap(), 0);
+}

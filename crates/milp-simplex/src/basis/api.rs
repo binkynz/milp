@@ -173,6 +173,9 @@ impl Basis {
         }
         let _ = self.require_factor()?;
         validate_pivot_spec(&self.partition, spec)?;
+        if control.is_stopped() {
+            return Err(Error::LimitReached);
+        }
         let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
         let update_res = Self::extract_col_scaled(lp, spec.entering, &mut spike).and_then(|()| {
             let factor = self.factor.as_mut().ok_or(Error::NumericalFailure {
@@ -208,21 +211,20 @@ impl Basis {
                     .partition
                     .swap(spec.leaving, spec.entering, spec.leaving_status)?;
                 self.singular_slots.remove(spec.leaving);
-                if !control.charge_ops(
+                let _ = control.record(
                     CounterFamily::Update,
                     Ops::new(usize_to_u64(spike_nnz.max(1))),
-                ) {
-                    return Err(Error::LimitReached);
-                }
-                Ok(
+                );
+                let outcome =
                     match check_refactor_trigger(self.factor.as_ref(), policy, spec.residual) {
                         Some(reason) => {
                             self.need_refactor = Some(reason);
                             PivotOutcome::NeedsRefactor(reason)
                         }
                         None => PivotOutcome::Applied,
-                    },
-                )
+                    };
+                let _ = control.check_stop();
+                Ok(outcome)
             }
             Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {
                 self.need_refactor = Some(RefactorReason::SingularUpdate);

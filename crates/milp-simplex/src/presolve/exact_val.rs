@@ -104,7 +104,7 @@ impl ExactVal {
                 .map(Self::from_value)
                 .ok_or(Error::ExactOverflow),
             #[cfg(feature = "bigint")]
-            ExactValRepr::Big(r) => Ok(Self(ExactValRepr::Big(-r.clone()))),
+            ExactValRepr::Big(r) => Ok(Self::from_rational(-r.clone())),
         }
     }
 }

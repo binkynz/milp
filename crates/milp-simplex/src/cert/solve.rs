@@ -263,6 +263,24 @@ fn make_linear_options(
 }
 
 #[cfg(feature = "bigint")]
+pub(super) fn charge_bigint_result<T>(
+    res: Result<T, milp_exact::linear::Error>,
+    ops: u64,
+    rem_ops: Option<u64>,
+    control: &mut RunControl<'_>,
+) -> Result<T, Error> {
+    let charged = match (&res, rem_ops) {
+        (Err(milp_exact::linear::Error::LimitReached), Some(limit)) => ops.max(limit),
+        _ => ops,
+    };
+    let _ = control.record(CounterFamily::Factorisation, Ops::new(charged));
+    if matches!(res, Err(milp_exact::linear::Error::LimitReached)) {
+        let _ = control.check_stop();
+    }
+    res.map_err(map_linear_err)
+}
+
+#[cfg(feature = "bigint")]
 fn solve_single_bigint(
     rows: &[Vec<(usize, i64)>],
     rhs: &[CertValue],
@@ -282,10 +300,8 @@ fn solve_single_bigint(
     let rem_ops = control.remaining_factor_ops();
     let mut ops = 0_u64;
     let mut counter = |delta: u64| ops = ops.saturating_add(delta);
-    let solved = system
-        .solve_scaled(make_linear_options(&mut counter, rem_ops))
-        .map_err(map_linear_err)?;
-    let _ = control.record(CounterFamily::Factorisation, Ops::new(ops));
+    let res = system.solve_scaled(make_linear_options(&mut counter, rem_ops));
+    let solved = charge_bigint_result(res, ops, rem_ops, control)?;
     if control.is_stopped() {
         return Err(Error::LimitReached);
     }
@@ -320,10 +336,8 @@ fn solve_pair_bigint(
     let rem_ops = control.remaining_factor_ops();
     let mut ops = 0_u64;
     let mut counter = |delta: u64| ops = ops.saturating_add(delta);
-    let solved = system
-        .solve_pair(&d_int, make_linear_options(&mut counter, rem_ops))
-        .map_err(map_linear_err)?;
-    let _ = control.record(CounterFamily::Factorisation, Ops::new(ops));
+    let res = system.solve_pair(&d_int, make_linear_options(&mut counter, rem_ops));
+    let solved = charge_bigint_result(res, ops, rem_ops, control)?;
     if control.is_stopped() {
         return Err(Error::LimitReached);
     }

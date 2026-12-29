@@ -172,6 +172,12 @@ impl<'a> RunControl<'a> {
         self
     }
 
+    /// Extra cooperative cancellation token attached via [`RunControl::with_cancel`], if any.
+    #[must_use]
+    pub const fn cancel_token(&self) -> Option<&'a CancelToken> {
+        self.cancel
+    }
+
     /// Underlying deterministic clock.
     #[must_use]
     pub const fn clock(&self) -> &DetClock {
@@ -302,6 +308,10 @@ impl<'a> RunControl<'a> {
     /// ceiling, or `None` when unbounded.
     #[must_use]
     pub fn remaining_factor_ops(&self) -> Option<u64> {
+        let rate = u64::from(self.clock.weights().rate(CounterFamily::Factorisation));
+        if rate == 0 {
+            return None;
+        }
         let now = self.clock.now();
         let mut rem = self
             .limits
@@ -309,18 +319,19 @@ impl<'a> RunControl<'a> {
             .tighten(self.limits.stop_deadline)
             .remaining(now)
             .map(Work::get);
+        if let Some(frame_budget) = self.clock.stack().current_budget_remaining() {
+            let b_rem = frame_budget.get();
+            rem = Some(rem.map_or(b_rem, |cur| cur.min(b_rem)));
+        }
+        if let Some(frame_stop) = self.clock.stack().current_stop_deadline() {
+            let s_rem = frame_stop.saturating_since(now).get();
+            rem = Some(rem.map_or(s_rem, |cur| cur.min(s_rem)));
+        }
         if let Some(cap) = self.ceiling {
             let c_rem = cap.load(Ordering::Acquire).saturating_sub(now.get());
             rem = Some(rem.map_or(c_rem, |cur| cur.min(c_rem)));
         }
-        let rate = u64::from(self.clock.weights().rate(CounterFamily::Factorisation));
-        rem.map(|w| {
-            if rate == 0 {
-                u64::MAX
-            } else {
-                w.div_ceil(rate)
-            }
-        })
+        rem.map(|w| w.div_ceil(rate))
     }
 
     /// Consumes the controller and returns accumulated [`Tallies`].

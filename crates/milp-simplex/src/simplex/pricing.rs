@@ -208,10 +208,18 @@ pub(super) fn range_width(range: ScaledRange) -> Option<f64> {
     }
 }
 
-/// Converts a minimization-oriented scaled objective to unscaled model space including offset.
+/// Converts a scaled Lagrangian lower bound to a conservative unscaled lower bound, subtracting
+/// a rounding margin covering both `min_obj_offset` conversion and addition.
 #[must_use]
-pub(super) fn unscale_min_objective(scaled_obj: f64, cost_exp: i8, min_obj_offset: i64) -> f64 {
-    mul_pow2(scaled_obj, -i32::from(cost_exp)) + i64_to_f64(min_obj_offset)
+pub(super) fn unscale_safe_min_lower_bound(
+    lb: f64,
+    cost_exp: i8,
+    min_obj_offset: i64,
+) -> Option<f64> {
+    let scaled = mul_pow2(lb, -i32::from(cost_exp));
+    let offset = i64_to_f64(min_obj_offset);
+    let safe = (scaled + offset) - BOUND_ROUNDOFF * (offset.abs() + scaled.abs());
+    safe.is_finite().then_some(safe)
 }
 
 /// Reads one endpoint of `range` (`±inf` if unbounded).

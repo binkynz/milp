@@ -380,12 +380,17 @@ fn handle_empty_rows(
             .get_mut(col)
             .ok_or(Error::DimensionMismatch)? = cost;
     }
-    let unscaled = pricing::unscale_min_objective(
-        state.iterate.primal_objective(ctx.lp),
-        ctx.cost_exp,
-        ctx.view.min_obj_offset().get(),
-    );
-    if control.check_min_cutoff(unscaled).is_err() {
+    if matches!(ctx.col_view, ColumnView::All)
+        && control.limits().cutoff().is_some()
+        && let Some(lb) = state.iterate.safe_dual_lower_bound(
+            ctx.lp,
+            state.basis.partition(),
+            ctx.policy.dual_tol(),
+        )
+        && let Some(unscaled) =
+            pricing::unscale_safe_min_lower_bound(lb, ctx.cost_exp, ctx.view.min_obj_offset().get())
+        && control.check_min_cutoff(unscaled).is_err()
+    {
         return Ok(PhaseOutcome::Stopped(
             control.stop_reason().unwrap_or(StopKind::Cutoff),
         ));

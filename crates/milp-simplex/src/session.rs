@@ -58,7 +58,7 @@ pub struct Session {
     active_core: Arc<SharedLpCore>,
     active_lp: Arc<ScaledLp>,
     deltas: LpDeltas,
-    materialized_cuts: Vec<CutId>,
+    materialized_cuts: Vec<Option<CutId>>,
     state: EngineState,
     dual_weights: EdgeWeightEngine<Position>,
     primal_weights: EdgeWeightEngine<Col>,
@@ -231,10 +231,12 @@ impl Session {
     pub fn compact_rows(&mut self) -> Vec<(CutId, CutId)> {
         let remap = self.deltas.cuts.compact();
         for slot in &mut self.materialized_cuts {
-            if let Ok(idx) = remap.binary_search_by_key(slot, |&(old, _)| old)
-                && let Some(&(_, next)) = remap.get(idx)
-            {
-                *slot = next;
+            if let Some(id) = *slot {
+                *slot = remap
+                    .binary_search_by_key(&id, |&(old, _)| old)
+                    .ok()
+                    .and_then(|idx| remap.get(idx))
+                    .map(|&(_, next)| next);
             }
         }
         remap
@@ -257,7 +259,8 @@ impl Session {
         {
             return Err(Error::DimensionMismatch);
         }
-        let partition = crate::basis::Partition::from_snapshot(snapshot)?;
+        let mut partition = crate::basis::Partition::from_snapshot(snapshot)?;
+        overlay::sanitize_partition(&mut partition, &self.active_lp)?;
         let mut next_iterate = self.state.iterate.clone();
         next_iterate.sync_all_nonbasic(&self.active_lp, &partition)?;
         self.state.basis = crate::basis::Basis::from_partition(partition, &self.policy);

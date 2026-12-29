@@ -1814,3 +1814,252 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
     );
     assert_eq!(exact_sol.touched_count(), 1);
 }
+
+#[test]
+fn dense_trailing_lu_pivots_columns_past_dependent_column_before_logical() {
+    // 10x10 dense block (>= 25% dense, in 8..=64) where slot 0 and slot 1 are identical
+    // dependent columns, and a full-rank logical column sits at slot 9 (after the dependent col).
+    let dim = 10_usize;
+    let mut b = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(50)).expect("iv");
+    let vars: Vec<LpCol> = (0..9).map(|_| b.add_var(iv, 1).expect("v")).collect();
+    for r in 0..dim {
+        let mut entries = Vec::new();
+        for (c, &var) in vars.iter().enumerate() {
+            let val = if c == 0 || c == 1 {
+                i64::try_from((r % 3) + 1).expect("small")
+            } else if r == c || (r + c) % 2 == 0 {
+                i64::try_from(((r * 3 + c) % 5) + 1).expect("small")
+            } else {
+                0
+            };
+            if val != 0 {
+                entries.push((var, val));
+            }
+        }
+        let _ = b.add_row_with_entries(iv, &entries).expect("row");
+    }
+    let model = b.build().expect("model");
+    let lp = scaled_from_model(&model);
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new();
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut lu_work = LuWork::default();
+
+    // Put vars 0..9 in slots 0..9, leaving logical row 9 in slot 9.
+    let mut basis = Basis::logical(9, dim, &policy).expect("basis");
+    for i in 0..9_u32 {
+        let _ = basis
+            .partition_mut()
+            .swap(Position::new(i), Col::new(i), Status::AtLower)
+            .expect("swap");
+    }
+    let report = basis
+        .refactorize_or_repair(
+            &lp,
+            view,
+            &policy,
+            RepairMode::RestingBound,
+            &mut lu_work,
+            &mut control,
+        )
+        .expect("repair");
+    assert!(!report.is_intact());
+    assert!(
+        report
+            .repaired_slots
+            .iter()
+            .all(|&(_, ejected, _)| ejected != logical_col(9, LpRow::new(9)).expect("l9")),
+        "full-rank logical column must not be marked singular: {:?}",
+        report.repaired_slots
+    );
+    basis.partition().validate().expect("valid");
+    basis
+        .refactorize_with(&lp, &policy, &mut lu_work, &mut control)
+        .expect("repaired basis is full rank");
+
+    // Direct DenseTrailingLu test: 10x10 matrix with zeroed col 0 and full-rank col 9.
+    let mut dense = vec![vec![1.0_f64; dim]; dim];
+    for (r, row) in dense.iter_mut().enumerate() {
+        if let Some(first) = row.first_mut() {
+            *first = 0.0;
+        }
+        for (c, cell) in row.iter_mut().enumerate().skip(1) {
+            *cell = if r == c { 10.0 } else { 2.0 };
+        }
+    }
+    load_dense_basis(dim, &dense, &mut lu_work);
+    let FactorResult::Singular(info) =
+        factorize_basis(dim, &policy, policy.markowitz_tol(), &mut lu_work).expect("factor")
+    else {
+        panic!("expected singular");
+    };
+    assert_eq!(info.rank, dim - 1);
+    assert_eq!(info.singular_cols, vec![Position::new(0)]);
+}
+
+#[test]
+fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
+    // B = [[1e6, 1e9], [1e-7, 0]]: mult = 1e-13 <= zero_tol (1e-12), but mult * 1e9 = 1e-4.
+    let b_mat = vec![vec![1e6, 1e9], vec![1e-7, 0.0]];
+    let policy = Policy::new();
+    let mut work = LuWork::default();
+    load_dense_basis(2, &b_mat, &mut work);
+    let FactorResult::Factored(factor) =
+        factorize_basis(2, &policy, policy.markowitz_tol(), &mut work).expect("lu")
+    else {
+        panic!("expected full-rank factorization on B");
+    };
+
+    // Solve B x = [1e9, 1e-4] -> exact x = [1000.0, 0.0].
+    let mut rhs = Scattered::new(2);
+    rhs.set(LpRow::new(0), 1e9).expect("r0");
+    rhs.set(LpRow::new(1), 1e-4).expect("r1");
+    let mut sol = Scattered::new(2);
+    let mut scratch = SolveScratch::new();
+    super::solve::ftran_sparse(&factor, &rhs, &mut sol, policy.zero_tol(), &mut scratch)
+        .expect("ftran");
+    let x0 = sol.get(Position::new(0)).unwrap_or(0.0);
+    let x1 = sol.get(Position::new(1)).unwrap_or(0.0);
+    assert!((x0 - 1000.0).abs() < 1e-6, "x0={x0}");
+    assert!(x1.abs() < 1e-9, "x1={x1}");
+
+    // Solve B x = [1.0, 2.0] -> exact x = [2e7, -2e4 + 1e-9].
+    let mut rhs2 = Scattered::new(2);
+    rhs2.set(LpRow::new(0), 1.0).expect("r0");
+    rhs2.set(LpRow::new(1), 2.0).expect("r1");
+    let mut sol2 = Scattered::new(2);
+    super::solve::ftran_sparse(&factor, &rhs2, &mut sol2, policy.zero_tol(), &mut scratch)
+        .expect("ftran2");
+    let y0 = sol2.get(Position::new(0)).unwrap_or(0.0);
+    let y1 = sol2.get(Position::new(1)).unwrap_or(0.0);
+    assert!((1e6 * y0 + 1e9 * y1 - 1.0).abs() < 1e-3);
+    assert!((1e-7 * y0 - 2.0).abs() < 1e-10);
+
+    // Also verify DenseTrailingLu retains mult = 1e-13 and computes U[1,1] = -1e-4.
+    let mut active = Active::default();
+    let mut load = LoadScratch::default();
+    active
+        .load_from_columns(2, work.basis_cols(), policy.zero_tol(), &mut load)
+        .expect("load");
+    let mut dense = DenseTrailingLu::default();
+    dense
+        .load_from_active(&active, &mut load.col_map)
+        .expect("dense load");
+    let mut raw_l = super::lu_build::RawLines::default();
+    let mut raw_u = super::lu_build::RawLines::default();
+    raw_l.reset(2, 4);
+    raw_u.reset(2, 4);
+    let mut pivots = Vec::new();
+    let mut rec = |step, r, c, v| {
+        pivots.push((step, r, c, v));
+        Ok(())
+    };
+    let mut max_seen = 1e9;
+    let sing = dense
+        .factorize_and_emit(
+            0,
+            super::dense::DenseLimits {
+                pivot_tol: policy.pivot_tol(),
+                zero_tol: policy.zero_tol(),
+                max_initial: 1e9,
+                growth_limit: policy.growth_limit(),
+            },
+            &mut max_seen,
+            super::dense::DenseSink {
+                raw_lower: &mut raw_l,
+                raw_upper: &mut raw_u,
+                record_pivot: &mut rec,
+            },
+        )
+        .expect("dense emit");
+    assert!(sing.is_none());
+    assert!(
+        (pivots.get(1).expect("p1").3 - (-1e-4)).abs() < 1e-12,
+        "piv={pivots:?}"
+    );
+    let (_, l_vals) = raw_l.line(0).expect("l0");
+    assert_eq!(l_vals.len(), 1);
+    assert!((l_vals.first().copied().expect("l00") - 1e-13).abs() < 1e-24);
+
+    // Verify Forrest-Tomlin retains mult = 1e-13 when replacing row 1 of B.
+    let mut ft_factor = (*factor).clone();
+    let mut spike = Scattered::new(2);
+    spike.set(LpRow::new(0), 1e9).expect("s0");
+    spike.set(LpRow::new(1), 1.0).expect("s1");
+    super::eta::push_update(
+        &mut ft_factor,
+        Position::new(1),
+        &spike,
+        policy.pivot_tol(),
+        policy.zero_tol(),
+        &mut scratch,
+    )
+    .expect("ft update");
+    let mut ft_sol = Scattered::new(2);
+    super::solve::ftran_sparse(
+        &ft_factor,
+        &rhs,
+        &mut ft_sol,
+        policy.zero_tol(),
+        &mut scratch,
+    )
+    .expect("ft ftran");
+    let fx0 = ft_sol.get(Position::new(0)).unwrap_or(0.0);
+    let fx1 = ft_sol.get(Position::new(1)).unwrap_or(0.0);
+    assert!((1e6 * fx0 + 1e9 * fx1 - 1e9).abs() < 1e-3);
+    assert!((1e-7 * fx0 + fx1 - 1e-4).abs() < 1e-12);
+
+    // Verify FT retains sub-zero_tol entry val = 5e-13 when divided by U[0,0] ≈ 2e-9 (mult ≈ 2.5e-4).
+    // Factorize with a tighter zero_tol so 5e-13 enters U (simulating prior FT fill/cancellation),
+    // then update with policy.zero_tol() = 1e-12 so eliminate_leaving_row sees |val| <= zero_tol.
+    let b_tiny = vec![vec![2e-9, 1.0], vec![5e-13, 1.0]];
+    load_dense_basis(2, &b_tiny, &mut work);
+    let tight_zero_pol = policy.with_zero_tol(1e-15).expect("tight zero_tol");
+    let FactorResult::Factored(tiny_factor) = factorize_basis(
+        2,
+        &tight_zero_pol,
+        tight_zero_pol.markowitz_tol(),
+        &mut work,
+    )
+    .expect("tiny lu") else {
+        panic!("expected full-rank factorization on tiny B");
+    };
+    let mut ft_tiny = (*tiny_factor).clone();
+    let mut tiny_spike = Scattered::new(2);
+    tiny_spike.set(LpRow::new(0), 2.0).expect("ts0");
+    tiny_spike.set(LpRow::new(1), 1.0).expect("ts1");
+    super::eta::push_update(
+        &mut ft_tiny,
+        Position::new(1),
+        &tiny_spike,
+        policy.pivot_tol(),
+        policy.zero_tol(),
+        &mut scratch,
+    )
+    .expect("tiny ft update");
+    let mut tiny_rhs = Scattered::new(2);
+    tiny_rhs.set(LpRow::new(0), 1.0).expect("tr0");
+    tiny_rhs.set(LpRow::new(1), 0.0).expect("tr1");
+    let mut tiny_sol = Scattered::new(2);
+    super::solve::ftran_sparse(
+        &ft_tiny,
+        &tiny_rhs,
+        &mut tiny_sol,
+        policy.zero_tol(),
+        &mut scratch,
+    )
+    .expect("tiny ft ftran");
+    let tx0 = tiny_sol.get(Position::new(0)).unwrap_or(0.0);
+    let tx1 = tiny_sol.get(Position::new(1)).unwrap_or(0.0);
+    // Updated B_new = [[2e-9, 2.0], [5e-13, 1.0]]; check both residuals and nonzero tx1.
+    assert!(
+        (2e-9 * tx0 + 2.0 * tx1 - 1.0).abs() < 1e-9,
+        "r0 residual failed: tx0={tx0}, tx1={tx1}"
+    );
+    assert!(
+        tx1.abs() > 1e-5 && (5e-13 * tx0 + tx1).abs() < 1e-9,
+        "sub-zero_tol multiplier dropped: tx0={tx0}, tx1={tx1}"
+    );
+}

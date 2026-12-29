@@ -1185,3 +1185,193 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
         .expect("bad factor");
     assert!(matches!(bad_status, FactorStatus::Singular));
 }
+
+#[test]
+fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
+    // 1-var 1-row boxed LP: x = 1, 0 <= x <= 2, c = 0.
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), Some(2)), 0).expect("x");
+    let _ = b
+        .add_row_with_entries(iv(Some(1), Some(1)), &[(x, 1)])
+        .expect("eq");
+    let model = b.build().expect("model");
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let lp = build_scaled(&model, &policy);
+    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+        StandardResult::Ready(s) => s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    };
+
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let symbolic = SymbolicFactor::build(&std_lp, &mut ctrl).expect("symbolic");
+    let mut numeric = NumericFactor::new(&symbolic);
+    let mut chol_work = CholeskyWork::new(&symbolic);
+    let mut pt = super::hsd_space::HsdPoint {
+        x: vec![0.5],
+        w: vec![1.5],
+        y: vec![0.0],
+        z: vec![1.0],
+        v: vec![1.0],
+        tau: 1.0,
+        kappa: 1.0,
+    };
+    let mut res = super::hsd_space::HsdResiduals::new(&std_lp);
+    res.evaluate(&std_lp, &pt).expect("res");
+
+    let mut step = super::hsd_step::StepState::new(&std_lp);
+    let ok = step
+        .compute_and_apply(
+            &std_lp,
+            &symbolic,
+            &mut numeric,
+            &mut chol_work,
+            &mut pt,
+            &res,
+            &mut ctrl,
+        )
+        .expect("step");
+    assert!(ok);
+    let expected_dtau = -2.0 / 11.0;
+    assert!(
+        (step.aff.dtau - expected_dtau).abs() < 1e-8,
+        "aff.dtau={} expected={expected_dtau}",
+        step.aff.dtau
+    );
+
+    // Multi-var boxed LP converges tightly to exact objective.
+    let mut b2 = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = b2.add_var(iv(Some(0), Some(2)), -3).expect("x0");
+    let x1 = b2.add_var(iv(Some(0), Some(3)), -2).expect("x1");
+    let _ = b2
+        .add_row_with_entries(iv(Some(3), Some(3)), &[(x0, 1), (x1, 1)])
+        .expect("eq");
+    let lp2 = build_scaled(
+        &b2.build().expect("m2"),
+        &Policy::new().with_scaling(crate::types::ScalingMode::Off),
+    );
+    let mut ctrl2 = RunControl::new(&mut clock, RunLimits::unbounded());
+    let BarrierOutcome::Converged(sol) =
+        solve_barrier(&lp2, &Policy::new(), &mut ctrl2).expect("s")
+    else {
+        panic!("expected converged on boxed LP");
+    };
+    assert!(sol.primal_residual() < 1e-6);
+    assert!(sol.dual_residual() < 1e-6);
+    assert!(sol.gap_residual() < 1e-6);
+    let mut obj = 0.0_f64;
+    for (col, &cost) in lp2.min_costs().iter() {
+        obj += cost * (*sol.primal().get(col).expect("p"));
+    }
+    assert!((obj - (-8.0)).abs() < 1e-5, "obj={obj}");
+}
+
+#[test]
+fn hsd_applies_split_step_lengths_preserving_positivity() {
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), Some(2)), 0).expect("x");
+    let _ = b
+        .add_row_with_entries(iv(Some(1), Some(1)), &[(x, 1)])
+        .expect("eq");
+    let lp = build_scaled(
+        &b.build().expect("m"),
+        &Policy::new().with_scaling(crate::types::ScalingMode::Off),
+    );
+    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+        StandardResult::Ready(s) => s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    };
+
+    let mut pt = super::hsd_space::HsdPoint {
+        x: vec![0.5],
+        w: vec![1.5],
+        y: vec![0.0],
+        z: vec![1.0],
+        v: vec![1.0],
+        tau: 1.0,
+        kappa: 1.0,
+    };
+    let dir = super::hsd_step_dir::StepDirection {
+        dx: vec![-1.0], // ap_raw = 0.5
+        dw: vec![0.0],
+        dy: vec![0.0],
+        dz: vec![-10.0], // ad_raw = 0.1
+        dv: vec![0.0],
+        dtau: -0.5,
+        dkappa: -0.5,
+    };
+    let (ap, ad) = super::hsd_step_dir::max_step_lengths(&std_lp, &pt, &dir, 0.99);
+    assert!((ap - 0.495).abs() < 1e-12);
+    assert!((ad - 0.099).abs() < 1e-12);
+    super::hsd_step_dir::apply_step(&std_lp, &mut pt, &dir, ap, ad).expect("apply");
+    assert!((pt.x.first().copied().expect("x0") - (0.5 - ap)).abs() < 1e-12);
+    assert!((pt.z.first().copied().expect("z0") - (1.0 - 10.0 * ad)).abs() < 1e-12);
+    assert!(pt.tau > 0.0 && pt.kappa > 0.0);
+    assert!((pt.tau - (1.0 - 0.5 * ap)).abs() < 1e-12);
+    assert!((pt.kappa - (1.0 - 0.5 * ad)).abs() < 1e-12);
+}
+
+#[test]
+fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
+    // Rows 0, 1, 2 share column c0 (giving etree 0 -> 1 -> 2).
+    // Rows 1, 2 share column c1 and rows 0, 2 share column c2.
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let c0 = b.add_var(iv(Some(0), None), 1).expect("c0");
+    let c1 = b.add_var(iv(Some(0), None), 1).expect("c1");
+    let c2 = b.add_var(iv(Some(0), None), 1).expect("c2");
+    let _ = b
+        .add_row_with_entries(iv(Some(1), Some(1)), &[(c0, 1), (c2, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(1), Some(1)), &[(c0, 1), (c1, 1)])
+        .expect("r1");
+    let _ = b
+        .add_row_with_entries(iv(Some(1), Some(1)), &[(c0, 1), (c1, 1), (c2, 1)])
+        .expect("r2");
+    let lp = build_scaled(
+        &b.build().expect("m"),
+        &Policy::new().with_scaling(crate::types::ScalingMode::Off),
+    );
+    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+        StandardResult::Ready(s) => s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    };
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let empty_dense = DenseSplit::empty(u32::try_from(std_lp.col_count()).expect("u32"));
+    let sym = SymbolicFactor::from_ordering(
+        &std_lp,
+        Ordering::identity(std_lp.row_count),
+        empty_dense,
+        &mut ctrl,
+    )
+    .expect("sym");
+    let mut numeric = NumericFactor::new(&sym);
+    let mut work = CholeskyWork::new(&sym);
+
+    // c0 has diag_d = 0.0 (modeling underflowing dj * a_kj == 0.0), while c1, c2 are positive.
+    let diag_d = vec![0.0, 2.0, 3.0];
+    let reg_d = 1e-4;
+    let status = numeric
+        .factorize(&std_lp, &sym, &diag_d, reg_d, 1e-13, &mut work, &mut ctrl)
+        .expect("factor");
+    assert!(matches!(status, FactorStatus::Ok { .. }));
+    for j in 0..sym.dim {
+        assert_eq!(
+            work.next_ptr.get(j).copied(),
+            sym.l_col_ptr.get(j + 1).copied(),
+            "next_ptr desynced at col {j}"
+        );
+    }
+
+    let rhs = vec![1.0, -2.0, 3.0];
+    let mut sol = vec![0.0_f64; sym.dim];
+    numeric
+        .solve(&std_lp, &sym, &rhs, &mut sol, &mut work)
+        .expect("solve");
+    let mut check = vec![0.0_f64; sym.dim];
+    apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
+    for (&a, &r) in check.iter().zip(&rhs) {
+        assert!((a - r).abs() < 1e-10, "a={a} r={r}");
+    }
+}
