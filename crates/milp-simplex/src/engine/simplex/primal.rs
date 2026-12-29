@@ -5,22 +5,19 @@
 //! verifies iterates on a fresh factorization before declaring `Optimal`, `PrimalInfeasible`, or
 //! `DualInfeasible`.
 
-pub(super) mod phase;
-pub(super) mod pricing;
-
 use milp_core::index::{BitSet, IndexVec};
 
-use self::phase::{
+use super::perturb::PerturbOverlay;
+use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
+use super::primal_phase::{
     PrimalPhase, PrimalPivotEnv, apply_bound_perturbation, apply_entering_flip,
     evaluate_phase_and_duals, finish_primal_weights, prepare_primal_pivot, rebuild_primal_factor,
     refresh_phase1_state, restore_nonbasic_bounds,
 };
-use self::pricing::{
+use super::primal_pricing::{
     EnteringCol, PrimalPricingCtx, PrimalStepChoice, PrimalStepCtx, build_unbounded_ray_hint,
     choose_primal_step, entering_travel, refine_reduced_cost, select_entering,
 };
-use super::perturb::PerturbOverlay;
-use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use super::ratio::PrimalBreakpoint;
 use super::schedule::{LoopAction, LoopSchedule, PivotObs, ShiftState};
 use super::weights::{EdgeWeightEngine, WeightPivot};

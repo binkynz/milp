@@ -4,7 +4,7 @@ use milp_core::index::TableKind;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
-use super::space::{HsdPoint, HsdResiduals};
+use super::hsd_space::{HsdPoint, HsdResiduals};
 use crate::engine::barrier::point::BarrierOutcome;
 use crate::engine::barrier::standard::{StandardForm, VarKind};
 use crate::engine::lp::ScaledLp;

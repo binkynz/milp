@@ -6,14 +6,14 @@ use milp_core::sparse::Lines;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
-use super::active::{LoadScratch, SchurLimits};
-use super::{LowerFactor, LuWork, PermPair, UpperCore};
+use super::lu::{LowerFactor, LuWork, PermPair, UpperCore};
+use super::lu_active::{LoadScratch, SchurLimits};
 use crate::engine::basis::peer::PeerMatrix;
 use crate::engine::types::{Error, LpRow, Position, Stage};
 
 /// Reusable compressed-line scratch buffer (`milp_core::sparse::Lines` is immutable once built).
 #[derive(Clone, Debug)]
-pub(in crate::engine::basis) struct RawLines<I> {
+pub(super) struct RawLines<I> {
     starts: Vec<u32>,
     indices: Vec<I>,
     values: Vec<f64>,
@@ -30,7 +30,7 @@ impl<I> Default for RawLines<I> {
 }
 
 impl<I> RawLines<I> {
-    pub(in crate::engine::basis) fn reset(&mut self, line_cap: usize, nnz_cap: usize) {
+    pub(super) fn reset(&mut self, line_cap: usize, nnz_cap: usize) {
         self.starts.clear();
         self.starts.reserve(line_cap.saturating_add(1));
         self.starts.push(0);
@@ -41,7 +41,7 @@ impl<I> RawLines<I> {
     }
 
     #[must_use]
-    pub(in crate::engine::basis) fn line_count(&self) -> u32 {
+    pub(super) fn line_count(&self) -> u32 {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "push_line validates line count <= u32::MAX"
@@ -52,11 +52,11 @@ impl<I> RawLines<I> {
     }
 
     #[must_use]
-    pub(in crate::engine::basis) fn nnz(&self) -> usize {
+    pub(super) fn nnz(&self) -> usize {
         self.indices.len()
     }
 
-    pub(in crate::engine::basis) fn push_line(&mut self, entries: &[(I, f64)]) -> Result<(), Error>
+    pub(super) fn push_line(&mut self, entries: &[(I, f64)]) -> Result<(), Error>
     where
         I: Copy,
     {
@@ -73,7 +73,7 @@ impl<I> RawLines<I> {
     }
 
     #[must_use]
-    pub(in crate::engine::basis) fn line(&self, idx: u32) -> Option<(&[I], &[f64])> {
+    pub(super) fn line(&self, idx: u32) -> Option<(&[I], &[f64])> {
         let i = u32_to_usize(idx);
         let begin = u32_to_usize(*self.starts.get(i)?);
         let end = u32_to_usize(*self.starts.get(i.checked_add(1)?)?);
@@ -82,11 +82,11 @@ impl<I> RawLines<I> {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::engine::basis) struct PivotState {
-    pub(in crate::engine::basis) row_perm: PermPair<LpRow>,
-    pub(in crate::engine::basis) col_perm: PermPair<Position>,
-    pub(in crate::engine::basis) upper_diag: IndexVec<Position, f64>,
-    pub(in crate::engine::basis) upper_diag_inv: IndexVec<Position, f64>,
+pub(super) struct PivotState {
+    pub(super) row_perm: PermPair<LpRow>,
+    pub(super) col_perm: PermPair<Position>,
+    pub(super) upper_diag: IndexVec<Position, f64>,
+    pub(super) upper_diag_inv: IndexVec<Position, f64>,
 }
 
 impl Default for PivotState {
@@ -101,7 +101,7 @@ impl Default for PivotState {
 }
 
 impl PivotState {
-    pub(in crate::engine::basis) fn reset(&mut self, dim: usize) -> Result<(), Error> {
+    pub(super) fn reset(&mut self, dim: usize) -> Result<(), Error> {
         self.row_perm.fwd.clear();
         self.row_perm.inv.clear();
         self.col_perm.fwd.clear();
@@ -125,7 +125,7 @@ impl PivotState {
         Ok(())
     }
 
-    pub(in crate::engine::basis) fn record_pivot(
+    pub(super) fn record_pivot(
         &mut self,
         step: Position,
         piv_row: LpRow,
@@ -169,7 +169,7 @@ impl PivotState {
         Ok(())
     }
 
-    pub(in crate::engine::basis) fn diag_spread(&self) -> f64 {
+    pub(super) fn diag_spread(&self) -> f64 {
         if self.upper_diag.is_empty() {
             return 1.0;
         }
@@ -188,7 +188,7 @@ impl PivotState {
     }
 }
 
-pub(in crate::engine::basis) fn build_lower_factor(
+pub(super) fn build_lower_factor(
     dim_u32: u32,
     row_perm_inv: &IndexVec<LpRow, Position>,
     raw_lower: &RawLines<LpRow>,
@@ -212,7 +212,7 @@ pub(in crate::engine::basis) fn build_lower_factor(
     LowerFactor::from_columns(cols).map_err(Into::into)
 }
 
-pub(in crate::engine::basis) fn build_upper_core(
+pub(super) fn build_upper_core(
     dim: usize,
     pivots: &PivotState,
     raw_upper: &RawLines<Position>,

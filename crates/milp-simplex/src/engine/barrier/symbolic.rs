@@ -6,7 +6,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::usize_to_u64;
 
 use super::cholesky::FACTOR_BLOCK_FLOPS;
-use super::ordering::cost::select_best_ordering;
+use super::order_cost::select_best_ordering;
 use super::ordering::{Adjacency, DenseSplit, Ordering};
 use super::standard::StandardForm;
 use super::supernode::SupernodePattern;

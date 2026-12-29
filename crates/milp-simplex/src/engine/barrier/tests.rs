@@ -11,12 +11,12 @@ use milp_exact::dyadic::mul_pow2;
 use super::cholesky::{
     CholeskySolver, CholeskyWork, FactorCtx, FactorParams, FactorStatus, NumericFactor,
 };
-use super::hsd::space::{HsdPoint, HsdResiduals, apply_normal_op};
-use super::hsd::step::StepState;
-use super::hsd::step_dir::{StepDirection, apply_step, max_step_lengths};
-use super::ordering::amf::compute_amf_ordering;
-use super::ordering::cost::{estimate_ordering_cost, postorder_tree, select_best_ordering};
-use super::ordering::nd::compute_nd_ordering;
+use super::hsd_space::{HsdPoint, HsdResiduals, apply_normal_op};
+use super::hsd_step::StepState;
+use super::hsd_step_dir::{StepDirection, apply_step, max_step_lengths};
+use super::order_amf::compute_amf_ordering;
+use super::order_cost::{estimate_ordering_cost, postorder_tree, select_best_ordering};
+use super::order_nd::compute_nd_ordering;
 use super::ordering::{Adjacency, DenseSplit, Ordering, compute_amd_ordering};
 use super::point::{BarrierOutcome, BarrierPoint};
 use super::solve_barrier;

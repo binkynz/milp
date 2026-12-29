@@ -9,35 +9,33 @@ use milp_core::util::{f64_max, f64_min};
 
 use super::cholesky_smw::{DenseSmw, FactorSlices};
 use super::standard::StandardForm;
-use super::supernode::assemble::{
+use super::supernode::{PanelPivotCfg, RHS_BATCH, factor_panel_ldlt, solve_supernodal_single};
+use super::supernode_assemble::{
     PanelArrays, SupernodeGeom, apply_pending_updates, assemble_panel, clear_row_map,
     link_initial_columns, save_panel_diag, set_row_map, supernode_bounds,
 };
-use super::supernode::{PanelPivotCfg, RHS_BATCH, factor_panel_ldlt, solve_supernodal_single};
 use super::symbolic::SymbolicFactor;
 use crate::engine::types::{Error, FACTOR_CHARGE_FLUSH_FLOPS, RunControl};
-pub(in crate::engine::barrier) use crate::engine::types::{
-    FACTOR_BLOCK_FLOPS, charge_factor_flops,
-};
+pub(super) use crate::engine::types::{FACTOR_BLOCK_FLOPS, charge_factor_flops};
 
 /// Shared immutable standard-form and symbolic-factor context across barrier Cholesky calls.
 #[derive(Clone, Copy)]
-pub(in crate::engine::barrier) struct FactorCtx<'a> {
-    pub(in crate::engine::barrier) std_lp: &'a StandardForm,
-    pub(in crate::engine::barrier) symbolic: &'a SymbolicFactor,
+pub(super) struct FactorCtx<'a> {
+    pub(super) std_lp: &'a StandardForm,
+    pub(super) symbolic: &'a SymbolicFactor,
 }
 
 /// Shared numeric parameters for sparse `LDL^T` and dense SMW factorization.
 #[derive(Clone, Copy)]
-pub(in crate::engine::barrier) struct FactorParams<'a> {
-    pub(in crate::engine::barrier) diag_d: &'a [f64],
-    pub(in crate::engine::barrier) reg_d: f64,
-    pub(in crate::engine::barrier) pivot_floor: f64,
+pub(super) struct FactorParams<'a> {
+    pub(super) diag_d: &'a [f64],
+    pub(super) reg_d: f64,
+    pub(super) pivot_floor: f64,
 }
 
 /// Non-cloneable numeric `LDL^T` solver pairing factor storage with its reusable scratch buffers.
 #[derive(Debug)]
-pub(in crate::engine::barrier) struct CholeskySolver {
+pub(super) struct CholeskySolver {
     numeric: NumericFactor,
     work: CholeskyWork,
 }
@@ -45,7 +43,7 @@ pub(in crate::engine::barrier) struct CholeskySolver {
 impl CholeskySolver {
     /// Allocates numeric storage and scratch buffers matching `symbolic`.
     #[must_use]
-    pub(in crate::engine::barrier) fn new(symbolic: &SymbolicFactor) -> Self {
+    pub(super) fn new(symbolic: &SymbolicFactor) -> Self {
         Self {
             numeric: NumericFactor::new(symbolic),
             work: CholeskyWork::new(symbolic),
@@ -53,7 +51,7 @@ impl CholeskySolver {
     }
 
     /// Factorizes `A_s D_s A_s^T + reg_d I` (and optional dense SMW complement).
-    pub(in crate::engine::barrier) fn factorize(
+    pub(super) fn factorize(
         &mut self,
         ctx: FactorCtx<'_>,
         params: FactorParams<'_>,
@@ -63,7 +61,7 @@ impl CholeskySolver {
     }
 
     /// Solves the factorized normal equations using the paired scratch buffers.
-    pub(in crate::engine::barrier) fn solve(
+    pub(super) fn solve(
         &mut self,
         ctx: FactorCtx<'_>,
         rhs: &[f64],

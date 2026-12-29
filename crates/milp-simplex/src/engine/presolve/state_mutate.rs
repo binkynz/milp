@@ -5,7 +5,7 @@ use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::{IndexVec, TableKind};
 use milp_exact::wide::Wide;
 
-use super::{ColEntry, PresolveState, RowEntry};
+use super::state::{ColEntry, PresolveState, RowEntry};
 use crate::engine::presolve::PresolveTerminal;
 use crate::engine::presolve::activity::term_pair;
 use crate::engine::presolve::basis_map::BasisMap;
@@ -46,7 +46,7 @@ impl PresolveState {
         Ok(())
     }
 
-    pub(in crate::engine::presolve) fn deactivate_row(&mut self, row: LpRow) -> Result<(), Error> {
+    pub(super) fn deactivate_row(&mut self, row: LpRow) -> Result<(), Error> {
         if !self.active_rows.remove(row) {
             return Ok(());
         }
@@ -59,7 +59,7 @@ impl PresolveState {
         Ok(())
     }
 
-    pub(in crate::engine::presolve) fn deactivate_col(&mut self, col: LpCol) -> Result<(), Error> {
+    pub(super) fn deactivate_col(&mut self, col: LpCol) -> Result<(), Error> {
         if !self.active_cols.remove(col) {
             return Ok(());
         }
@@ -76,7 +76,7 @@ impl PresolveState {
         Ok(())
     }
 
-    pub(in crate::engine::presolve) fn can_shift_row(
+    pub(super) fn can_shift_row(
         &self,
         row: LpRow,
         shift: i128,
@@ -96,11 +96,7 @@ impl PresolveState {
         Ok(Interval::new(lo, hi).ok())
     }
 
-    pub(in crate::engine::presolve) fn try_fix_col(
-        &mut self,
-        col: LpCol,
-        value: Coeff,
-    ) -> Result<bool, Error> {
+    pub(super) fn try_fix_col(&mut self, col: LpCol, value: Coeff) -> Result<bool, Error> {
         if !self.active_cols.contains(col) {
             return Ok(false);
         }
@@ -137,7 +133,7 @@ impl PresolveState {
         Ok(true)
     }
 
-    pub(in crate::engine::presolve) fn replace_row(
+    pub(super) fn replace_row(
         &mut self,
         row: LpRow,
         new_bounds: Interval<Coeff>,
@@ -178,9 +174,7 @@ impl PresolveState {
         Ok(())
     }
 
-    pub(in crate::engine::presolve) fn finalize_empty_rows(
-        &mut self,
-    ) -> Result<PresolveTerminal, Error> {
+    pub(super) fn finalize_empty_rows(&mut self) -> Result<PresolveTerminal, Error> {
         let mut unbounded: Option<(LpCol, i64)> = None;
         let mut active_cols = Vec::with_capacity(self.active_col_count);
         for idx in 0..self.orig_var_count {
@@ -232,9 +226,7 @@ impl PresolveState {
         Ok(PresolveTerminal::Solved)
     }
 
-    pub(in crate::engine::presolve) fn into_postsolve_for_terminal(
-        self,
-    ) -> Result<Postsolve, Error> {
+    pub(super) fn into_postsolve_for_terminal(self) -> Result<Postsolve, Error> {
         Ok(Postsolve::new(
             BasisMap::empty(self.orig_var_count, self.orig_row_count)?,
             self.ops,

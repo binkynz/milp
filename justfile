@@ -197,11 +197,11 @@ check-hygiene:
         fail=1
     fi
 
-    # Production-file LOC ratchet (warn > 500, fail > 800 outside temporary allowlist).
+    # Production-file LOC ratchet (warn > 650, fail > 800 outside temporary allowlist).
     if ! python3 - <<'PY'
     import pathlib, re, sys
 
-    warn_limit = 500
+    warn_limit = 650
     hard_limit = 800
     allowlist = set()
 

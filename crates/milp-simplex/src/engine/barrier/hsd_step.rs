@@ -3,8 +3,8 @@
 
 use milp_core::util::{f64_max, f64_min};
 
-use super::space::{HsdPoint, HsdResiduals, assemble_normal_rhs};
-use super::step_dir::{
+use super::hsd_space::{HsdPoint, HsdResiduals, assemble_normal_rhs};
+use super::hsd_step_dir::{
     RefineBuffers, RefineIo, StepDirection, apply_step, build_scaling, compute_dx_component,
     compute_homog_denom, max_step_lengths, projected_mu,
 };
@@ -19,25 +19,25 @@ const FRAC_TO_BOUNDARY: f64 = 0.99;
 
 /// Reusable working memory and adaptive regularization state for Mehrotra steps.
 #[derive(Clone, Debug)]
-pub(in crate::engine::barrier) struct StepState {
-    pub(in crate::engine::barrier) reg_p: f64,
-    pub(in crate::engine::barrier) reg_d: f64,
-    pub(in crate::engine::barrier) diag_d: Vec<f64>,
+pub(super) struct StepState {
+    pub(super) reg_p: f64,
+    pub(super) reg_d: f64,
+    pub(super) diag_d: Vec<f64>,
     /// Dual-eliminated cost term `c - (v / w) * u` for boxed variables.
-    pub(in crate::engine::barrier) c_dual_hat: Vec<f64>,
-    pub(in crate::engine::barrier) p_rhs: Vec<f64>,
-    pub(in crate::engine::barrier) p_vec: Vec<f64>,
-    pub(in crate::engine::barrier) d_xp: Vec<f64>,
-    pub(in crate::engine::barrier) q_rhs: Vec<f64>,
-    pub(in crate::engine::barrier) q_vec: Vec<f64>,
-    pub(in crate::engine::barrier) d_xq: Vec<f64>,
-    pub(in crate::engine::barrier) r_hat_d: Vec<f64>,
-    pub(in crate::engine::barrier) r_xz: Vec<f64>,
-    pub(in crate::engine::barrier) r_wv: Vec<f64>,
-    pub(in crate::engine::barrier) r_p_scaled: Vec<f64>,
-    pub(in crate::engine::barrier) refine: RefineBuffers,
-    pub(in crate::engine::barrier) aff: StepDirection,
-    pub(in crate::engine::barrier) corr: StepDirection,
+    pub(super) c_dual_hat: Vec<f64>,
+    pub(super) p_rhs: Vec<f64>,
+    pub(super) p_vec: Vec<f64>,
+    pub(super) d_xp: Vec<f64>,
+    pub(super) q_rhs: Vec<f64>,
+    pub(super) q_vec: Vec<f64>,
+    pub(super) d_xq: Vec<f64>,
+    pub(super) r_hat_d: Vec<f64>,
+    pub(super) r_xz: Vec<f64>,
+    pub(super) r_wv: Vec<f64>,
+    pub(super) r_p_scaled: Vec<f64>,
+    pub(super) refine: RefineBuffers,
+    pub(super) aff: StepDirection,
+    pub(super) corr: StepDirection,
 }
 
 #[derive(Clone, Copy)]
@@ -63,7 +63,7 @@ struct FactorMeta {
 impl StepState {
     /// Allocates step scratch buffers with conservative initial regularization.
     #[must_use]
-    pub(in crate::engine::barrier) fn new(std_lp: &StandardForm) -> Self {
+    pub(super) fn new(std_lp: &StandardForm) -> Self {
         let n = std_lp.col_count();
         let m = std_lp.row_count;
         let nb = std_lp.boxed_count();
@@ -90,7 +90,7 @@ impl StepState {
 
     /// Computes a full Mehrotra predictor-corrector step and applies split primal/dual step
     /// lengths `(alpha_p, alpha_d)` to `pt`.
-    pub(in crate::engine::barrier) fn compute_and_apply(
+    pub(super) fn compute_and_apply(
         &mut self,
         ctx: FactorCtx<'_>,
         solver: &mut CholeskySolver,

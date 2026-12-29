@@ -3,24 +3,24 @@
 
 use milp_core::util::usize_to_u64;
 
-use super::{SrcPanelView, SupernodePattern, UpdateScratch, apply_supernode_update};
+use super::supernode::{SrcPanelView, SupernodePattern, UpdateScratch, apply_supernode_update};
 use crate::engine::barrier::cholesky::{CholeskyWork, charge_factor_flops};
 use crate::engine::barrier::symbolic::SymbolicFactor;
 use crate::engine::types::{Error, FACTOR_CHARGE_FLUSH_FLOPS, RunControl};
 
 /// Named geometry descriptor for one supernode column-major dense panel.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::engine::barrier) struct SupernodeGeom {
-    pub(in crate::engine::barrier) sup: usize,
-    pub(in crate::engine::barrier) c0: usize,
-    pub(in crate::engine::barrier) c1: usize,
-    pub(in crate::engine::barrier) w: usize,
-    pub(in crate::engine::barrier) ld: usize,
-    pub(in crate::engine::barrier) p0: usize,
-    pub(in crate::engine::barrier) p1: usize,
+pub(super) struct SupernodeGeom {
+    pub(super) sup: usize,
+    pub(super) c0: usize,
+    pub(super) c1: usize,
+    pub(super) w: usize,
+    pub(super) ld: usize,
+    pub(super) p0: usize,
+    pub(super) p1: usize,
 }
 
-pub(in crate::engine::barrier) fn supernode_bounds(
+pub(super) fn supernode_bounds(
     sup: &SupernodePattern,
     s: usize,
 ) -> Result<(SupernodeGeom, usize, usize), Error> {
@@ -47,7 +47,7 @@ pub(in crate::engine::barrier) fn supernode_bounds(
     ))
 }
 
-pub(in crate::engine::barrier) fn link_initial_columns(
+pub(super) fn link_initial_columns(
     symbolic: &SymbolicFactor,
     work: &mut CholeskyWork,
 ) -> Result<(), Error> {
@@ -81,7 +81,7 @@ pub(in crate::engine::barrier) fn link_initial_columns(
     clippy::indexing_slicing,
     reason = "row_map sized to dim and supernode columns/rows validated at symbolic build"
 )]
-pub(in crate::engine::barrier) fn set_row_map(
+pub(super) fn set_row_map(
     row_map: &mut [usize],
     c0: usize,
     w: usize,
@@ -104,12 +104,7 @@ pub(in crate::engine::barrier) fn set_row_map(
     clippy::indexing_slicing,
     reason = "caller validated row_map bounds via set_row_map"
 )]
-pub(in crate::engine::barrier) fn clear_row_map(
-    row_map: &mut [usize],
-    c0: usize,
-    w: usize,
-    off_rows: &[usize],
-) {
+pub(super) fn clear_row_map(row_map: &mut [usize], c0: usize, w: usize, off_rows: &[usize]) {
     for k in 0..w {
         row_map[c0 + k] = usize::MAX;
     }
@@ -123,7 +118,7 @@ pub(in crate::engine::barrier) fn clear_row_map(
     clippy::indexing_slicing,
     reason = "panel, sparse CSC, and row_map indices are validated at entry"
 )]
-pub(in crate::engine::barrier) fn assemble_panel(
+pub(super) fn assemble_panel(
     symbolic: &SymbolicFactor,
     diag_d: &[f64],
     reg_d: f64,
@@ -191,7 +186,7 @@ pub(in crate::engine::barrier) fn assemble_panel(
     clippy::indexing_slicing,
     reason = "panel and diag_orig bounds checked at entry"
 )]
-pub(in crate::engine::barrier) fn save_panel_diag(
+pub(super) fn save_panel_diag(
     l_val: &[f64],
     p0: usize,
     w: usize,
@@ -208,9 +203,9 @@ pub(in crate::engine::barrier) fn save_panel_diag(
 }
 
 /// Borrowed factor slices updated by [`apply_pending_updates`].
-pub(in crate::engine::barrier) struct PanelArrays<'a> {
-    pub(in crate::engine::barrier) l_val: &'a mut [f64],
-    pub(in crate::engine::barrier) d: &'a [f64],
+pub(super) struct PanelArrays<'a> {
+    pub(super) l_val: &'a mut [f64],
+    pub(super) d: &'a [f64],
 }
 
 /// Applies all queued ancestor supernode updates intersecting supernode `s`.
@@ -218,7 +213,7 @@ pub(in crate::engine::barrier) struct PanelArrays<'a> {
     clippy::indexing_slicing,
     reason = "symbolic supernode offsets and row_map indices are validated"
 )]
-pub(in crate::engine::barrier) fn apply_pending_updates(
+pub(super) fn apply_pending_updates(
     symbolic: &SymbolicFactor,
     geom: SupernodeGeom,
     arrays: PanelArrays<'_>,

@@ -18,7 +18,7 @@ use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Merges duplicate or proportional rows with exact integer bound tightening or Farkas detection.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct ParallelRows;
+pub(crate) struct ParallelRows;
 
 struct RowSig {
     hash: u64,

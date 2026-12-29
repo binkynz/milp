@@ -1,11 +1,6 @@
 //! Deterministic approximate minimum-degree (AMD) fill-reducing ordering, shared priority
 //! queue, and dense-column splitting (`DenseSplit`) for the barrier normal equations `A D A^T`.
 
-pub(super) mod amf;
-pub(super) mod cost;
-mod graph;
-pub(super) mod nd;
-
 use core::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -13,8 +8,8 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{BitSet, TableKind};
 use milp_core::util::usize_to_u64;
 
-use self::graph::{QuotientGraph, QuotientScratch};
 use super::cholesky::FACTOR_BLOCK_FLOPS;
+use super::order_graph::{QuotientGraph, QuotientScratch};
 use super::standard::{StandardForm, StdCol};
 use crate::engine::types::{Error, RunControl, checked_u32};
 

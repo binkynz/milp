@@ -1,11 +1,11 @@
 //! Direction storage, step-length ratio tests, complementarity projection, and single-layer
-//! outer KKT iterative refinement helpers for [`super::step::StepState`].
+//! outer KKT iterative refinement helpers for [`super::hsd_step::StepState`].
 
 use milp_core::index::TableKind;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-use super::space::{HsdPoint, apply_normal_op};
+use super::hsd_space::{HsdPoint, apply_normal_op};
 use crate::engine::barrier::cholesky::{CholeskySolver, FactorCtx, charge_factor_flops};
 use crate::engine::barrier::standard::{StandardForm, VarKind};
 use crate::engine::types::{Error, RunControl, Stage, checked_u32};
@@ -15,20 +15,20 @@ const REFINE_REL_TOL: f64 = 1e-12;
 
 /// Primal/dual Newton direction in full HSD variable space.
 #[derive(Clone, Debug)]
-pub(in crate::engine::barrier) struct StepDirection {
-    pub(in crate::engine::barrier) dx: Vec<f64>,
-    pub(in crate::engine::barrier) dw: Vec<f64>,
-    pub(in crate::engine::barrier) dy: Vec<f64>,
-    pub(in crate::engine::barrier) dz: Vec<f64>,
-    pub(in crate::engine::barrier) dv: Vec<f64>,
-    pub(in crate::engine::barrier) dtau: f64,
-    pub(in crate::engine::barrier) dkappa: f64,
+pub(super) struct StepDirection {
+    pub(super) dx: Vec<f64>,
+    pub(super) dw: Vec<f64>,
+    pub(super) dy: Vec<f64>,
+    pub(super) dz: Vec<f64>,
+    pub(super) dv: Vec<f64>,
+    pub(super) dtau: f64,
+    pub(super) dkappa: f64,
 }
 
 impl StepDirection {
     /// Allocates reusable direction buffers sized for `std_lp`.
     #[must_use]
-    pub(in crate::engine::barrier) fn new(std_lp: &StandardForm) -> Self {
+    pub(super) fn new(std_lp: &StandardForm) -> Self {
         Self {
             dx: vec![0.0; std_lp.col_count()],
             dw: vec![0.0; std_lp.boxed_count()],
@@ -43,21 +43,21 @@ impl StepDirection {
 
 /// Reusable iterative-refinement scratch arrays.
 #[derive(Clone, Debug)]
-pub(in crate::engine::barrier) struct RefineBuffers {
+pub(super) struct RefineBuffers {
     op: Vec<f64>,
     res: Vec<f64>,
     ds: Vec<f64>,
 }
 
 /// Borrowed right-hand side and solution buffers for [`RefineBuffers::solve_refined`].
-pub(in crate::engine::barrier) struct RefineIo<'a> {
-    pub(in crate::engine::barrier) rhs: &'a [f64],
-    pub(in crate::engine::barrier) sol: &'a mut [f64],
+pub(super) struct RefineIo<'a> {
+    pub(super) rhs: &'a [f64],
+    pub(super) sol: &'a mut [f64],
 }
 
 impl RefineBuffers {
     #[must_use]
-    pub(in crate::engine::barrier) fn new(dim: usize) -> Self {
+    pub(super) fn new(dim: usize) -> Self {
         Self {
             op: vec![0.0; dim],
             res: vec![0.0; dim],
@@ -66,7 +66,7 @@ impl RefineBuffers {
     }
 
     /// Single-layer outer KKT iterative refinement directly against unfactored `A, D, reg_d`.
-    pub(in crate::engine::barrier) fn solve_refined(
+    pub(super) fn solve_refined(
         &mut self,
         ctx: FactorCtx<'_>,
         solver: &mut CholeskySolver,
@@ -136,7 +136,7 @@ impl RefineBuffers {
     }
 }
 
-pub(in crate::engine::barrier) fn build_scaling(
+pub(super) fn build_scaling(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     reg_p: f64,
@@ -188,7 +188,7 @@ pub(in crate::engine::barrier) fn build_scaling(
     Ok(())
 }
 
-pub(in crate::engine::barrier) fn compute_dx_component(
+pub(super) fn compute_dx_component(
     std_lp: &StandardForm,
     diag_d: &[f64],
     y_vec: &[f64],
@@ -209,7 +209,7 @@ pub(in crate::engine::barrier) fn compute_dx_component(
 /// Computes the cancellation-free positive-definite homogenizing denominator
 /// `kappa/tau + reg_d * ||p||^2 + sum_{non-boxed} (A^T p - c_j) d_xp_j`
 /// plus `sum_{boxed} [(v/w) (u - d_xp_j)^2 + (z/x + reg_p) d_xp_j^2]`.
-pub(in crate::engine::barrier) fn compute_homog_denom(
+pub(super) fn compute_homog_denom(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     p_vec: &[f64],
@@ -245,7 +245,7 @@ pub(in crate::engine::barrier) fn compute_homog_denom(
     Ok(denom)
 }
 
-pub(in crate::engine::barrier) fn max_step_lengths(
+pub(super) fn max_step_lengths(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     dir: &StepDirection,
@@ -289,7 +289,7 @@ pub(in crate::engine::barrier) fn max_step_lengths(
     )
 }
 
-pub(in crate::engine::barrier) fn projected_mu(
+pub(super) fn projected_mu(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     dir: &StepDirection,
@@ -314,7 +314,7 @@ pub(in crate::engine::barrier) fn projected_mu(
     Ok(sum / f64::from(checked_u32(count, TableKind::IndexTable)?))
 }
 
-pub(in crate::engine::barrier) fn apply_step(
+pub(super) fn apply_step(
     std_lp: &StandardForm,
     pt: &mut HsdPoint,
     dir: &StepDirection,

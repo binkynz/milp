@@ -4,7 +4,7 @@
 use milp_core::clock::CounterFamily;
 use milp_core::util::usize_to_u64;
 
-use super::{Adjacency, ElemStats, ScoreQueue, charge_if_large, flush_ops, next_stamp};
+use super::ordering::{Adjacency, ElemStats, ScoreQueue, charge_if_large, flush_ops, next_stamp};
 use crate::engine::types::{Error, RunControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

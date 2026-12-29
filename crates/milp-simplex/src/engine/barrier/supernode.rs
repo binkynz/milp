@@ -1,12 +1,11 @@
 //! Fundamental supernode detection (Ng & Peyton 1993) and blocked left-looking panel `LDL^T`
 //! kernels in pure safe Rust.
 
-pub(super) mod assemble;
-pub(super) mod solve;
-
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-pub(super) use self::solve::{RHS_BATCH, solve_supernodal_batch, solve_supernodal_single};
+pub(super) use super::supernode_solve::{
+    RHS_BATCH, solve_supernodal_batch, solve_supernodal_single,
+};
 use crate::engine::types::Error;
 
 /// Static fundamental-supernode layout and column-major panel offsets derived from CSC `L`.

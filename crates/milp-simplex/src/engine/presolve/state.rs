@@ -1,9 +1,6 @@
 //! Mutable presolve workspace with back-indexed CSC/CSR incidence lists (O(1) swap-remove),
 //! dirty worklists, bounds, costs, and the reversible [`RecoveryOp`] log.
 
-mod compact;
-mod mutate;
-
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::index::{BitSet, IndexVec, TableKind, Worklist};
@@ -34,25 +31,25 @@ pub(super) struct ColEntry {
 /// reversible [`RecoveryOp`] log.
 #[derive(Clone, Debug)]
 pub(crate) struct PresolveState {
-    sense: ObjSense,
-    orig_var_count: usize,
-    orig_row_count: usize,
-    active_rows: BitSet<LpRow>,
-    active_cols: BitSet<LpCol>,
-    active_row_count: usize,
-    active_col_count: usize,
-    active_nnz: usize,
-    min_obj: IndexVec<LpCol, Coeff>,
-    obj_offset: Wide,
-    var_bounds: IndexVec<LpCol, Interval<Coeff>>,
-    row_bounds: IndexVec<LpRow, Interval<Coeff>>,
-    by_row: IndexVec<LpRow, Vec<RowEntry>>,
-    by_col: IndexVec<LpCol, Vec<ColEntry>>,
-    dirty_rows: Worklist<LpRow>,
-    cache: RowBoundsCache,
-    ops: Vec<RecoveryOp>,
-    scratch_col: Vec<(LpRow, Coeff)>,
-    cursors: [usize; 3],
+    pub(super) sense: ObjSense,
+    pub(super) orig_var_count: usize,
+    pub(super) orig_row_count: usize,
+    pub(super) active_rows: BitSet<LpRow>,
+    pub(super) active_cols: BitSet<LpCol>,
+    pub(super) active_row_count: usize,
+    pub(super) active_col_count: usize,
+    pub(super) active_nnz: usize,
+    pub(super) min_obj: IndexVec<LpCol, Coeff>,
+    pub(super) obj_offset: Wide,
+    pub(super) var_bounds: IndexVec<LpCol, Interval<Coeff>>,
+    pub(super) row_bounds: IndexVec<LpRow, Interval<Coeff>>,
+    pub(super) by_row: IndexVec<LpRow, Vec<RowEntry>>,
+    pub(super) by_col: IndexVec<LpCol, Vec<ColEntry>>,
+    pub(super) dirty_rows: Worklist<LpRow>,
+    pub(super) cache: RowBoundsCache,
+    pub(super) ops: Vec<RecoveryOp>,
+    pub(super) scratch_col: Vec<(LpRow, Coeff)>,
+    pub(super) cursors: [usize; 3],
 }
 
 impl PresolveState {

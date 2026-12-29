@@ -5,7 +5,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::TableKind;
 use milp_core::util::f64_max;
 
-use super::bounds::{
+use super::dual_bounds::{
     BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, is_real_dual_feasible, place_nonbasics,
 };
 use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
@@ -22,18 +22,18 @@ const MIN_TOL_DENOM: f64 = 1e-12;
 
 /// Immutable dual phase and pricing rule context for leaving-row selection.
 #[derive(Clone, Copy)]
-pub(in crate::engine::simplex) struct SelectLeavingEnv<'a> {
-    pub(in crate::engine::simplex) ctx: SolveContext<'a>,
-    pub(in crate::engine::simplex) state: &'a EngineState,
-    pub(in crate::engine::simplex) weights: &'a EdgeWeightEngine<Position>,
-    pub(in crate::engine::simplex) phase: DualPhase,
-    pub(in crate::engine::simplex) rule: PricingRule,
+pub(super) struct SelectLeavingEnv<'a> {
+    pub(super) ctx: SolveContext<'a>,
+    pub(super) state: &'a EngineState,
+    pub(super) weights: &'a EdgeWeightEngine<Position>,
+    pub(super) phase: DualPhase,
+    pub(super) rule: PricingRule,
 }
 
 /// Selects the leaving primal-infeasible row from the indexed max-heap (skipping rejected rows),
 /// falling back to an unweighted max-infeasibility scan with multiplication comparisons
 /// (`infeas^2 > best_score * weight`) when large weights hide a truly infeasible row.
-pub(in crate::engine::simplex) fn select_leaving_row(
+pub(super) fn select_leaving_row(
     env: SelectLeavingEnv<'_>,
     row_heap: &mut InfeasibleRowHeap,
     control: &mut RunControl<'_>,
@@ -148,7 +148,7 @@ fn select_unweighted_fallback(
 }
 
 /// Rebuilds the indexed infeasible-row max-heap by scanning every basis slot.
-pub(in crate::engine::simplex) fn enqueue_all_infeasible(
+pub(super) fn enqueue_all_infeasible(
     ctx: SolveContext<'_>,
     state: &EngineState,
     weights: &EdgeWeightEngine<Position>,
@@ -177,21 +177,21 @@ pub(in crate::engine::simplex) fn enqueue_all_infeasible(
 }
 
 /// Mutable dual schedule, overlay, and workspace bundle (<= 3 `&mut` borrows).
-pub(in crate::engine::simplex) struct DualLoopMut<'a> {
-    pub(in crate::engine::simplex) overlay: &'a mut PerturbOverlay,
-    pub(in crate::engine::simplex) schedule: &'a mut LoopSchedule,
-    pub(in crate::engine::simplex) row_heap: &'a mut InfeasibleRowHeap,
+pub(super) struct DualLoopMut<'a> {
+    pub(super) overlay: &'a mut PerturbOverlay,
+    pub(super) schedule: &'a mut LoopSchedule,
+    pub(super) row_heap: &'a mut InfeasibleRowHeap,
 }
 
 /// Mutable engine, weight, and workspace bundle (<= 3 `&mut` borrows).
-pub(in crate::engine::simplex) struct DualEngineMut<'a> {
-    pub(in crate::engine::simplex) state: &'a mut EngineState,
-    pub(in crate::engine::simplex) weights: &'a mut EdgeWeightEngine<Position>,
-    pub(in crate::engine::simplex) ws: &'a mut SimplexWorkspace,
+pub(super) struct DualEngineMut<'a> {
+    pub(super) state: &'a mut EngineState,
+    pub(super) weights: &'a mut EdgeWeightEngine<Position>,
+    pub(super) ws: &'a mut SimplexWorkspace,
 }
 
 /// Recomputes basic primal values and refreshes the entire infeasible-row max-heap.
-pub(in crate::engine::simplex) fn recompute_primals(
+pub(super) fn recompute_primals(
     ctx: SolveContext<'_>,
     aux_bounds: Option<BoxBounds>,
     eng: &mut DualEngineMut<'_>,
@@ -207,7 +207,7 @@ pub(in crate::engine::simplex) fn recompute_primals(
 }
 
 /// Refactorizes the basis, repairing singular slots and preserving untouched dual weights.
-pub(in crate::engine::simplex) fn rebuild_dual_factor(
+pub(super) fn rebuild_dual_factor(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     weights: &mut EdgeWeightEngine<Position>,
@@ -230,7 +230,7 @@ pub(in crate::engine::simplex) fn rebuild_dual_factor(
 }
 
 /// Refreshes dual factorization, duals, active shifts, nonbasic statuses, and basic primals.
-pub(in crate::engine::simplex) fn refresh_dual_state(
+pub(super) fn refresh_dual_state(
     ctx: SolveContext<'_>,
     phase: &mut DualPhase,
     eng: &mut DualEngineMut<'_>,
@@ -288,7 +288,7 @@ pub(in crate::engine::simplex) fn refresh_dual_state(
 
 /// Clears cost shifts, recomputes exact duals, selects working vs box bounds, places nonbasics,
 /// and recomputes basic primals.
-pub(in crate::engine::simplex) fn settle_dual(
+pub(super) fn settle_dual(
     ctx: SolveContext<'_>,
     eng: &mut DualEngineMut<'_>,
     loop_mut: &mut DualLoopMut<'_>,
@@ -319,7 +319,7 @@ pub(in crate::engine::simplex) fn settle_dual(
 }
 
 /// Applies small decreasing deterministic index/hash-keyed cost shifts to nonbasic columns.
-pub(in crate::engine::simplex) fn apply_dual_perturbation(
+pub(super) fn apply_dual_perturbation(
     ctx: SolveContext<'_>,
     state: &EngineState,
     overlay: &mut PerturbOverlay,
@@ -359,7 +359,7 @@ pub(in crate::engine::simplex) fn apply_dual_perturbation(
 /// Reapplies active cost shifts onto freshly recomputed duals and reduced costs by solving
 /// `B^T delta_y = shift_B`, updating `y += delta_y`, and setting
 /// `rc_N += shift_N - delta_y^T [A_N, -I_N]` so `rc_B` remains exactly `0.0`.
-pub(in crate::engine::simplex) fn reapply_cost_shifts(
+pub(super) fn reapply_cost_shifts(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &PerturbOverlay,
@@ -422,7 +422,7 @@ pub(in crate::engine::simplex) fn reapply_cost_shifts(
 
 /// Absorbs small residual dual violations into the lazy shift overlay when within `cap`,
 /// returning `false` if any violation exceeds its cap.
-pub(in crate::engine::simplex) fn shift_dual_violations(
+pub(super) fn shift_dual_violations(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &mut PerturbOverlay,

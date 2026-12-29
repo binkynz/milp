@@ -16,7 +16,7 @@ use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Merges proportional columns whose costs scale identically, preserving unboxed endpoints.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct ParallelCols;
+pub(crate) struct ParallelCols;
 
 struct ColSig {
     hash: u64,

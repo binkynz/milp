@@ -1,17 +1,17 @@
 //! Single- and multi-RHS supernodal triangular solves in pure safe Rust.
 
-use super::super::symbolic::SymbolicFactor;
+use super::symbolic::SymbolicFactor;
 use crate::engine::types::Error;
 
 /// Maximum number of RHS columns solved together to amortize `L` panel memory traffic.
-pub(in crate::engine::barrier) const RHS_BATCH: usize = 8;
+pub(super) const RHS_BATCH: usize = 8;
 
 /// Solves a single RHS against the supernodal `LDL^T` factor.
 #[expect(
     clippy::indexing_slicing,
     reason = "dimensions validated at entry and symbolic panel ranges are strictly in bounds"
 )]
-pub(in crate::engine::barrier) fn solve_supernodal_single(
+pub(super) fn solve_supernodal_single(
     symbolic: &SymbolicFactor,
     l_val: &[f64],
     d_inv: &[f64],
@@ -86,7 +86,7 @@ pub(in crate::engine::barrier) fn solve_supernodal_single(
     clippy::indexing_slicing,
     reason = "dimensions validated at entry and symbolic panel ranges are strictly in bounds"
 )]
-pub(in crate::engine::barrier) fn solve_supernodal_batch(
+pub(super) fn solve_supernodal_batch(
     symbolic: &SymbolicFactor,
     l_val: &[f64],
     d_inv: &[f64],

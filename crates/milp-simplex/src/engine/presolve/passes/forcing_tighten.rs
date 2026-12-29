@@ -1,4 +1,4 @@
-//! Activity-based exact variable bound tightening helper for [`super::ForcingRow`].
+//! Activity-based exact variable bound tightening helper for [`super::forcing_row::ForcingRow`].
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
@@ -76,11 +76,11 @@ pub(super) fn tighten_row_vars(
     state: &mut PresolveState,
     row: LpRow,
     row_iv: Interval<Coeff>,
-    scratch: &mut super::ForcingScratch<'_>,
+    scratch: &mut super::forcing_row::ForcingScratch<'_>,
     tallies: &mut PassStats,
     control: &mut RunControl<'_>,
 ) -> Result<Option<PresolveTerminal>, Error> {
-    let super::ForcingScratch {
+    let super::forcing_row::ForcingScratch {
         row_buf, col_buf, ..
     } = scratch;
     state.fill_row_entries(row, row_buf)?;

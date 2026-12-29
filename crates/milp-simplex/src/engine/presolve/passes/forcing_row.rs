@@ -1,8 +1,6 @@
 //! Pass 2: infeasibility, redundancy, forcing rows, and exact activity-based bound tightening
 //! powered solely by the incremental `crate::engine::presolve::activity::RowBoundsCache`.
 
-mod tighten;
-
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
@@ -13,7 +11,7 @@ use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
-use self::tighten::tighten_row_vars;
+use super::forcing_tighten::tighten_row_vars;
 use crate::engine::presolve::activity::{RowActivity, cmp_wide_coeff};
 use crate::engine::presolve::ops::{ForcedVar, RecoveryOp};
 use crate::engine::presolve::state::PresolveState;
@@ -22,7 +20,7 @@ use crate::engine::types::{BoundError, Coeff, Error, LpCol, LpRow, RunControl, c
 
 /// Detects infeasible, redundant, and forcing rows plus exact bound tightenings.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct ForcingRow;
+pub(crate) struct ForcingRow;
 
 impl PresolvePass for ForcingRow {
     fn run(
@@ -151,10 +149,10 @@ fn detect_forcing(row_iv: Interval<Coeff>, act: RowActivity) -> Option<BoundSide
     None
 }
 
-struct ForcingScratch<'a> {
-    shifts: &'a mut Scattered<LpRow, i128>,
-    row_buf: &'a mut Vec<(LpCol, Coeff)>,
-    col_buf: &'a mut Vec<(LpRow, Coeff)>,
+pub(super) struct ForcingScratch<'a> {
+    pub(super) shifts: &'a mut Scattered<LpRow, i128>,
+    pub(super) row_buf: &'a mut Vec<(LpCol, Coeff)>,
+    pub(super) col_buf: &'a mut Vec<(LpRow, Coeff)>,
 }
 
 fn try_apply_forcing_row(

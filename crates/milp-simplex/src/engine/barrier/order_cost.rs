@@ -4,21 +4,21 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::usize_to_u64;
 
-use super::super::cholesky::FACTOR_BLOCK_FLOPS;
-use super::amf::compute_amf_ordering;
-use super::nd::compute_nd_ordering;
-use super::{Adjacency, Ordering, charge_if_large, compute_amd_ordering};
+use super::cholesky::FACTOR_BLOCK_FLOPS;
+use super::order_amf::compute_amf_ordering;
+use super::order_nd::compute_nd_ordering;
+use super::ordering::{Adjacency, Ordering, charge_if_large, compute_amd_ordering};
 use crate::engine::types::{Error, RunControl};
 
 const ND_MIN_DIM_FOR_TOURNAMENT: usize = 128;
 
 /// Estimated symbolic fill-in and factorization flop cost for a candidate ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::engine::barrier) struct OrderingCost {
+pub(super) struct OrderingCost {
     /// Sum of `col_len[j] * (col_len[j] + 1)` over all strict-lower columns `j`.
-    pub(in crate::engine::barrier) flop_count: u128,
+    pub(super) flop_count: u128,
     /// Exact number of strict-lower off-diagonal nonzeros in `L`.
-    pub(in crate::engine::barrier) l_nnz: usize,
+    pub(super) l_nnz: usize,
 }
 
 /// Computes exact strict-lower column counts `l_nnz` and `sum(col_len[j] * (col_len[j] + 1))`
@@ -29,7 +29,7 @@ pub(in crate::engine::barrier) struct OrderingCost {
 ///
 /// Returns [`Error::DimensionMismatch`] on malformed inputs or [`Error::LimitReached`] when
 /// `control` stops.
-pub(in crate::engine::barrier) fn estimate_ordering_cost(
+pub(super) fn estimate_ordering_cost(
     adj: &Adjacency,
     ordering: &Ordering,
     control: &mut RunControl<'_>,
@@ -149,11 +149,11 @@ pub(in crate::engine::barrier) fn estimate_ordering_cost(
 }
 
 /// Iterative postorder traversal of an elimination forest.
-pub(in crate::engine::barrier) struct Postorder {
-    pub(in crate::engine::barrier) order: Vec<usize>,
-    pub(in crate::engine::barrier) inv: Vec<usize>,
+pub(super) struct Postorder {
+    pub(super) order: Vec<usize>,
+    pub(super) inv: Vec<usize>,
     /// Minimum `inv[v]` across every node `v` in `u`'s subtree (including `u`).
-    pub(in crate::engine::barrier) first: Vec<usize>,
+    pub(super) first: Vec<usize>,
 }
 
 /// Computes an iterative postorder traversal and exact minimum subtree postorder index `first[u]`
@@ -163,7 +163,7 @@ pub(in crate::engine::barrier) struct Postorder {
 ///
 /// Returns [`Error::DimensionMismatch`] on malformed parent indices or [`Error::LimitReached`]
 /// when `control` stops.
-pub(in crate::engine::barrier) fn postorder_tree(
+pub(super) fn postorder_tree(
     parent: &[Option<usize>],
     ops_acc: &mut u64,
     control: &mut RunControl<'_>,
@@ -264,7 +264,7 @@ fn has_budget_for_candidate(control: &RunControl<'_>, amd_work: u64, dim: usize)
 ///
 /// Returns [`Error::DimensionMismatch`] on malformed adjacency indices or [`Error::LimitReached`]
 /// when `control` stops.
-pub(in crate::engine::barrier) fn select_best_ordering(
+pub(super) fn select_best_ordering(
     adj: &Adjacency,
     control: &mut RunControl<'_>,
 ) -> Result<Ordering, Error> {

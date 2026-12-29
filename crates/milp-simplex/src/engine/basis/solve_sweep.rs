@@ -9,8 +9,8 @@ use milp_core::util::{f64_max, usize_to_u64};
 
 use super::api::FactorPrecision;
 use super::dd_refine::refine_btran;
-use super::lu::build::RawLines;
 use super::lu::{Factorization, ORDER_TOMBSTONE};
+use super::lu_build::RawLines;
 use super::partition::Partition;
 use super::peer::PeerMatrix;
 use super::solve::{SolveScratch, btran_core};

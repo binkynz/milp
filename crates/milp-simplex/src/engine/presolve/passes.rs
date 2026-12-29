@@ -4,6 +4,7 @@ mod dominance;
 mod doubleton;
 mod dual_fix;
 mod forcing_row;
+mod forcing_tighten;
 mod implied_free;
 mod parallel_cols;
 mod parallel_rows;

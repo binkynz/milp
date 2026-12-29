@@ -2,7 +2,7 @@
 
 use milp_core::util::f64_min;
 
-use super::DualCandidate;
+use super::ratio::DualCandidate;
 
 /// Linear-time deterministic median-of-3 quickselect partitioning isolating the active BFRT
 /// prefix `0..active_end` while preserving the exact suffix `relaxed_floor` minimum over the

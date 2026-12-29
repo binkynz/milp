@@ -12,7 +12,7 @@ use crate::engine::types::{Error, LpCol, RunControl, checked_u32};
 
 /// Fixes variables whose cost and every incident row agree that leaving a bound is never helpful.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct DualFix;
+pub(crate) struct DualFix;
 
 impl PresolvePass for DualFix {
     fn run(

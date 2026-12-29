@@ -16,7 +16,7 @@ use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Eliminates fixed/empty columns and free singleton columns in equality rows.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct SingletonCol;
+pub(crate) struct SingletonCol;
 
 impl PresolvePass for SingletonCol {
     fn run(

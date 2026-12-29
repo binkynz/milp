@@ -16,7 +16,7 @@ use crate::engine::types::{Coeff, Error, LpRow, RunControl, checked_u32};
 
 /// Eliminates empty rows and exact-divisible singleton rows.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct SingletonRow;
+pub(crate) struct SingletonRow;
 
 impl PresolvePass for SingletonRow {
     fn run(

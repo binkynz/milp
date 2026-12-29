@@ -258,20 +258,20 @@ impl LoopSchedule {
 /// Tracks dual-objective monotonicity across pivots so sub-tolerance steps and cycling
 /// BFRT bound-flip oscillations register as stalled instead of resetting anti-cycling counters.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::simplex) struct DualProgress {
+pub(super) struct DualProgress {
     cur: f64,
     best: Option<f64>,
 }
 
 impl DualProgress {
     /// Resets both current and best-seen dual objective (on `settle`, phase change, or `Perturb`).
-    pub(in crate::engine::simplex) const fn reset(&mut self) {
+    pub(super) const fn reset(&mut self) {
         self.cur = 0.0;
         self.best = None;
     }
 
     /// Re-anchors `cur` from `sum_{j in N} x_j * rc_j` after a fresh dual recompute.
-    pub(in crate::engine::simplex) fn sync_from_state(&mut self, state: &EngineState) {
+    pub(super) fn sync_from_state(&mut self, state: &EngineState) {
         let mut sum = 0.0_f64;
         for (col, &status) in state.basis.partition().col_status().iter() {
             if status.is_nonbasic()
@@ -293,7 +293,7 @@ impl DualProgress {
     /// `dual_step * leaving.excess + sum_flips delta_f * (rc_f - dual_step * a_f)` prior to
     /// mutating `state` (returning `0.0` if non-finite).
     #[must_use]
-    pub(in crate::engine::simplex) fn pivot_delta(
+    pub(super) fn pivot_delta(
         state: &EngineState,
         leaving_excess: f64,
         dual_step: f64,
@@ -316,12 +316,7 @@ impl DualProgress {
     /// Advances `cur` by `delta` and returns the effective progress magnitude (`0.0` when `rc_mag`
     /// is inside the dual feasibility tolerance or `cur` fails to exceed the best-seen dual
     /// objective by `rel_tol * (1 + |best|)`).
-    pub(in crate::engine::simplex) fn record_pivot(
-        &mut self,
-        delta: f64,
-        rc_above_tol: bool,
-        rel_tol: f64,
-    ) -> f64 {
+    pub(super) fn record_pivot(&mut self, delta: f64, rc_above_tol: bool, rel_tol: f64) -> f64 {
         self.cur += delta;
         if !self.cur.is_finite() {
             self.reset();

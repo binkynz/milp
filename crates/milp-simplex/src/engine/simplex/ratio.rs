@@ -1,13 +1,11 @@
 //! Unified Harris two-pass ratio tests with exact BFRT split (`win_start`/`win_end`/`rem_slope`)
 //! and smallest-index Bland tie-breaking for both dual and primal simplex.
 
-mod bfrt;
-
 use milp_core::domain::BoundSide;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
-use super::primal::phase::PrimalPhase;
+use super::primal_phase::PrimalPhase;
 use super::schedule::PricingRule;
 use crate::engine::types::{Col, Error, Position, Stage};
 
@@ -215,7 +213,7 @@ impl RatioScratch {
         }
         let total_len = self.dual_cands.len();
         let (active_end, tail_floor) = if total_len > BFRT_PARTITION_THRESHOLD {
-            self::bfrt::partition_dual_bfrt(
+            super::ratio_bfrt::partition_dual_bfrt(
                 &mut self.dual_cands,
                 BFRT_PARTITION_THRESHOLD,
                 excess,

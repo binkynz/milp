@@ -21,7 +21,7 @@ use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Substitutes degree-2 equality rows without creating artificial finite bounds.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct Doubleton;
+pub(crate) struct Doubleton;
 
 impl PresolvePass for Doubleton {
     fn run(

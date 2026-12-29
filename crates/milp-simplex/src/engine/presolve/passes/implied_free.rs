@@ -19,7 +19,7 @@ use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Eliminates implied-free equality singletons and fill-budgeted free equality variables.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct ImpliedFree;
+pub(crate) struct ImpliedFree;
 
 impl PresolvePass for ImpliedFree {
     fn run(

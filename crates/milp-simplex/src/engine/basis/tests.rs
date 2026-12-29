@@ -15,9 +15,9 @@ use super::dd_refine::refine_ftran;
 use super::degree::DegreeList;
 use super::dense::{DenseLimits, DenseSink, DenseStats, DenseTrailingLu};
 use super::eta::{EtaArena, push_update};
-use super::lu::active::{Active, LoadScratch};
-use super::lu::build::RawLines;
 use super::lu::{FactorResult, Factorization, LuWork, factorize_basis_tiered};
+use super::lu_active::{Active, LoadScratch};
+use super::lu_build::RawLines;
 use super::solve::ftran_sparse;
 
 fn factorize_basis(

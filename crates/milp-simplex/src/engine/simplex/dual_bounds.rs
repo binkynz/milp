@@ -19,7 +19,7 @@ use crate::engine::types::{
 
 /// Active phase of dual simplex encoding Phase-I box bounds vs Phase-II cost norm.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::engine::simplex) enum DualPhase {
+pub(super) enum DualPhase {
     /// Phase I using auxiliary recession box bounds.
     PhaseOne(BoxBounds),
     /// Phase II using real working bounds and cached objective norm `||c||_inf`.
@@ -29,7 +29,7 @@ pub(in crate::engine::simplex) enum DualPhase {
 impl DualPhase {
     /// Constructs Phase II caching `||c||_inf` from `lp`.
     #[must_use]
-    pub(in crate::engine::simplex) fn phase_two(lp: &ScaledLp) -> Self {
+    pub(super) fn phase_two(lp: &ScaledLp) -> Self {
         Self::PhaseTwo {
             cost_norm: lp.min_costs().norm_inf(),
         }
@@ -37,7 +37,7 @@ impl DualPhase {
 
     /// Returns `Some(boxes)` during Phase I or `None` during Phase II.
     #[must_use]
-    pub(in crate::engine::simplex) const fn aux_bounds(self) -> Option<BoxBounds> {
+    pub(super) const fn aux_bounds(self) -> Option<BoxBounds> {
         match self {
             Self::PhaseOne(boxes) => Some(boxes),
             Self::PhaseTwo { .. } => None,
@@ -46,13 +46,13 @@ impl DualPhase {
 
     /// Returns `true` during Phase I.
     #[must_use]
-    pub(in crate::engine::simplex) const fn is_phase_one(self) -> bool {
+    pub(super) const fn is_phase_one(self) -> bool {
         matches!(self, Self::PhaseOne(_))
     }
 
     /// Cached objective norm in Phase II, or computed from `lp` on rare Phase-I stall paths.
     #[must_use]
-    pub(in crate::engine::simplex) fn cost_norm(self, lp: &ScaledLp) -> f64 {
+    pub(super) fn cost_norm(self, lp: &ScaledLp) -> f64 {
         match self {
             Self::PhaseTwo { cost_norm } => cost_norm,
             Self::PhaseOne(_) => lp.min_costs().norm_inf(),
@@ -62,23 +62,20 @@ impl DualPhase {
 
 /// Auxiliary Phase-I box bounds derived in O(1) from each column's working interval.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::engine::simplex) struct BoxBounds {
+pub(super) struct BoxBounds {
     free: f64,
     one_sided: f64,
 }
 
 impl BoxBounds {
     /// Standard recession boxes encouraging free columns into the basis.
-    pub(in crate::engine::simplex) const RECESSION: Self = Self {
+    pub(super) const RECESSION: Self = Self {
         free: 1000.0,
         one_sided: 1.0,
     };
 
     /// Relaxes `range` to its finite Phase-I box.
-    pub(in crate::engine::simplex) fn relax(
-        self,
-        range: ScaledRange,
-    ) -> Result<ScaledRange, Error> {
+    pub(super) fn relax(self, range: ScaledRange) -> Result<ScaledRange, Error> {
         let (lo, hi) = match (range.is_lower_finite(), range.is_upper_finite()) {
             (true, true) => (0.0, 0.0),
             (true, false) => (0.0, self.one_sided),
@@ -91,23 +88,23 @@ impl BoxBounds {
 
 /// Selected primal-infeasible basic row leaving the basis in one dual simplex pivot.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::engine::simplex) struct LeavingRow {
+pub(super) struct LeavingRow {
     /// Basis slot index.
-    pub(in crate::engine::simplex) position: Position,
+    pub(super) position: Position,
     /// Basic extended column currently occupying `position`.
-    pub(in crate::engine::simplex) col: Col,
+    pub(super) col: Col,
     /// Violated bound endpoint (`lower` or `upper`).
-    pub(in crate::engine::simplex) bound: f64,
+    pub(super) bound: f64,
     /// Signed violation `x - bound` (`< 0` below lower, `> 0` above upper).
-    pub(in crate::engine::simplex) excess: f64,
+    pub(super) excess: f64,
     /// Effective primal feasibility tolerance at `bound`.
-    pub(in crate::engine::simplex) tol: f64,
+    pub(super) tol: f64,
 }
 
 impl LeavingRow {
     /// Sign of the violation (`+1.0` above upper bound, `-1.0` below lower bound).
     #[must_use]
-    pub(in crate::engine::simplex) fn direction(self) -> f64 {
+    pub(super) fn direction(self) -> f64 {
         if self.excess.total_cmp(&0.0).is_gt() {
             1.0
         } else {
@@ -117,7 +114,7 @@ impl LeavingRow {
 
     /// Leaving nonbasic status assigned after the column exits the basis.
     #[must_use]
-    pub(in crate::engine::simplex) fn leaving_status(self, range: ScaledRange) -> NonbasicStatus {
+    pub(super) fn leaving_status(self, range: ScaledRange) -> NonbasicStatus {
         if range.is_fixed() {
             NonbasicStatus::Fixed
         } else if self.excess.total_cmp(&0.0).is_gt() {
@@ -129,7 +126,7 @@ impl LeavingRow {
 }
 
 /// Active range lookup respecting optional Phase-I box bounds.
-pub(in crate::engine::simplex) fn active_range(
+pub(super) fn active_range(
     lp: &ScaledLp,
     aux_bounds: Option<BoxBounds>,
     col: Col,
@@ -143,7 +140,7 @@ pub(in crate::engine::simplex) fn active_range(
 
 /// Inspects basic slot `position` and returns a [`LeavingRow`] if its primal value violates
 /// either active bound past tolerance.
-pub(in crate::engine::simplex) fn inspect_leaving_row(
+pub(super) fn inspect_leaving_row(
     lp: &ScaledLp,
     state: &EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -210,7 +207,7 @@ pub(in crate::engine::simplex) fn inspect_leaving_row(
 
 /// Returns `true` when every nonbasic column has a dual-feasible resting status under
 /// the real working bounds (without mutating statuses).
-pub(in crate::engine::simplex) fn is_real_dual_feasible(
+pub(super) fn is_real_dual_feasible(
     lp: &ScaledLp,
     state: &EngineState,
     base_dual_tol: f64,
@@ -244,7 +241,7 @@ pub(in crate::engine::simplex) fn is_real_dual_feasible(
 /// Places every nonbasic column at a dual-feasible resting bound under the active
 /// range (real working bounds or Phase-I box bounds). Returns `false` if any column remains
 /// dual-infeasible.
-pub(in crate::engine::simplex) fn place_nonbasics(
+pub(super) fn place_nonbasics(
     lp: &ScaledLp,
     state: &mut EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -295,7 +292,7 @@ pub(in crate::engine::simplex) fn place_nonbasics(
 /// (including `Fixed` on non-fixed intervals, `Free` on bounded intervals, and `SuperBasic`)
 /// without mutating primal values. Downstream callers requiring `(status, primal)` agreement must
 /// resync nonbasic primals (as `solve_primal` does on entry).
-pub(in crate::engine::simplex) fn normalize_nonbasic_statuses(
+pub(super) fn normalize_nonbasic_statuses(
     lp: &ScaledLp,
     state: &mut EngineState,
 ) -> Result<(), Error> {
@@ -321,7 +318,7 @@ pub(in crate::engine::simplex) fn normalize_nonbasic_statuses(
 
 /// Checks whether a Phase-I optimal zero-violation iterate yields a valid dual Farkas ray hint
 /// from the oriented `BTRAN` vector `rho` (returning `None` if uncertified or zero).
-pub(in crate::engine::simplex) fn build_farkas_hint(
+pub(super) fn build_farkas_hint(
     rho: &Scattered<LpRow, f64>,
     leaving_dir: f64,
     zero_tol: f64,
@@ -351,7 +348,7 @@ pub(in crate::engine::simplex) fn build_farkas_hint(
 
 /// Builds a sparse normalized primal recession-ray hint from a box-phase iterate if its
 /// minimization objective rate `c_min^T x` is strictly negative.
-pub(in crate::engine::simplex) fn build_recession_ray_hint(
+pub(super) fn build_recession_ray_hint(
     lp: &ScaledLp,
     state: &EngineState,
     snap_tol: f64,
@@ -389,7 +386,7 @@ pub(in crate::engine::simplex) fn build_recession_ray_hint(
 
 /// Evaluates the objective cutoff using a safe Lagrangian lower bound when unshifted, fresh,
 /// and dual-feasible. Returns `Ok(Some(stop))` when cutoff triggers.
-pub(in crate::engine::simplex) fn try_dual_cutoff(
+pub(super) fn try_dual_cutoff(
     ctx: SolveContext<'_>,
     state: &EngineState,
     dual_tol: f64,

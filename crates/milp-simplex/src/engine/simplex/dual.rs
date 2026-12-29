@@ -2,19 +2,15 @@
 //! Preserves [`EdgeWeightEngine<Position>`] across warm starts, checks objective cutoffs when
 //! unshifted and dual-feasible, and verifies iterates on a fresh factor before certifying.
 
-pub(super) mod bounds;
-pub(super) mod restore;
-pub(super) mod step;
-
-use self::bounds::{
+use super::dual_bounds::{
     DualPhase, LeavingRow, build_farkas_hint, build_recession_ray_hint, is_real_dual_feasible,
     normalize_nonbasic_statuses, place_nonbasics, try_dual_cutoff,
 };
-use self::restore::{
+use super::dual_restore::{
     DualEngineMut, DualLoopMut, SelectLeavingEnv, apply_dual_perturbation, rebuild_dual_factor,
     recompute_primals, refresh_dual_state, select_leaving_row, settle_dual,
 };
-use self::step::{
+use super::dual_step::{
     DualCommitReq, DualCtrlState, DualPrepReq, FinishPivotIo, commit_dual_pivot, finish_dual_pivot,
     is_pivot_row_consistent, is_primal_consistent, prepare_dual_pivot, select_dual_with_retry,
 };

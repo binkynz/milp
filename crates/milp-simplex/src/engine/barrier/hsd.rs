@@ -1,18 +1,13 @@
 //! Homogeneous self-dual (HSD) Mehrotra predictor-corrector interior-point driver loop.
 
-pub(super) mod space;
-pub(super) mod step;
-pub(super) mod step_dir;
-mod terminate;
-
 use milp_core::index::{IndexVec, TableKind};
 use milp_core::units::Peak;
 use milp_core::util::f64_max;
 
-use self::space::{HsdPoint, HsdResiduals};
-use self::step::StepState;
-use self::terminate::check_termination;
 use super::cholesky::{CholeskySolver, FactorCtx};
+use super::hsd_space::{HsdPoint, HsdResiduals};
+use super::hsd_step::StepState;
+use super::hsd_terminate::check_termination;
 use super::point::{BarrierOutcome, BarrierPoint};
 use super::standard::{StandardForm, StandardResult};
 use super::symbolic::SymbolicFactor;

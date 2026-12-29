@@ -17,7 +17,7 @@ use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 /// Fixes variables strictly dominated by another variable that is unbounded in its compensating
 /// direction, guaranteeing exact dual and Farkas validity without changing multipliers.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::engine::presolve) struct Dominance;
+pub(crate) struct Dominance;
 
 impl PresolvePass for Dominance {
     fn run(

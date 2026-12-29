@@ -9,7 +9,7 @@ use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
 use super::dd::Dd;
 use super::lu::Factorization;
-use super::lu::build::RawLines;
+use super::lu_build::RawLines;
 use super::solve::{SolveScratch, btran_core, ftran_sparse};
 use crate::engine::types::{Error, LpRow, Position, RunControl, Stage};
 
