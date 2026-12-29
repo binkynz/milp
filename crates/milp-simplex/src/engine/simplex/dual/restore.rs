@@ -5,6 +5,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::TableKind;
 use milp_core::util::f64_max;
 
+use super::DualDriver;
 use super::bounds::{
     BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, is_real_dual_feasible, place_nonbasics,
 };
@@ -12,7 +13,7 @@ use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
 use crate::engine::simplex::perturb::PerturbOverlay;
 use crate::engine::simplex::pricing::{effective_dual_tol, price_row_transpose};
 use crate::engine::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
-use crate::engine::simplex::schedule::{LoopSchedule, PricingRule};
+use crate::engine::simplex::schedule::PricingRule;
 use crate::engine::simplex::weights::EdgeWeightEngine;
 use crate::engine::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::engine::types::{Col, Error, Position, RunControl, checked_u32};
@@ -176,182 +177,214 @@ pub(crate) fn enqueue_all_infeasible(
     Ok(())
 }
 
-/// Mutable dual schedule, overlay, and workspace bundle (<= 3 `&mut` borrows).
-pub(super) struct DualLoopMut<'a> {
-    pub(super) overlay: &'a mut PerturbOverlay,
-    pub(super) schedule: &'a mut LoopSchedule,
-    pub(super) row_heap: &'a mut InfeasibleRowHeap,
-}
-
-/// Mutable engine, weight, and workspace bundle (<= 3 `&mut` borrows).
-pub(super) struct DualEngineMut<'a> {
-    pub(super) state: &'a mut EngineState,
-    pub(super) weights: &'a mut EdgeWeightEngine<Position>,
-    pub(super) ws: &'a mut SimplexWorkspace,
-}
-
-/// Recomputes basic primal values and refreshes the entire infeasible-row max-heap.
-pub(super) fn recompute_primals(
-    ctx: SolveContext<'_>,
-    aux_bounds: Option<BoxBounds>,
-    eng: &mut DualEngineMut<'_>,
-    schedule: &mut LoopSchedule,
-    row_heap: &mut InfeasibleRowHeap,
-    control: &mut RunControl<'_>,
-) -> Result<(), Error> {
-    schedule.reset_recompute();
-    eng.state
-        .iterate
-        .recompute_primal(ctx.lp, &eng.state.basis, eng.ws, ctx.policy, control)?;
-    enqueue_all_infeasible(ctx, eng.state, eng.weights, aux_bounds, row_heap)
-}
-
-/// Refactorizes the basis, repairing singular slots and preserving untouched dual weights.
-pub(super) fn rebuild_dual_factor(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    weights: &mut EdgeWeightEngine<Position>,
-    ws: &mut SimplexWorkspace,
-    control: &mut RunControl<'_>,
-) -> Result<bool, Error> {
-    let report = state.basis.refactorize_or_repair(
-        ctx.lp,
-        ctx.view,
-        ctx.policy,
-        RepairMode::RestingBound,
-        &mut ws.lu,
-        control,
-    )?;
-    let intact = report.is_intact();
-    if !intact {
-        weights.repair_dual(ctx.lp, state.basis.partition(), &report.repaired_slots)?;
-    }
-    Ok(intact)
-}
-
-/// Refreshes dual factorization, duals, active shifts, nonbasic statuses, and basic primals.
-pub(super) fn refresh_dual_state(
-    ctx: SolveContext<'_>,
-    phase: &mut DualPhase,
-    eng: &mut DualEngineMut<'_>,
-    loop_mut: &mut DualLoopMut<'_>,
-    control: &mut RunControl<'_>,
-) -> Result<(), Error> {
-    loop_mut.row_heap.clear_rejected();
-    eng.ws.ratio.clear_entry_penalties();
-    if !rebuild_dual_factor(ctx, eng.state, eng.weights, eng.ws, control)? {
-        *phase = settle_dual(ctx, eng, loop_mut, control)?;
-        return Ok(());
-    }
-    eng.state
-        .iterate
-        .recompute_duals(ctx.lp, &eng.state.basis, eng.ws, ctx.policy, control)?;
-    if phase.is_phase_one() && !loop_mut.overlay.is_shifted() {
-        if is_real_dual_feasible(ctx.lp, eng.state, ctx.policy.dual_tol())? {
-            *phase = DualPhase::phase_two(ctx.lp);
-        }
-        if !place_nonbasics(ctx.lp, eng.state, phase.aux_bounds(), ctx.policy.dual_tol())? {
-            *phase = settle_dual(ctx, eng, loop_mut, control)?;
-            return Ok(());
-        }
-        return recompute_primals(
-            ctx,
-            phase.aux_bounds(),
-            eng,
-            loop_mut.schedule,
-            loop_mut.row_heap,
+impl DualDriver<'_> {
+    pub(super) fn select_leaving(
+        &mut self,
+        control: &mut RunControl<'_>,
+    ) -> Result<Option<LeavingRow>, Error> {
+        select_leaving_row(
+            SelectLeavingEnv {
+                ctx: self.ctx,
+                state: self.state,
+                weights: self.weights,
+                phase: self.phase,
+                rule: self.schedule.pricing_rule(),
+            },
+            &mut self.row_heap,
             control,
-        );
+        )
     }
-    reapply_cost_shifts(ctx, eng.state, loop_mut.overlay, eng.ws, control)?;
-    if !place_nonbasics(ctx.lp, eng.state, phase.aux_bounds(), ctx.policy.dual_tol())?
-        && !shift_dual_violations(
-            ctx,
-            eng.state,
-            loop_mut.overlay,
-            loop_mut.schedule,
-            phase.cost_norm(ctx.lp),
-        )?
-    {
-        *phase = settle_dual(ctx, eng, loop_mut, control)?;
-        return Ok(());
+
+    /// Recomputes basic primal values and refreshes the entire infeasible-row max-heap.
+    pub(super) fn recompute_primals(
+        &mut self,
+        aux_bounds: Option<BoxBounds>,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        self.schedule.reset_recompute();
+        self.state.iterate.recompute_primal(
+            self.ctx.lp,
+            &self.state.basis,
+            self.ws,
+            self.ctx.policy,
+            control,
+        )?;
+        enqueue_all_infeasible(
+            self.ctx,
+            self.state,
+            self.weights,
+            aux_bounds,
+            &mut self.row_heap,
+        )
     }
-    recompute_primals(
-        ctx,
-        phase.aux_bounds(),
-        eng,
-        loop_mut.schedule,
-        loop_mut.row_heap,
-        control,
-    )
-}
 
-/// Clears cost shifts, recomputes exact duals, selects working vs box bounds, places nonbasics,
-/// and recomputes basic primals.
-pub(super) fn settle_dual(
-    ctx: SolveContext<'_>,
-    eng: &mut DualEngineMut<'_>,
-    loop_mut: &mut DualLoopMut<'_>,
-    control: &mut RunControl<'_>,
-) -> Result<DualPhase, Error> {
-    loop_mut.overlay.clear();
-    loop_mut.row_heap.clear_rejected();
-    eng.ws.ratio.clear_entry_penalties();
-    eng.state
-        .iterate
-        .recompute_duals(ctx.lp, &eng.state.basis, eng.ws, ctx.policy, control)?;
-    let phase = if is_real_dual_feasible(ctx.lp, eng.state, ctx.policy.dual_tol())? {
-        DualPhase::phase_two(ctx.lp)
-    } else {
-        DualPhase::PhaseOne(BoxBounds::RECESSION)
-    };
-    let _ = place_nonbasics(ctx.lp, eng.state, phase.aux_bounds(), ctx.policy.dual_tol())?;
-    recompute_primals(
-        ctx,
-        phase.aux_bounds(),
-        eng,
-        loop_mut.schedule,
-        loop_mut.row_heap,
-        control,
-    )?;
-    Ok(phase)
-}
-
-/// Applies small decreasing deterministic index/hash-keyed cost shifts to nonbasic columns.
-pub(super) fn apply_dual_perturbation(
-    ctx: SolveContext<'_>,
-    state: &EngineState,
-    overlay: &mut PerturbOverlay,
-    _schedule: &mut LoopSchedule,
-    cost_norm: f64,
-) -> Result<(), Error> {
-    let base_tol = ctx.policy.dual_tol();
-    let cap = PerturbOverlay::max_cost_shift_cap(cost_norm);
-    let col_count = state.basis.partition().col_count();
-    for (col, &status) in state.basis.partition().col_status().iter() {
-        if status.is_basic() {
-            continue;
+    /// Refactorizes the basis, repairing singular slots and preserving untouched dual weights.
+    pub(super) fn rebuild_factor(&mut self, control: &mut RunControl<'_>) -> Result<bool, Error> {
+        let report = self.state.basis.refactorize_or_repair(
+            self.ctx.lp,
+            self.ctx.view,
+            self.ctx.policy,
+            RepairMode::RestingBound,
+            &mut self.ws.lu,
+            control,
+        )?;
+        let intact = report.is_intact();
+        if !intact {
+            self.weights.repair_dual(
+                self.ctx.lp,
+                self.state.basis.partition(),
+                &report.repaired_slots,
+            )?;
         }
-        let cost = ctx.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
-        let mag = overlay.col_magnitude(col, effective_dual_tol(base_tol, cost));
-        let sign = match status {
-            Status::Nonbasic(NonbasicStatus::AtLower) => 1.0,
-            Status::Nonbasic(NonbasicStatus::AtUpper) => -1.0,
-            Status::Nonbasic(
-                NonbasicStatus::Fixed | NonbasicStatus::Free | NonbasicStatus::SuperBasic,
-            )
-            | Status::Basic(_) => continue,
-        };
-        if (overlay.cost_shift_checked(col)? + sign * mag)
-            .abs()
-            .total_cmp(&cap)
-            .is_le()
+        Ok(intact)
+    }
+
+    /// Refreshes dual factorization, duals, active shifts, nonbasic statuses, and basic primals.
+    pub(super) fn refresh_state(&mut self, control: &mut RunControl<'_>) -> Result<(), Error> {
+        self.row_heap.clear_rejected();
+        self.ws.ratio.clear_entry_penalties();
+        if !self.rebuild_factor(control)? {
+            return self.settle_state(control);
+        }
+        self.state.iterate.recompute_duals(
+            self.ctx.lp,
+            &self.state.basis,
+            self.ws,
+            self.ctx.policy,
+            control,
+        )?;
+        if self.phase.is_phase_one() && !self.overlay.is_shifted() {
+            if is_real_dual_feasible(self.ctx.lp, self.state, self.ctx.policy.dual_tol())? {
+                self.phase = DualPhase::phase_two(self.ctx.lp);
+            }
+            if !place_nonbasics(
+                self.ctx.lp,
+                self.state,
+                self.phase.aux_bounds(),
+                self.ctx.policy.dual_tol(),
+            )? {
+                return self.settle_state(control);
+            }
+            return self.recompute_primals(self.phase.aux_bounds(), control);
+        }
+        reapply_cost_shifts(self.ctx, self.state, &self.overlay, self.ws, control)?;
+        if !place_nonbasics(
+            self.ctx.lp,
+            self.state,
+            self.phase.aux_bounds(),
+            self.ctx.policy.dual_tol(),
+        )? && !self.shift_dual_violations()?
         {
-            overlay.add_cost_shift(col_count, col, sign * mag)?;
+            return self.settle_state(control);
         }
+        self.recompute_primals(self.phase.aux_bounds(), control)
     }
-    overlay.escalate(PERTURB_ESCALATE_STEP);
-    Ok(())
+
+    /// Clears cost shifts, recomputes exact duals, selects working vs box bounds, places nonbasics,
+    /// and recomputes basic primals.
+    pub(super) fn settle_state(&mut self, control: &mut RunControl<'_>) -> Result<(), Error> {
+        self.overlay.clear();
+        self.row_heap.clear_rejected();
+        self.ws.ratio.clear_entry_penalties();
+        self.state.iterate.recompute_duals(
+            self.ctx.lp,
+            &self.state.basis,
+            self.ws,
+            self.ctx.policy,
+            control,
+        )?;
+        self.phase = if is_real_dual_feasible(self.ctx.lp, self.state, self.ctx.policy.dual_tol())?
+        {
+            DualPhase::phase_two(self.ctx.lp)
+        } else {
+            DualPhase::PhaseOne(BoxBounds::RECESSION)
+        };
+        let _ = place_nonbasics(
+            self.ctx.lp,
+            self.state,
+            self.phase.aux_bounds(),
+            self.ctx.policy.dual_tol(),
+        )?;
+        self.recompute_primals(self.phase.aux_bounds(), control)
+    }
+
+    /// Applies small decreasing deterministic index/hash-keyed cost shifts to nonbasic columns.
+    pub(super) fn apply_perturbation(&mut self) -> Result<(), Error> {
+        let base_tol = self.ctx.policy.dual_tol();
+        let cap = PerturbOverlay::max_cost_shift_cap(self.phase.cost_norm(self.ctx.lp));
+        let col_count = self.state.basis.partition().col_count();
+        for (col, &status) in self.state.basis.partition().col_status().iter() {
+            if status.is_basic() {
+                continue;
+            }
+            let cost = self.ctx.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
+            let mag = self
+                .overlay
+                .col_magnitude(col, effective_dual_tol(base_tol, cost));
+            let sign = match status {
+                Status::Nonbasic(NonbasicStatus::AtLower) => 1.0,
+                Status::Nonbasic(NonbasicStatus::AtUpper) => -1.0,
+                Status::Nonbasic(
+                    NonbasicStatus::Fixed | NonbasicStatus::Free | NonbasicStatus::SuperBasic,
+                )
+                | Status::Basic(_) => continue,
+            };
+            if (self.overlay.cost_shift_checked(col)? + sign * mag)
+                .abs()
+                .total_cmp(&cap)
+                .is_le()
+            {
+                self.overlay.add_cost_shift(col_count, col, sign * mag)?;
+            }
+        }
+        self.overlay.escalate(PERTURB_ESCALATE_STEP);
+        Ok(())
+    }
+
+    fn shift_dual_violations(&mut self) -> Result<bool, Error> {
+        let base_tol = self.ctx.policy.dual_tol();
+        let base_cap = PerturbOverlay::max_cost_shift_cap(self.phase.cost_norm(self.ctx.lp));
+        let col_count = self.state.basis.partition().col_count();
+        for idx in 0..col_count {
+            let col = Col::new(checked_u32(idx, TableKind::IndexTable)?);
+            let status = self
+                .state
+                .basis
+                .partition()
+                .status(col)
+                .ok_or(Error::DimensionMismatch)?;
+            if status.is_basic() {
+                continue;
+            }
+            let rc = self
+                .state
+                .iterate
+                .reduced_costs
+                .get(col)
+                .copied()
+                .ok_or(Error::DimensionMismatch)?;
+            let cost = self.ctx.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
+            let tol = effective_dual_tol(base_tol, cost);
+            if status.dual_violation(rc, tol).total_cmp(&0.0).is_gt() {
+                let cap = f64_max(base_cap, 1e3 * tol);
+                if (self.overlay.cost_shift_checked(col)? - rc)
+                    .abs()
+                    .total_cmp(&cap)
+                    .is_gt()
+                {
+                    return Ok(false);
+                }
+                self.overlay.add_cost_shift(col_count, col, -rc)?;
+                *self
+                    .state
+                    .iterate
+                    .reduced_costs
+                    .get_mut(col)
+                    .ok_or(Error::DimensionMismatch)? = 0.0;
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Reapplies active cost shifts onto freshly recomputed duals and reduced costs by solving
@@ -416,54 +449,4 @@ pub(crate) fn reapply_cost_shifts(
             .ok_or(Error::DimensionMismatch)? += shift;
     }
     Ok(())
-}
-
-/// Absorbs small residual dual violations into the lazy shift overlay when within `cap`,
-/// returning `false` if any violation exceeds its cap.
-pub(super) fn shift_dual_violations(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    overlay: &mut PerturbOverlay,
-    _schedule: &mut LoopSchedule,
-    cost_norm: f64,
-) -> Result<bool, Error> {
-    let base_tol = ctx.policy.dual_tol();
-    let base_cap = PerturbOverlay::max_cost_shift_cap(cost_norm);
-    let col_count = state.basis.partition().col_count();
-    for idx in 0..col_count {
-        let col = Col::new(checked_u32(idx, TableKind::IndexTable)?);
-        let status = state
-            .basis
-            .partition()
-            .status(col)
-            .ok_or(Error::DimensionMismatch)?;
-        if status.is_basic() {
-            continue;
-        }
-        let rc = state
-            .iterate
-            .reduced_costs
-            .get(col)
-            .copied()
-            .ok_or(Error::DimensionMismatch)?;
-        let cost = ctx.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
-        let tol = effective_dual_tol(base_tol, cost);
-        if status.dual_violation(rc, tol).total_cmp(&0.0).is_gt() {
-            let cap = f64_max(base_cap, 1e3 * tol);
-            if (overlay.cost_shift_checked(col)? - rc)
-                .abs()
-                .total_cmp(&cap)
-                .is_gt()
-            {
-                return Ok(false);
-            }
-            overlay.add_cost_shift(col_count, col, -rc)?;
-            *state
-                .iterate
-                .reduced_costs
-                .get_mut(col)
-                .ok_or(Error::DimensionMismatch)? = 0.0;
-        }
-    }
-    Ok(true)
 }

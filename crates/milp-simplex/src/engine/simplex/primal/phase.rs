@@ -4,6 +4,7 @@
 use milp_core::domain::BoundSide;
 use milp_core::index::{IndexVec, TableKind};
 
+use super::PrimalDriver;
 use super::pricing::EnteringCol;
 use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
 use crate::engine::simplex::perturb::PerturbOverlay;
@@ -221,107 +222,203 @@ pub(super) fn apply_bound_perturbation(
     Ok(())
 }
 
-/// Flips a nonbasic entering variable to its opposite bound without changing the basis.
-pub(super) fn apply_entering_flip(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    overlay: &PerturbOverlay,
-    entering: EnteringCol,
-    travel: f64,
-    ws: &SimplexWorkspace,
-) -> Result<(), Error> {
-    let side = entering.target_side();
-    let primal_step = entering.sign * travel;
-    for &pos in ws.alpha.touched() {
-        let delta = ws.alpha.get(pos).ok_or(Error::DimensionMismatch)?;
-        let bcol = state
-            .basis
-            .partition()
-            .basic_col(pos)
-            .ok_or(Error::DimensionMismatch)?;
-        *state
+impl PrimalDriver<'_> {
+    pub(super) fn apply_bound_perturbation(&mut self) -> Result<(), Error> {
+        apply_bound_perturbation(self.ctx, self.state, &mut self.overlay)
+    }
+
+    pub(super) fn evaluate_phase_and_duals(
+        &mut self,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        self.phase = evaluate_phase_and_duals(
+            self.ctx,
+            self.state,
+            &self.overlay,
+            &mut self.phase_costs,
+            self.ws,
+            control,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn refresh_phase1_state(
+        &mut self,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        self.phase = refresh_phase1_state(
+            self.ctx,
+            self.state,
+            &self.overlay,
+            &mut self.phase_costs,
+            self.ws,
+            control,
+        )?;
+        Ok(())
+    }
+
+    /// Flips a nonbasic entering variable to its opposite bound without changing the basis.
+    pub(super) fn apply_entering_flip(
+        &mut self,
+        entering: EnteringCol,
+        travel: f64,
+    ) -> Result<(), Error> {
+        let side = entering.target_side();
+        let primal_step = entering.sign * travel;
+        for &pos in self.ws.alpha.touched() {
+            let delta = self.ws.alpha.get(pos).ok_or(Error::DimensionMismatch)?;
+            let bcol = self
+                .state
+                .basis
+                .partition()
+                .basic_col(pos)
+                .ok_or(Error::DimensionMismatch)?;
+            *self
+                .state
+                .iterate
+                .primal
+                .get_mut(bcol)
+                .ok_or(Error::DimensionMismatch)? -= primal_step * delta;
+        }
+        let rest = self
+            .overlay
+            .effective_endpoint(self.ctx.lp, entering.col, side)?;
+        *self
+            .state
             .iterate
             .primal
-            .get_mut(bcol)
-            .ok_or(Error::DimensionMismatch)? -= primal_step * delta;
+            .get_mut(entering.col)
+            .ok_or(Error::DimensionMismatch)? = rest;
+        let next_status = match side {
+            BoundSide::Lower => NonbasicStatus::AtLower,
+            BoundSide::Upper => NonbasicStatus::AtUpper,
+        };
+        self.state
+            .basis
+            .set_nonbasic_status(entering.col, next_status)
     }
-    let rest = overlay.effective_endpoint(ctx.lp, entering.col, side)?;
-    *state
-        .iterate
-        .primal
-        .get_mut(entering.col)
-        .ok_or(Error::DimensionMismatch)? = rest;
-    let next_status = match side {
-        BoundSide::Lower => NonbasicStatus::AtLower,
-        BoundSide::Upper => NonbasicStatus::AtUpper,
-    };
-    state.basis.set_nonbasic_status(entering.col, next_status)
+
+    /// Restores exact nonbasic statuses (including `Status::Nonbasic(NonbasicStatus::Fixed)`)
+    /// after clearing bound shifts.
+    pub(super) fn restore_bounds(&mut self) -> Result<(), Error> {
+        if !self.overlay.is_shifted() {
+            return Ok(());
+        }
+        self.overlay.clear();
+        let col_count = self.state.basis.partition().col_count();
+        for idx in 0..col_count {
+            let col = Col::new(checked_u32(idx, TableKind::IndexTable)?);
+            let status = self
+                .state
+                .basis
+                .partition()
+                .status(col)
+                .ok_or(Error::DimensionMismatch)?;
+            if status.is_basic() {
+                continue;
+            }
+            let range = self
+                .ctx
+                .lp
+                .col_bounds(col)
+                .ok_or(Error::DimensionMismatch)?;
+            if range.is_fixed() && status != Status::Nonbasic(NonbasicStatus::Fixed) {
+                self.state
+                    .basis
+                    .set_nonbasic_status(col, NonbasicStatus::Fixed)?;
+            }
+        }
+        self.state
+            .iterate
+            .sync_all_nonbasic(self.ctx.lp, self.state.basis.partition())
+    }
+
+    /// Refactorizes the basis, repairing singular slots and preserving untouched primal weights.
+    pub(super) fn rebuild_factor(&mut self, control: &mut RunControl<'_>) -> Result<bool, Error> {
+        let report = self.state.basis.refactorize_or_repair(
+            self.ctx.lp,
+            self.ctx.view,
+            self.ctx.policy,
+            RepairMode::RestingBound,
+            &mut self.ws.lu,
+            control,
+        )?;
+        let intact = report.is_intact();
+        if !intact {
+            self.weights
+                .repair_primal(self.state.basis.partition(), &report.repaired_slots)?;
+        }
+        Ok(intact)
+    }
+
+    /// Solves `BTRAN` and prices the pivot row, returning `Some(PreparedPrimalPivot)`
+    /// when `FTRAN`/`BTRAN` pivots agree within `1e-7`, or `None` on disagreement.
+    pub(super) fn prepare_pivot(
+        &mut self,
+        entering: EnteringCol,
+        blocking: PrimalBreakpoint,
+        control: &mut RunControl<'_>,
+    ) -> Result<Option<PreparedPrimalPivot>, Error> {
+        let pivot_alpha = self
+            .ws
+            .alpha
+            .get(blocking.pos)
+            .ok_or(Error::DimensionMismatch)?;
+        self.ws.unit.clear();
+        self.ws.unit.set(blocking.pos, 1.0)?;
+        self.state.basis.btran_with(
+            &self.ws.unit,
+            &mut self.ws.rho,
+            self.ctx.policy,
+            &mut self.ws.solve,
+            control,
+        )?;
+        price_row_transpose(self.ctx.lp, &self.ws.rho, &mut self.ws.work_row, control)?;
+        let expected = self
+            .ws
+            .work_row
+            .get(entering.col)
+            .ok_or(Error::DimensionMismatch)?;
+        if !pivots_agree(pivot_alpha, expected) {
+            self.ws.solve.invalidate_spike();
+            return Ok(None);
+        }
+        let ref_norm_sq = primal_ref_norm_sq(self.ws)?;
+        if matches!(self.weights.state(), WeightState::SteepestEdge { .. })
+            && let Err(err) = compute_primal_edge_dots(self.ctx, self.state, self.ws, control)
+        {
+            self.ws.solve.invalidate_spike();
+            return Err(err);
+        }
+        let leaving_bound =
+            self.overlay
+                .effective_endpoint(self.ctx.lp, blocking.col, blocking.side)?;
+        let range = self.overlay.effective_bounds(self.ctx.lp, blocking.col)?;
+        let leaving_status = if range.is_fixed() {
+            NonbasicStatus::Fixed
+        } else {
+            match blocking.side {
+                BoundSide::Lower => NonbasicStatus::AtLower,
+                BoundSide::Upper => NonbasicStatus::AtUpper,
+            }
+        };
+        Ok(Some(PreparedPrimalPivot {
+            expected,
+            ref_norm_sq,
+            leaving_status,
+            leaving_bound,
+        }))
+    }
 }
 
 /// Computes the squared column reference norm `1 + ||alpha||^2` for steepest-edge/Devex updates.
-pub(super) fn primal_ref_norm_sq(ws: &SimplexWorkspace) -> Result<f64, Error> {
+fn primal_ref_norm_sq(ws: &SimplexWorkspace) -> Result<f64, Error> {
     let mut sum = 1.0_f64;
     for &pos in ws.alpha.touched() {
         let v = ws.alpha.get(pos).ok_or(Error::DimensionMismatch)?;
         sum += v * v;
     }
     Ok(sum)
-}
-
-/// Restores exact nonbasic statuses (including `Status::Nonbasic(NonbasicStatus::Fixed)`) after clearing bound shifts.
-pub(super) fn restore_nonbasic_bounds(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    overlay: &mut PerturbOverlay,
-) -> Result<(), Error> {
-    if !overlay.is_shifted() {
-        return Ok(());
-    }
-    overlay.clear();
-    let col_count = state.basis.partition().col_count();
-    for idx in 0..col_count {
-        let col = Col::new(checked_u32(idx, TableKind::IndexTable)?);
-        let status = state
-            .basis
-            .partition()
-            .status(col)
-            .ok_or(Error::DimensionMismatch)?;
-        if status.is_basic() {
-            continue;
-        }
-        let range = ctx.lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-        if range.is_fixed() && status != Status::Nonbasic(NonbasicStatus::Fixed) {
-            state
-                .basis
-                .set_nonbasic_status(col, NonbasicStatus::Fixed)?;
-        }
-    }
-    state
-        .iterate
-        .sync_all_nonbasic(ctx.lp, state.basis.partition())
-}
-
-/// Refactorizes the basis, repairing singular slots and preserving untouched primal weights.
-pub(super) fn rebuild_primal_factor(
-    ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    weights: &mut EdgeWeightEngine<Col>,
-    ws: &mut SimplexWorkspace,
-    control: &mut RunControl<'_>,
-) -> Result<bool, Error> {
-    let report = state.basis.refactorize_or_repair(
-        ctx.lp,
-        ctx.view,
-        ctx.policy,
-        RepairMode::RestingBound,
-        &mut ws.lu,
-        control,
-    )?;
-    let intact = report.is_intact();
-    if !intact {
-        weights.repair_primal(state.basis.partition(), &report.repaired_slots)?;
-    }
-    Ok(intact)
 }
 
 /// Updates primal edge weights after an accepted pivot, resetting on overflow.
@@ -345,70 +442,11 @@ pub(crate) fn finish_primal_weights(
     Ok(())
 }
 
-/// Borrowed overlay and edge-weight state passed into [`prepare_primal_pivot`].
-#[derive(Clone, Copy)]
-pub(super) struct PrimalPivotEnv<'a> {
-    pub(super) overlay: &'a PerturbOverlay,
-    pub(super) weights: &'a EdgeWeightEngine<Col>,
-}
-
-/// Verified pivot data returned by [`prepare_primal_pivot`].
+/// Verified pivot data returned by [`PrimalDriver::prepare_pivot`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PreparedPrimalPivot {
     pub(super) expected: f64,
     pub(super) ref_norm_sq: f64,
     pub(super) leaving_status: NonbasicStatus,
     pub(super) leaving_bound: f64,
-}
-
-/// Solves `BTRAN` and prices the pivot row, returning `Some(PreparedPrimalPivot)`
-/// when `FTRAN`/`BTRAN` pivots agree within `1e-7`, or `None` on disagreement.
-pub(super) fn prepare_primal_pivot(
-    ctx: SolveContext<'_>,
-    state: &EngineState,
-    env: PrimalPivotEnv<'_>,
-    pair: (EnteringCol, PrimalBreakpoint),
-    ws: &mut SimplexWorkspace,
-    control: &mut RunControl<'_>,
-) -> Result<Option<PreparedPrimalPivot>, Error> {
-    let PrimalPivotEnv { overlay, weights } = env;
-    let (entering, blocking) = pair;
-    let pivot_alpha = ws.alpha.get(blocking.pos).ok_or(Error::DimensionMismatch)?;
-    ws.unit.clear();
-    ws.unit.set(blocking.pos, 1.0)?;
-    state
-        .basis
-        .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
-    price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, control)?;
-    let expected = ws
-        .work_row
-        .get(entering.col)
-        .ok_or(Error::DimensionMismatch)?;
-    if !pivots_agree(pivot_alpha, expected) {
-        ws.solve.invalidate_spike();
-        return Ok(None);
-    }
-    let ref_norm_sq = primal_ref_norm_sq(ws)?;
-    if matches!(weights.state(), WeightState::SteepestEdge { .. })
-        && let Err(err) = compute_primal_edge_dots(ctx, state, ws, control)
-    {
-        ws.solve.invalidate_spike();
-        return Err(err);
-    }
-    let leaving_bound = overlay.effective_endpoint(ctx.lp, blocking.col, blocking.side)?;
-    let range = overlay.effective_bounds(ctx.lp, blocking.col)?;
-    let leaving_status = if range.is_fixed() {
-        NonbasicStatus::Fixed
-    } else {
-        match blocking.side {
-            BoundSide::Lower => NonbasicStatus::AtLower,
-            BoundSide::Upper => NonbasicStatus::AtUpper,
-        }
-    };
-    Ok(Some(PreparedPrimalPivot {
-        expected,
-        ref_norm_sq,
-        leaving_status,
-        leaving_bound,
-    }))
 }

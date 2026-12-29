@@ -5,6 +5,7 @@ use milp_core::domain::BoundSide;
 use milp_core::index::TableKind;
 use milp_core::util::{f64_max, f64_min};
 
+use super::DualDriver;
 use super::bounds::{BoxBounds, LeavingRow, active_range, inspect_leaving_row};
 use super::restore::enqueue_all_infeasible;
 use crate::engine::basis::{Basis, NonbasicStatus, PivotFtranIo, RefactorReason, Status};
@@ -14,7 +15,7 @@ use crate::engine::simplex::pricing::{
     effective_dual_tol, is_genuine_row_entry, pivots_agree, range_width, should_full_rescan,
 };
 use crate::engine::simplex::ratio::DualCandidate;
-use crate::engine::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
+use crate::engine::simplex::row_heap::dual_row_score;
 use crate::engine::simplex::schedule::PricingRule;
 use crate::engine::simplex::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
 use crate::engine::simplex::{EngineState, SimplexWorkspace, SolveContext};
@@ -418,61 +419,85 @@ pub(crate) fn commit_dual_pivot(
     }
 }
 
-/// Target heap/weight/workspace references passed into [`finish_dual_pivot`].
-pub(super) struct FinishPivotIo<'a> {
-    pub(super) weights: &'a mut EdgeWeightEngine<Position>,
-    pub(super) row_heap: &'a mut InfeasibleRowHeap,
-    pub(super) ws: &'a mut SimplexWorkspace,
-}
+impl DualDriver<'_> {
+    pub(super) fn prepare_pivot(
+        &mut self,
+        req: DualPrepReq,
+        control: &mut RunControl<'_>,
+    ) -> Result<Option<PreparedDualPivot>, Error> {
+        prepare_dual_pivot(self.ctx, self.state, self.weights, req, self.ws, control)
+    }
 
-/// Updates the indexed infeasible-row max-heap (incremental vs full rescan) and dual edge
-/// weights after an accepted pivot.
-pub(super) fn finish_dual_pivot(
-    ctx: SolveContext<'_>,
-    state: &EngineState,
-    aux_bounds: Option<BoxBounds>,
-    pivot: WeightPivot<Position>,
-    io: FinishPivotIo<'_>,
-) -> Result<(), Error> {
-    let FinishPivotIo {
-        weights,
-        row_heap,
-        ws,
-    } = io;
-    let outcome = weights.update_dual(pivot, &ws.alpha, &ws.rho, &ws.tau)?;
-    weights.note_devex_entering(pivot.entering);
-    let weights_reset = matches!(outcome, WeightOutcome::ResetRequired);
-    if weights_reset {
-        weights.reset_dual(ctx.lp, state.basis.partition())?;
+    pub(super) fn commit_pivot(
+        &mut self,
+        req: DualCommitReq,
+        control: &mut RunControl<'_>,
+    ) -> Result<Option<CommittedDualPivot>, Error> {
+        commit_dual_pivot(
+            self.ctx,
+            self.state,
+            &mut self.overlay,
+            req,
+            self.ws,
+            control,
+        )
     }
-    let row_count = state.basis.partition().row_count();
-    let floor = weights.floor();
-    let dirty_est = ws
-        .ratio
-        .changed_rows()
-        .len()
-        .saturating_add(ws.alpha.touched_count());
-    if weights_reset || should_full_rescan(dirty_est, row_count) {
-        enqueue_all_infeasible(ctx, state, weights, aux_bounds, row_heap)?;
-    } else {
-        let primal_tol = ctx.policy.primal_tol();
-        let mut refresh = |pos: Position| -> Result<(), Error> {
-            if let Some(row) = inspect_leaving_row(ctx.lp, state, aux_bounds, pos, primal_tol)? {
-                let (_, score) =
-                    dual_row_score(row.excess, row.tol, weights.weight_checked(pos)?, floor);
-                row_heap.update(pos, row.col, score)?;
-            } else {
-                row_heap.remove(pos);
+
+    /// Updates the indexed infeasible-row max-heap (incremental vs full rescan) and dual edge
+    /// weights after an accepted pivot.
+    pub(super) fn finish_pivot(&mut self, pivot: WeightPivot<Position>) -> Result<(), Error> {
+        let aux_bounds = self.phase.aux_bounds();
+        let outcome =
+            self.weights
+                .update_dual(pivot, &self.ws.alpha, &self.ws.rho, &self.ws.tau)?;
+        self.weights.note_devex_entering(pivot.entering);
+        let weights_reset = matches!(outcome, WeightOutcome::ResetRequired);
+        if weights_reset {
+            self.weights
+                .reset_dual(self.ctx.lp, self.state.basis.partition())?;
+        }
+        let row_count = self.state.basis.partition().row_count();
+        let floor = self.weights.floor();
+        let dirty_est = self
+            .ws
+            .ratio
+            .changed_rows()
+            .len()
+            .saturating_add(self.ws.alpha.touched_count());
+        if weights_reset || should_full_rescan(dirty_est, row_count) {
+            enqueue_all_infeasible(
+                self.ctx,
+                self.state,
+                self.weights,
+                aux_bounds,
+                &mut self.row_heap,
+            )?;
+        } else {
+            let primal_tol = self.ctx.policy.primal_tol();
+            let mut refresh = |pos: Position| -> Result<(), Error> {
+                if let Some(row) =
+                    inspect_leaving_row(self.ctx.lp, self.state, aux_bounds, pos, primal_tol)?
+                {
+                    let (_, score) = dual_row_score(
+                        row.excess,
+                        row.tol,
+                        self.weights.weight_checked(pos)?,
+                        floor,
+                    );
+                    self.row_heap.update(pos, row.col, score)?;
+                } else {
+                    self.row_heap.remove(pos);
+                }
+                Ok(())
+            };
+            for &pos in self.ws.ratio.changed_rows() {
+                refresh(pos)?;
             }
-            Ok(())
-        };
-        for &pos in ws.ratio.changed_rows() {
-            refresh(pos)?;
+            for &pos in self.ws.alpha.touched() {
+                refresh(pos)?;
+            }
+            refresh(pivot.leaving)?;
         }
-        for &pos in ws.alpha.touched() {
-            refresh(pos)?;
-        }
-        refresh(pivot.leaving)?;
+        Ok(())
     }
-    Ok(())
 }

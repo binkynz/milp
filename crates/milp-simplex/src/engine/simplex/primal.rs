@@ -14,16 +14,7 @@ pub(super) use self::phase::PrimalPhase;
 #[cfg(test)]
 pub(super) use self::phase::finish_primal_weights;
 #[cfg(not(test))]
-use self::phase::{
-    PrimalPivotEnv, apply_bound_perturbation, apply_entering_flip, evaluate_phase_and_duals,
-    finish_primal_weights, prepare_primal_pivot, rebuild_primal_factor, refresh_phase1_state,
-    restore_nonbasic_bounds,
-};
-#[cfg(test)]
-use self::phase::{
-    PrimalPivotEnv, apply_bound_perturbation, apply_entering_flip, evaluate_phase_and_duals,
-    prepare_primal_pivot, rebuild_primal_factor, refresh_phase1_state, restore_nonbasic_bounds,
-};
+use self::phase::finish_primal_weights;
 #[cfg(not(test))]
 use self::pricing::{
     EnteringCol, PrimalPricingCtx, PrimalStepChoice, PrimalStepCtx, build_unbounded_ray_hint,
@@ -136,7 +127,7 @@ impl PrimalDriver<'_> {
             .iterate
             .sync_all_nonbasic(self.ctx.lp, self.state.basis.partition())?;
         if !self.state.basis.has_factor() {
-            let _ = rebuild_primal_factor(self.ctx, self.state, self.weights, self.ws, control)?;
+            let _ = self.rebuild_factor(control)?;
         }
         let col_count = self.state.basis.partition().col_count();
         let col_u32 = self.state.basis.partition().col_count_u32();
@@ -232,24 +223,10 @@ impl PrimalDriver<'_> {
         travel: f64,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        apply_entering_flip(
-            self.ctx,
-            self.state,
-            &self.overlay,
-            entering,
-            travel,
-            self.ws,
-        )?;
+        self.apply_entering_flip(entering, travel)?;
         self.rejected.clear();
         if self.phase.is_phase_one() {
-            self.phase = refresh_phase1_state(
-                self.ctx,
-                self.state,
-                &self.overlay,
-                &mut self.phase_costs,
-                self.ws,
-                control,
-            )?;
+            self.refresh_phase1_state(control)?;
         }
         self.record_step(travel * entering.rc.abs(), None, control)
     }
@@ -260,19 +237,7 @@ impl PrimalDriver<'_> {
         blocking: PrimalBreakpoint,
         control: &mut RunControl<'_>,
     ) -> Result<Option<PhaseOutcome>, Error> {
-        let env = PrimalPivotEnv {
-            overlay: &self.overlay,
-            weights: self.weights,
-        };
-        let Some(prep) = prepare_primal_pivot(
-            self.ctx,
-            self.state,
-            env,
-            (entering, blocking),
-            self.ws,
-            control,
-        )?
-        else {
+        let Some(prep) = self.prepare_pivot(entering, blocking, control)? else {
             return self.refuse_pivot(entering.col, control);
         };
         let req = PivotRequest {
@@ -322,14 +287,7 @@ impl PrimalDriver<'_> {
                             .get_mut(blocking.col)
                             .ok_or(Error::DimensionMismatch)? -= old_cost;
                     }
-                    self.phase = refresh_phase1_state(
-                        self.ctx,
-                        self.state,
-                        &self.overlay,
-                        &mut self.phase_costs,
-                        self.ws,
-                        control,
-                    )?;
+                    self.refresh_phase1_state(control)?;
                 }
                 // Basis, iterate, and primal weights are now atomically committed; check limits.
                 if let Some(stop) = control.check_stop() {
@@ -358,7 +316,7 @@ impl PrimalDriver<'_> {
             LoopAction::Continue | LoopAction::SwitchToBland => Ok(()),
             LoopAction::Refactor(_) => self.rebuild(control),
             LoopAction::Perturb => {
-                apply_bound_perturbation(self.ctx, self.state, &mut self.overlay)?;
+                self.apply_bound_perturbation()?;
                 self.rebuild(control)
             }
             LoopAction::UnperturbAndVerify => {
@@ -475,26 +433,14 @@ impl PrimalDriver<'_> {
     }
 
     fn rebuild(&mut self, control: &mut RunControl<'_>) -> Result<(), Error> {
-        let _ = rebuild_primal_factor(self.ctx, self.state, self.weights, self.ws, control)?;
+        let _ = self.rebuild_factor(control)?;
         self.rejected.clear();
         self.evaluate(control)
     }
 
     fn evaluate(&mut self, control: &mut RunControl<'_>) -> Result<(), Error> {
         self.schedule.reset_recompute();
-        self.phase = evaluate_phase_and_duals(
-            self.ctx,
-            self.state,
-            &self.overlay,
-            &mut self.phase_costs,
-            self.ws,
-            control,
-        )?;
-        Ok(())
-    }
-
-    fn restore_bounds(&mut self) -> Result<(), Error> {
-        restore_nonbasic_bounds(self.ctx, self.state, &mut self.overlay)
+        self.evaluate_phase_and_duals(control)
     }
 
     fn is_fresh(&self) -> bool {
