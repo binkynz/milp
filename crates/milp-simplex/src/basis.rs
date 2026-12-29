@@ -29,7 +29,7 @@ use milp_core::util::usize_to_u64;
 pub use self::api::{
     FactorPrecision, PivotOutcome, PivotSpec, RefactorReason, RepairMode, RepairReport,
 };
-use self::api::{RepairCtx, build_basis_columns, repair_singular_slots, validate_pivot_spec};
+use self::api::{RepairCtx, build_basis_columns, repair_singular_slots};
 #[expect(
     clippy::module_name_repetitions,
     reason = "canonical public function name at module root"
@@ -339,69 +339,7 @@ impl Basis {
         scratch: &mut SolveScratch,
         control: &mut RunControl<'_>,
     ) -> Result<PivotOutcome, Error> {
-        let _ = self.require_factor()?;
-        validate_pivot_spec(&self.partition, spec)?;
-        let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
-        let update_res = Self::extract_col_scaled(lp, spec.entering, &mut spike).and_then(|()| {
-            let factor = self.factor.as_mut().ok_or(Error::NumericalFailure {
-                stage: Stage::Factorization,
-            })?;
-            self::eta::push_update(
-                factor,
-                spec.leaving,
-                &spike,
-                policy.pivot_tol(),
-                policy.zero_tol(),
-                scratch,
-            )
-        });
-        let spike_nnz = spike.touched_count();
-        let dd_res = if update_res.is_ok()
-            && let Some(dd_basis) = self.factor.as_mut().and_then(|f| f.dd_basis.as_mut())
-        {
-            dd_basis.replace_col(spec.leaving, &spike)
-        } else {
-            Ok(())
-        };
-        spike.clear();
-        scratch.marks_row = spike;
-        if let Err(err) = dd_res {
-            self.clear_factor(RefactorReason::BasisReset);
-            return Err(err);
-        }
-
-        match update_res {
-            Ok(()) => {
-                let _ = self
-                    .partition
-                    .swap(spec.leaving, spec.entering, spec.leaving_status)?;
-                self.singular_slots.remove(spec.leaving);
-                if !control.charge_ops(
-                    CounterFamily::Update,
-                    Ops::new(usize_to_u64(spike_nnz.max(1))),
-                ) {
-                    return Err(Error::LimitReached);
-                }
-                Ok(
-                    match self::api::check_refactor_trigger(
-                        self.factor.as_ref(),
-                        policy,
-                        spec.residual,
-                    ) {
-                        Some(reason) => {
-                            self.need_refactor = Some(reason);
-                            PivotOutcome::NeedsRefactor(reason)
-                        }
-                        None => PivotOutcome::Applied,
-                    },
-                )
-            }
-            Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {
-                self.need_refactor = Some(RefactorReason::SingularUpdate);
-                Ok(PivotOutcome::SingularUpdate)
-            }
-            Err(other) => Err(other),
-        }
+        self.pivot_with_floor(lp, spec, policy, policy.pivot_tol(), scratch, control)
     }
 
     /// Resets the basis to all-logical and immediately factorizes it.

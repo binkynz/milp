@@ -1,14 +1,19 @@
 //! Public basis policy/outcome types and basis-column extraction helper.
 
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::BitSet;
+use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
 use super::Basis;
 use super::lu::{Factorization, SingularInfo};
 use super::lu_build::RawLines;
 use super::partition::{Partition, Status};
+use super::solve::SolveScratch;
 use crate::lp::{ScaledLp, WorkingView};
-use crate::types::{Col, ColumnKind, Error, LpRow, Policy, Position, classify_col, logical_col};
+use crate::types::{
+    Col, ColumnKind, Error, LpRow, Policy, Position, RunControl, Stage, classify_col, logical_col,
+};
 
 /// Floating-point precision tier used by basis factorization.
 #[non_exhaustive]
@@ -141,6 +146,89 @@ impl Basis {
             && self.factor.as_ref().is_some_and(|f| f.dd_basis.is_none())
         {
             self.clear_factor(RefactorReason::BasisReset);
+        }
+    }
+
+    /// Applies one basis exchange using an explicit pivot magnitude floor for the eta update.
+    ///
+    /// Callers accepting a sub-`policy.pivot_tol()` floor must still verify iterates on a fresh
+    /// factorization before certification.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit pivot_floor and workspace threading matches Basis::pivot_with"
+    )]
+    pub(crate) fn pivot_with_floor(
+        &mut self,
+        lp: &ScaledLp,
+        spec: PivotSpec,
+        policy: &Policy,
+        pivot_floor: f64,
+        scratch: &mut SolveScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<PivotOutcome, Error> {
+        if !pivot_floor.is_finite() || pivot_floor.total_cmp(&0.0).is_le() {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Factorization,
+            });
+        }
+        let _ = self.require_factor()?;
+        validate_pivot_spec(&self.partition, spec)?;
+        let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
+        let update_res = Self::extract_col_scaled(lp, spec.entering, &mut spike).and_then(|()| {
+            let factor = self.factor.as_mut().ok_or(Error::NumericalFailure {
+                stage: Stage::Factorization,
+            })?;
+            super::eta::push_update(
+                factor,
+                spec.leaving,
+                &spike,
+                pivot_floor,
+                policy.zero_tol(),
+                scratch,
+            )
+        });
+        let spike_nnz = spike.touched_count();
+        let dd_res = if update_res.is_ok()
+            && let Some(dd_basis) = self.factor.as_mut().and_then(|f| f.dd_basis.as_mut())
+        {
+            dd_basis.replace_col(spec.leaving, &spike)
+        } else {
+            Ok(())
+        };
+        spike.clear();
+        scratch.marks_row = spike;
+        if let Err(err) = dd_res {
+            self.clear_factor(RefactorReason::BasisReset);
+            return Err(err);
+        }
+
+        match update_res {
+            Ok(()) => {
+                let _ = self
+                    .partition
+                    .swap(spec.leaving, spec.entering, spec.leaving_status)?;
+                self.singular_slots.remove(spec.leaving);
+                if !control.charge_ops(
+                    CounterFamily::Update,
+                    Ops::new(usize_to_u64(spike_nnz.max(1))),
+                ) {
+                    return Err(Error::LimitReached);
+                }
+                Ok(
+                    match check_refactor_trigger(self.factor.as_ref(), policy, spec.residual) {
+                        Some(reason) => {
+                            self.need_refactor = Some(reason);
+                            PivotOutcome::NeedsRefactor(reason)
+                        }
+                        None => PivotOutcome::Applied,
+                    },
+                )
+            }
+            Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {
+                self.need_refactor = Some(RefactorReason::SingularUpdate);
+                Ok(PivotOutcome::SingularUpdate)
+            }
+            Err(other) => Err(other),
         }
     }
 }

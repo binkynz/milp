@@ -1281,3 +1281,105 @@ fn presolve_warm_fallback_respects_stop_and_basis_progress() {
         Some(LpOutcome::Optimal(_))
     ));
 }
+
+#[test]
+fn free_variable_unbounded_lp_certifies_all_modes() {
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let unb_free = b.add_var(iv(None, None), -1).expect("free");
+    let unb_x = b.add_var(iv(Some(0), None), -2).expect("x");
+    let unb_y = b.add_var(iv(Some(0), None), 1).expect("y");
+    let unb_box = b.add_var(iv(Some(1), Some(4)), -3).expect("box");
+    let unb_hi = b.add_var(iv(None, Some(2)), 2).expect("hi");
+    let _ = b
+        .add_row_with_entries(
+            iv(Some(2), Some(2)),
+            &[(unb_free, 1), (unb_x, -1), (unb_y, 1)],
+        )
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(
+            iv(Some(1), None),
+            &[(unb_free, 1), (unb_x, 1), (unb_box, 1), (unb_hi, -1)],
+        )
+        .expect("r1");
+    let model = b.build().expect("model");
+    let exec = Execution::Inline;
+
+    for (presolve, engine) in [
+        (crate::types::PresolveMode::Off, EngineKind::Dual),
+        (crate::types::PresolveMode::Off, EngineKind::Primal),
+        (crate::types::PresolveMode::Off, EngineKind::Auto),
+        (crate::types::PresolveMode::Standard, EngineKind::Auto),
+    ] {
+        let policy = Policy::new().with_presolve(presolve).with_engine(engine);
+        let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+        let mut ctrl = run_control_unbounded(&mut clock);
+        let out = solve(&model, &policy, &exec, &mut ctrl);
+        assert!(
+            matches!(out, Ok(LpOutcome::Unbounded(_))),
+            "expected Unbounded for presolve={presolve:?}, engine={engine:?}, got {out:?}"
+        );
+    }
+
+    // Warm handoff from Dual Phase-I exit into Primal must not freeze doubly-bounded box vars.
+    let mut b2 = Model::builder().with_sense(ObjSense::Minimize);
+    let z_free = b2.add_var(iv(None, None), -1).expect("z_free");
+    let z_box = b2.add_var(iv(Some(0), Some(5)), -10).expect("z_box");
+    let z_hi = b2.add_var(iv(None, Some(3)), 4).expect("z_hi");
+    let _ = b2
+        .add_row_with_entries(iv(Some(0), Some(0)), &[(z_free, 1), (z_hi, -1)])
+        .expect("z_r0");
+    let _ = b2
+        .add_row_with_entries(iv(None, Some(6)), &[(z_box, 1)])
+        .expect("z_r1");
+    let m2 = b2.build().expect("m2");
+    let policy = Policy::new().with_presolve(crate::types::PresolveMode::Off);
+    let core = crate::lp::SharedLpCore::new(m2, &policy).expect("core");
+    let view = WorkingView::from_model(core.model());
+    let mut state = crate::simplex::EngineState::logical(view, &policy).expect("st");
+    let row_count = state.basis.partition().row_count();
+    let col_count = state.basis.partition().col_count();
+    let col_u32 = state.basis.partition().col_count_u32();
+    let mut dual_w = crate::simplex::EdgeWeightEngine::new(
+        policy.pricing(),
+        row_count,
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("dw");
+    let mut primal_w = crate::simplex::EdgeWeightEngine::new(
+        policy.pricing(),
+        col_count,
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("pw");
+    let mut ws = crate::simplex::SimplexWorkspace::new();
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let ctx = crate::simplex::SolveContext::new(core.scaled(), view, &policy);
+    let d_out =
+        crate::simplex::solve_dual(ctx, &mut state, &mut dual_w, &mut ws, &mut ctrl).expect("dual");
+    assert!(matches!(
+        d_out,
+        crate::simplex::PhaseOutcome::DualInfeasible { .. }
+    ));
+    let box_col = crate::types::structural_col(z_box);
+    let hi_col = crate::types::structural_col(z_hi);
+    assert_ne!(
+        state.basis.partition().status(box_col),
+        Some(crate::basis::Status::Fixed),
+        "non-fixed doubly-bounded column must not exit Phase-I as Status::Fixed"
+    );
+    assert_ne!(
+        state.basis.partition().status(hi_col),
+        Some(crate::basis::Status::AtLower),
+        "(-inf, b] column must not exit Phase-I as Status::AtLower"
+    );
+    let p_out = crate::simplex::solve_primal(ctx, &mut state, &mut primal_w, &mut ws, &mut ctrl)
+        .expect("primal_handoff");
+    assert!(matches!(
+        p_out,
+        crate::simplex::PhaseOutcome::DualInfeasible { .. }
+    ));
+}

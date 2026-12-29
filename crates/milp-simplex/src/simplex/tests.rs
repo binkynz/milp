@@ -1392,6 +1392,7 @@ fn masked_pivot_rc_and_nan_guard() {
             dual_step: 2.0,
             flip_count: 0,
             expected_pivot: 1.0,
+            pivot_floor: policy.pivot_tol(),
         },
         &policy,
         &mut c_mk,
@@ -1417,10 +1418,10 @@ fn masked_pivot_rc_and_nan_guard() {
             .is_eq()
     );
 
-    // Non-finite work_row entry in collect_dual_candidates returns NumericalFailure.
+    // Non-finite work_row entry in collect_dual_candidates_with_floor returns NumericalFailure.
     ws.work_row.clear();
     ws.work_row.set(structural_col(mk1), f64::NAN).expect("nan");
-    let err = super::dual_step::collect_dual_candidates(
+    let err = super::dual_step::collect_dual_candidates_with_floor(
         SolveContext::new(&lpmk, vmk, &policy),
         &stmk,
         None,
@@ -1431,6 +1432,7 @@ fn masked_pivot_rc_and_nan_guard() {
             excess: -1.0,
             tol: 1e-7,
         },
+        policy.pivot_tol(),
         &mut ws,
     );
     assert!(matches!(
@@ -1508,6 +1510,598 @@ fn bfrt_multi_flip_and_fixed_restore() {
         fx_st.basis.partition().status(structural_col(fx_var)),
         Some(Status::Fixed)
     );
+}
+
+#[test]
+fn dual_tiny_pivot_retry_selects_unbounded_blocking_col() {
+    let mut b = Model::builder();
+    let nonneg = Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv");
+    let x0 = b.add_var(nonneg, 1).expect("x0");
+    let x1 = b.add_var(nonneg, 1).expect("x1");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(1), Endpoint::Unbounded).expect("r"),
+            &[(x0, 1), (x1, 1)],
+        )
+        .expect("r0");
+    let model = b.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let lp = scaled_lp(view, &policy);
+    let mut state = EngineState::logical(view, &policy).expect("state");
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(structural_col(x0))
+        .expect("rc") = 1.0;
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(structural_col(x1))
+        .expect("rc1") = 1.0;
+
+    let mut ws = SimplexWorkspace::new();
+    ws.ensure_dims(1, lp.bounds().len()).expect("dims");
+    ws.rho.clear();
+    ws.rho.set(LpRow::new(0), -1.0).expect("rho");
+    // |oriented| = 5e-10 is strictly below default pivot_tol (1e-9) and above relaxed floor (1e-11).
+    let tiny = 5e-10_f64;
+    ws.work_row.clear();
+    ws.work_row.set(structural_col(x0), -tiny).expect("wr");
+    let leaving = super::dual_bounds::LeavingRow {
+        position: Position::new(0),
+        col: Col::new(2),
+        bound: 1.0,
+        excess: -1.0,
+        tol: 1e-7,
+    };
+    let ctx = SolveContext::new(&lp, view, &policy);
+
+    // Normal strict pass absorbs infinite slack and returns None with margin == -inf.
+    super::dual_step::collect_dual_candidates_with_floor(
+        ctx,
+        &state,
+        None,
+        leaving,
+        policy.pivot_tol(),
+        &mut ws,
+    )
+    .expect("collect");
+    assert!(
+        ws.ratio
+            .select_dual(PricingRule::Weighted, 1.0, 1e-7)
+            .expect("sel")
+            .is_none()
+    );
+    assert!(
+        ws.ratio
+            .dual_margin(1.0)
+            .total_cmp(&f64::NEG_INFINITY)
+            .is_eq()
+    );
+
+    // Relaxed retry selects the genuine unbounded tiny-pivot column.
+    let sel = super::dual_step::select_dual_with_retry(
+        ctx,
+        &state,
+        None,
+        leaving,
+        PricingRule::Weighted,
+        &mut ws,
+    )
+    .expect("retry")
+    .expect("selected");
+    assert_eq!(sel.entering.col, structural_col(x0));
+    assert!(sel.pivot_floor.total_cmp(&policy.pivot_tol()).is_lt());
+
+    // Bland selects smallest column index among tied tiny candidates on retry.
+    ws.work_row.set(structural_col(x1), -tiny).expect("wr1");
+    let bland = super::dual_step::select_dual_with_retry(
+        ctx,
+        &state,
+        None,
+        leaving,
+        PricingRule::Bland,
+        &mut ws,
+    )
+    .expect("bland")
+    .expect("bland_sel");
+    assert_eq!(bland.entering.col, structural_col(x0));
+}
+
+#[test]
+fn dual_tiny_pivot_retry_negative_guards() {
+    let mut b = Model::builder();
+    let nonneg = Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv");
+    let x0 = b.add_var(nonneg, 1).expect("x0");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(1), Endpoint::Unbounded).expect("r"),
+            &[(x0, 1)],
+        )
+        .expect("r0");
+    let model = b.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let lp = scaled_lp(view, &policy);
+    let mut state = EngineState::logical(view, &policy).expect("state");
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(structural_col(x0))
+        .expect("rc") = 1.0;
+    let mut ws = SimplexWorkspace::new();
+    ws.ensure_dims(1, lp.bounds().len()).expect("dims");
+    ws.rho.clear();
+    ws.rho.set(LpRow::new(0), -1.0).expect("rho");
+    let tiny = 5e-10_f64;
+    let leaving = super::dual_bounds::LeavingRow {
+        position: Position::new(0),
+        col: Col::new(1),
+        bound: 1.0,
+        excess: -1.0,
+        tol: 1e-7,
+    };
+    let ctx = SolveContext::new(&lp, view, &policy);
+
+    // Sub-relaxed-floor noise is rejected.
+    ws.work_row.clear();
+    ws.work_row.set(structural_col(x0), -1e-12).expect("noise");
+    assert!(
+        super::dual_step::select_dual_with_retry(
+            ctx,
+            &state,
+            None,
+            leaving,
+            PricingRule::Weighted,
+            &mut ws,
+        )
+        .expect("noise_retry")
+        .is_none()
+    );
+
+    // Finite dual_margin (box-bounded tiny candidate) does not trigger retry.
+    ws.work_row.clear();
+    ws.work_row.set(structural_col(x0), -tiny).expect("box");
+    assert!(
+        super::dual_step::select_dual_with_retry(
+            ctx,
+            &state,
+            Some(super::dual_bounds::BoxBounds::RECESSION),
+            leaving,
+            PricingRule::Weighted,
+            &mut ws,
+        )
+        .expect("box_retry")
+        .is_none()
+    );
+
+    // Non-finite excess does not trigger retry.
+    let mut inf_leaving = leaving;
+    inf_leaving.excess = f64::NEG_INFINITY;
+    assert!(
+        super::dual_step::select_dual_with_retry(
+            ctx,
+            &state,
+            None,
+            inf_leaving,
+            PricingRule::Weighted,
+            &mut ws,
+        )
+        .expect("inf_retry")
+        .is_none()
+    );
+
+    // relaxed_floor >= pivot_tol disables retry.
+    let tight_policy = Policy::new()
+        .with_scaling(crate::types::ScalingMode::Off)
+        .with_zero_tol(1e-3)
+        .expect("zt")
+        .with_pivot_tol(1e-2)
+        .expect("pt");
+    let tight_ctx = SolveContext::new(&lp, view, &tight_policy);
+    ws.work_row.clear();
+    ws.work_row.set(structural_col(x0), -5e-3).expect("tight");
+    assert!(
+        super::dual_step::select_dual_with_retry(
+            tight_ctx,
+            &state,
+            None,
+            leaving,
+            PricingRule::Weighted,
+            &mut ws,
+        )
+        .expect("tight_retry")
+        .is_none()
+    );
+
+    // inspect_leaving_row rejects non-finite basic primal value.
+    let _ = state
+        .basis
+        .partition_mut()
+        .swap(Position::new(0), structural_col(x0), Status::AtLower)
+        .expect("swap");
+    *state
+        .iterate
+        .primal
+        .get_mut(structural_col(x0))
+        .expect("op") = f64::NEG_INFINITY;
+    assert!(matches!(
+        super::dual_bounds::inspect_leaving_row(
+            &lp,
+            &state,
+            None,
+            Position::new(0),
+            policy.primal_tol(),
+        ),
+        Err(crate::types::Error::NumericalFailure { .. })
+    ));
+}
+
+fn build_relaxed_floor_fixture() -> (Model, Policy) {
+    // Basis B = [x0, x1] = [[1, 1], [1, 2]] has det = 1 and L = [[1, 0], [1, 1]].
+    // Column x2 = [1024, 1025] scales by 2^-10 to [1, 1 + 1/1024], so L^-1 x2 = [1, 1/1024]
+    // and the Forrest-Tomlin eta diagonal is 1/1024 ≈ 9.77e-4, strictly below pivot_tol = 1e-2
+    // yet strictly above relaxed_floor = 1e-5.
+    let mut b = Model::builder();
+    let nonneg = Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv");
+    let x0 = b.add_var(nonneg, 1).expect("x0");
+    let x1 = b.add_var(nonneg, 1).expect("x1");
+    let x2 = b.add_var(nonneg, 5).expect("x2");
+    let eq1 = Interval::new(Endpoint::Finite(1), Endpoint::Finite(1)).expect("r");
+    let _ = b
+        .add_row_with_entries(eq1, &[(x0, 1), (x1, 1), (x2, 1024)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(eq1, &[(x0, 1), (x1, 2), (x2, 1025)])
+        .expect("r1");
+    let policy = Policy::new()
+        .with_scaling(crate::types::ScalingMode::Equilibrate)
+        .with_pivot_tol(1e-2)
+        .expect("pt");
+    (b.build().expect("model"), policy)
+}
+
+#[test]
+fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
+    let (model, policy) = build_relaxed_floor_fixture();
+    let view = WorkingView::from_model(&model);
+    let lp = scaled_lp(view, &policy);
+    let mut state = EngineState::logical(view, &policy).expect("state");
+    let (x0, x1, x2) = (LpCol::new(0), LpCol::new(1), LpCol::new(2));
+    let _ = state
+        .basis
+        .partition_mut()
+        .swap(Position::new(0), structural_col(x0), Status::Fixed)
+        .expect("sw0");
+    let _ = state
+        .basis
+        .partition_mut()
+        .swap(Position::new(1), structural_col(x1), Status::Fixed)
+        .expect("sw1");
+    let mut ws = SimplexWorkspace::new();
+    ws.ensure_dims(2, lp.bounds().len()).expect("dims");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    state
+        .basis
+        .refactorize_with(&lp, &policy, &mut ws.lu, &mut ctrl)
+        .expect("factor");
+    let mut weights = EdgeWeightEngine::<Position>::new(
+        policy.pricing(),
+        state.basis.partition().row_count(),
+        state.basis.partition().col_count_u32(),
+        policy.min_edge_weight(),
+    )
+    .expect("w_new");
+    weights.reset_dual(&lp, state.basis.partition()).expect("w");
+
+    let ctx = SolveContext::new(&lp, view, &policy);
+    ws.unit.clear();
+    ws.unit.set(Position::new(1), 1.0).expect("u");
+    state
+        .basis
+        .btran_with(&ws.unit, &mut ws.rho, &policy, &mut ws.solve, &mut ctrl)
+        .expect("btran");
+    super::pricing::price_row_transpose(&lp, &ws.rho, &mut ws.work_row, ColumnView::All, &mut ctrl)
+        .expect("price");
+    let raw_x2 = ws.work_row.get(structural_col(x2)).expect("rx2");
+    assert!(raw_x2.abs().total_cmp(&policy.pivot_tol()).is_lt());
+    assert!(raw_x2.abs().total_cmp(&1e-5).is_gt());
+
+    // Keep reduced cost non-zero above dual_tol with rc_mag == 0.0 to exercise deferred shift.
+    *state
+        .iterate
+        .reduced_costs
+        .get_mut(structural_col(x2))
+        .expect("rc2") = -1e-3;
+    let dir_excess = if raw_x2.total_cmp(&0.0).is_gt() {
+        1.0
+    } else {
+        -1.0
+    };
+    let leaving = super::dual_bounds::LeavingRow {
+        position: Position::new(1),
+        col: structural_col(x1),
+        bound: 0.0,
+        excess: dir_excess,
+        tol: 1e-7,
+    };
+    let sel = super::dual_step::select_dual_with_retry(
+        ctx,
+        &state,
+        None,
+        leaving,
+        PricingRule::Weighted,
+        &mut ws,
+    )
+    .expect("retry")
+    .expect("selected");
+    assert_eq!(sel.entering.col, structural_col(x2));
+    assert!(sel.pivot_floor.total_cmp(&policy.pivot_tol()).is_lt());
+    assert!(sel.entering.rc_mag.total_cmp(&0.0).is_eq());
+
+    // Cancellation speck filter rejects when |rho^T A_j| <= zero_tol * sum(|rho_r * A_{r,j}|).
+    assert!(!super::pricing::is_genuine_row_entry(
+        &lp,
+        &ws.rho,
+        structural_col(x2),
+        raw_x2.abs(),
+        1e-3,
+    ));
+
+    // prepare_dual_pivot computes the deferred rc shift without mutating reduced_costs.
+    let prep = super::dual_step::prepare_dual_pivot(
+        ctx, &state, &weights, false, leaving, sel, &mut ws, &mut ctrl,
+    )
+    .expect("prep_ok")
+    .expect("prep_some");
+    assert!(prep.entering_rc_shift.is_some());
+    assert!(
+        state
+            .iterate
+            .reduced_costs
+            .get(structural_col(x2))
+            .copied()
+            .expect("rc_untouched")
+            .total_cmp(&-1e-3)
+            .is_eq()
+    );
+
+    // commit_dual_pivot executes the sub-pivot_tol eta update and applies the deferred rc shift.
+    let mut overlay = PerturbOverlay::new(7);
+    let mut schedule = super::schedule::LoopSchedule::dual();
+    let committed = super::dual_step::commit_dual_pivot(
+        ctx,
+        &mut state,
+        &mut overlay,
+        &mut schedule,
+        None,
+        leaving,
+        sel,
+        prep,
+        &mut ws,
+        &mut ctrl,
+    )
+    .expect("commit_ok")
+    .expect("commit_applied");
+    assert!(
+        committed
+            .pivot
+            .pivot_alpha
+            .abs()
+            .total_cmp(&policy.pivot_tol())
+            .is_lt()
+    );
+    assert!(schedule.is_shifted());
+    assert_eq!(
+        state.basis.partition().basic_col(Position::new(1)),
+        Some(structural_col(x2))
+    );
+    crate::basis::Basis::extract_col_scaled(&lp, structural_col(x2), &mut ws.work_col)
+        .expect("ext");
+    state
+        .basis
+        .ftran_with(
+            &ws.work_col,
+            &mut ws.alpha,
+            &policy,
+            &mut ws.solve,
+            &mut ctrl,
+        )
+        .expect("ftran_after_relaxed");
+    let e_slot = ws.alpha.get(Position::new(1)).expect("e_slot");
+    assert!((e_slot - 1.0).abs().total_cmp(&1e-9).is_lt());
+
+    // End-to-end solve_dual certifies Optimal on the same model under default policy.
+    let (out, solved, _, _) = run_dual(
+        view,
+        &Policy::new(),
+        RunLimits::unbounded(),
+        ColumnView::All,
+    );
+    assert_eq!(out, PhaseOutcome::Optimal);
+    let _ = certify_optimal(view, &solved);
+}
+
+#[test]
+fn normalize_nonbasic_statuses_clamps_all_interval_shapes() {
+    let mut b = Model::builder();
+    let v_free = b
+        .add_var(
+            Interval::new(Endpoint::Unbounded, Endpoint::Unbounded).expect("fr"),
+            0,
+        )
+        .expect("v_free");
+    let v_lo = b
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("lo"),
+            0,
+        )
+        .expect("v_lo");
+    let v_hi = b
+        .add_var(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(5)).expect("hi"),
+            0,
+        )
+        .expect("v_hi");
+    let v_box = b
+        .add_var(
+            Interval::new(Endpoint::Finite(1), Endpoint::Finite(4)).expect("bx"),
+            0,
+        )
+        .expect("v_box");
+    let v_fix = b
+        .add_var(
+            Interval::new(Endpoint::Finite(2), Endpoint::Finite(2)).expect("fx"),
+            0,
+        )
+        .expect("v_fix");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(10)).expect("r"),
+            &[(v_free, 1)],
+        )
+        .expect("r0");
+    let model = b.build().expect("m");
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let lp = scaled_lp(view, &policy);
+    let mut state = EngineState::logical(view, &policy).expect("st");
+
+    // Simulate invalid Phase-I exit statuses across every interval shape.
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_free), Status::AtUpper)
+        .expect("s0");
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_lo), Status::AtUpper)
+        .expect("s1");
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_hi), Status::AtLower)
+        .expect("s2");
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_box), Status::Fixed)
+        .expect("s3");
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_fix), Status::Free)
+        .expect("s4");
+    super::dual_bounds::normalize_nonbasic_statuses(&lp, &mut state).expect("norm");
+
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_free)),
+        Some(Status::Free)
+    );
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_lo)),
+        Some(Status::AtLower)
+    );
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_hi)),
+        Some(Status::AtUpper)
+    );
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_box)),
+        Some(Status::AtLower)
+    );
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_fix)),
+        Some(Status::Fixed)
+    );
+
+    // Also clamp SuperBasic on bounded/one-sided/free columns and preserve valid AtUpper on box.
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_box), Status::AtUpper)
+        .expect("s3u");
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_lo), Status::SuperBasic)
+        .expect("s1s");
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_hi), Status::SuperBasic)
+        .expect("s2s");
+    state
+        .basis
+        .set_nonbasic_status(structural_col(v_free), Status::SuperBasic)
+        .expect("s0s");
+    super::dual_bounds::normalize_nonbasic_statuses(&lp, &mut state).expect("norm2");
+
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_box)),
+        Some(Status::AtUpper)
+    );
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_lo)),
+        Some(Status::AtLower)
+    );
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_hi)),
+        Some(Status::AtUpper)
+    );
+    assert_eq!(
+        state.basis.partition().status(structural_col(v_free)),
+        Some(Status::Free)
+    );
+}
+
+#[test]
+fn dual_long_step_tie_break_bfrt_monotonicity_and_ulp_head() {
+    use super::ratio::{DualCandidate, RatioScratch};
+
+    // Deterministic tie-breaking: at equal ratio, Weighted picks largest |oriented|; Bland picks smallest col.
+    let mut ratio = RatioScratch::new();
+    ratio.clear_dual();
+    ratio.push_dual(DualCandidate::new(Col::new(0), 2.0, 1.0, 1e-7, None));
+    ratio.push_dual(DualCandidate::new(Col::new(1), 4.0, 2.0, 1e-7, None));
+    let w = ratio
+        .select_dual(PricingRule::Weighted, 1.0, 1e-7)
+        .expect("w_ok")
+        .expect("w_some");
+    assert_eq!(w.col, Col::new(1));
+    let b = ratio
+        .select_dual(PricingRule::Bland, 1.0, 1e-7)
+        .expect("b_ok")
+        .expect("b_some");
+    assert_eq!(b.col, Col::new(0));
+
+    // BFRT monotonicity: flips accumulate in increasing ratio order until slope <= primal_tol.
+    ratio.clear_dual();
+    ratio.push_dual(DualCandidate::new(Col::new(2), 3.0, 1.0, 1e-9, None));
+    ratio.push_dual(DualCandidate::new(Col::new(0), 1.0, 1.0, 1e-9, Some(2.0)));
+    ratio.push_dual(DualCandidate::new(Col::new(1), 2.0, 1.0, 1e-9, Some(2.0)));
+    let entering = ratio
+        .select_dual(PricingRule::Weighted, 3.0, 1e-7)
+        .expect("bfrt_ok")
+        .expect("bfrt_some");
+    assert_eq!(entering.col, Col::new(1));
+    assert_eq!(ratio.flips().len(), 1);
+    assert_eq!(ratio.flips().first().map(|&(c, _, _)| c), Some(Col::new(0)));
+
+    // 1-ULP rounding edge case where relaxed_floor < ratio(): head is still consumed from slope.
+    ratio.clear_dual();
+    let mut head = DualCandidate::new(Col::new(0), 1.0, 1.0, 0.0, Some(2.0));
+    head.relaxed_floor = 1.0 - 1e-15;
+    ratio.push_dual(head);
+    ratio.push_dual(DualCandidate::new(
+        Col::new(1),
+        1.0 + 1e-14,
+        1.0,
+        0.0,
+        Some(2.0),
+    ));
+    let ulp = ratio
+        .select_dual(PricingRule::Weighted, 3.0, 1e-7)
+        .expect("ulp_ok")
+        .expect("ulp_some");
+    assert_eq!(ulp.col, Col::new(1));
+    assert_eq!(ratio.flips().len(), 1);
+    assert_eq!(ratio.flips().first().map(|&(c, _, _)| c), Some(Col::new(0)));
 }
 
 proptest! {

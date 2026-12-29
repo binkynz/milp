@@ -149,6 +149,7 @@ pub(super) fn primal_push(
                 dual_step,
                 flip_count: 0,
                 expected_pivot,
+                pivot_floor: ctx.policy.pivot_tol(),
             },
             ctx.policy,
             control,

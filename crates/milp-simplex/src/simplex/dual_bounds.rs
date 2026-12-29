@@ -159,26 +159,38 @@ pub(super) fn inspect_leaving_row(
     let range = active_range(lp, aux_bounds, col)?;
     if range.is_lower_finite() {
         let lo = range.lower();
+        let excess = x - lo;
+        if !excess.is_finite() {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Solve,
+            });
+        }
         let tol = effective_primal_tol(base_primal_tol, lo);
         if (lo - x).total_cmp(&tol).is_gt() {
             return Ok(Some(LeavingRow {
                 position,
                 col,
                 bound: lo,
-                excess: x - lo,
+                excess,
                 tol,
             }));
         }
     }
     if range.is_upper_finite() {
         let hi = range.upper();
+        let excess = x - hi;
+        if !excess.is_finite() {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Solve,
+            });
+        }
         let tol = effective_primal_tol(base_primal_tol, hi);
-        if (x - hi).total_cmp(&tol).is_gt() {
+        if excess.total_cmp(&tol).is_gt() {
             return Ok(Some(LeavingRow {
                 position,
                 col,
                 bound: hi,
-                excess: x - hi,
+                excess,
                 tol,
             }));
         }
@@ -278,6 +290,34 @@ pub(super) fn place_nonbasics(
             .ok_or(Error::DimensionMismatch)? = val;
     }
     Ok(feasible)
+}
+
+/// Restores nonbasic columns whose Phase-I box status is invalid under real working bounds
+/// (including `Fixed` on non-fixed intervals, `Free` on bounded intervals, and `SuperBasic`)
+/// without mutating primal values. Downstream callers requiring `(status, primal)` agreement must
+/// resync nonbasic primals (as `solve_primal` does on entry).
+pub(super) fn normalize_nonbasic_statuses(
+    lp: &ScaledLp,
+    state: &mut EngineState,
+) -> Result<(), Error> {
+    let col_count = state.basis.partition().col_count();
+    for idx in 0..col_count {
+        let col = Col::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+        let status = state
+            .basis
+            .partition()
+            .status(col)
+            .ok_or(Error::DimensionMismatch)?;
+        if status.is_basic() {
+            continue;
+        }
+        let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
+        let next = status.sanitize_nonbasic(range);
+        if next != status {
+            state.basis.set_nonbasic_status(col, next)?;
+        }
+    }
+    Ok(())
 }
 
 /// Checks whether a Phase-I optimal zero-violation iterate yields a valid dual Farkas ray hint

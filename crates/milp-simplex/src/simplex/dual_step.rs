@@ -7,6 +7,7 @@ use milp_core::util::f64_max;
 use super::dual_bounds::{BoxBounds, DualPhase, LeavingRow, active_range, inspect_leaving_row};
 use super::dual_restore::enqueue_all_infeasible;
 use super::overlay::PerturbOverlay;
+use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use super::pricing::{
     effective_dual_tol, is_genuine_row_entry, pivots_agree, range_width, should_full_rescan,
 };
@@ -14,8 +15,13 @@ use super::ratio::DualCandidate;
 use super::schedule::{LoopSchedule, PricingRule};
 use super::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
 use super::{EngineState, SimplexWorkspace, SolveContext};
-use crate::basis::{Basis, Status};
+use crate::basis::{Basis, RefactorReason, Status};
 use crate::types::{Error, Position, RunControl, Stage};
+
+/// Multiplier on `zero_tol` defining the minimum relaxed pivot floor during dual retry.
+const RELAXED_ZERO_FACTOR: f64 = 10.0;
+/// Fraction of `pivot_tol` used as the candidate relaxed floor during dual retry.
+const RELAXED_PIVOT_FACTOR: f64 = 1e-3;
 
 /// Selects the leaving primal-infeasible row using steepest-edge/Devex/Dantzig scoring (or
 /// smallest basic column index under Bland's rule).
@@ -62,18 +68,75 @@ pub(super) fn select_leaving_row(
     Ok(best.map(|(row, _)| row))
 }
 
-/// Collects blocking dual ratio-test candidates from `ws.work_row`, applying the column-local
-/// cancellation speck filter and absorbing genuine sub-pivot-tolerance slope.
-pub(super) fn collect_dual_candidates(
+/// Dual ratio-test winner paired with the pivot magnitude floor that admitted it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DualSelection {
+    /// Selected entering candidate column.
+    pub(super) entering: DualCandidate,
+    /// Pivot floor used during candidate collection (`pivot_tol`, or relaxed retry floor).
+    pub(super) pivot_floor: f64,
+}
+
+/// Collects dual ratio-test candidates and selects the entering column, retrying once with a
+/// relaxed floor if an unbounded genuine sub-`pivot_tol` entry or overflowing finite-width slack
+/// caused `dual_margin` to diverge to `-inf`.
+pub(super) fn select_dual_with_retry(
     ctx: SolveContext<'_>,
     state: &EngineState,
     aux_bounds: Option<BoxBounds>,
     leaving: LeavingRow,
+    rule: PricingRule,
+    ws: &mut SimplexWorkspace,
+) -> Result<Option<DualSelection>, Error> {
+    let excess = leaving.excess.abs();
+    let pivot_tol = ctx.policy.pivot_tol();
+    collect_dual_candidates_with_floor(ctx, state, aux_bounds, leaving, pivot_tol, ws)?;
+    if let Some(entering) = ws.ratio.select_dual(rule, excess, leaving.tol)? {
+        return Ok(Some(DualSelection {
+            entering,
+            pivot_floor: pivot_tol,
+        }));
+    }
+    if !excess.is_finite()
+        || ws
+            .ratio
+            .dual_margin(excess)
+            .total_cmp(&f64::NEG_INFINITY)
+            .is_ne()
+    {
+        return Ok(None);
+    }
+    let relaxed_floor = f64_max(
+        ctx.policy.zero_tol() * RELAXED_ZERO_FACTOR,
+        pivot_tol * RELAXED_PIVOT_FACTOR,
+    );
+    if relaxed_floor.total_cmp(&pivot_tol).is_ge() {
+        return Ok(None);
+    }
+    collect_dual_candidates_with_floor(ctx, state, aux_bounds, leaving, relaxed_floor, ws)?;
+    Ok(ws
+        .ratio
+        .select_dual(rule, excess, leaving.tol)?
+        .map(|entering| DualSelection {
+            entering,
+            pivot_floor: relaxed_floor,
+        }))
+}
+
+/// Collects blocking dual ratio-test candidates from `ws.work_row` admitting entries strictly above
+/// `pivot_floor`, applying the column-local cancellation speck filter and absorbing genuine
+/// sub-floor slope.
+pub(super) fn collect_dual_candidates_with_floor(
+    ctx: SolveContext<'_>,
+    state: &EngineState,
+    aux_bounds: Option<BoxBounds>,
+    leaving: LeavingRow,
+    pivot_floor: f64,
     ws: &mut SimplexWorkspace,
 ) -> Result<(), Error> {
     ws.ratio.clear_dual();
     let dir = leaving.direction();
-    let (pivot_tol, zero_tol) = (ctx.policy.pivot_tol(), ctx.policy.zero_tol());
+    let zero_tol = ctx.policy.zero_tol();
     let mut rho_norm = 0.0_f64;
     for &row in ws.rho.touched() {
         let mult = ws.rho.get(row).ok_or(Error::DimensionMismatch)?;
@@ -109,7 +172,7 @@ pub(super) fn collect_dual_candidates(
         }
         let abs_oriented = oriented.abs();
         let width = range_width(active_range(ctx.lp, aux_bounds, col)?);
-        if abs_oriented.total_cmp(&pivot_tol).is_le() {
+        if abs_oriented.total_cmp(&pivot_floor).is_le() {
             if abs_oriented.total_cmp(&speck_zero).is_gt()
                 || is_genuine_row_entry(ctx.lp, &ws.rho, col, abs_oriented, zero_tol)
             {
@@ -148,23 +211,37 @@ pub(super) fn collect_dual_candidates(
     Ok(())
 }
 
+/// Prepared dual pivot quantities computed before basis mutation so rejected pivots leave
+/// `overlay`, `schedule`, and `reduced_costs` untouched.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedDualPivot {
+    /// Primal step applied to the entering column.
+    pub(super) primal_step: f64,
+    /// Dual step applied along `rho` and `work_row`.
+    pub(super) dual_step: f64,
+    /// Expected pivot element from `BTRAN` (`ws.work_row[entering]`).
+    pub(super) expected: f64,
+    /// Optional entering cost shift to apply to the overlay once `apply_pivot_tx` succeeds.
+    pub(super) entering_rc_shift: Option<f64>,
+}
+
 /// Solves `FTRAN` for the entering column, aggregated BFRT bound flips, and dual steepest-edge
-/// `tau`, returning `Some((primal_step, dual_step, expected_pivot))` or `None` on disagreement.
+/// `tau`, returning `Some(PreparedDualPivot)` or `None` on pivot disagreement or floor rejection.
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit dual pivot prep state keeps driver thin without extra wrapper types"
 )]
 pub(super) fn prepare_dual_pivot(
     ctx: SolveContext<'_>,
-    state: &mut EngineState,
+    state: &EngineState,
     weights: &EdgeWeightEngine<Position>,
-    overlay: &mut PerturbOverlay,
-    schedule: &mut LoopSchedule,
+    is_shifted: bool,
     leaving: LeavingRow,
-    entering: DualCandidate,
+    selection: DualSelection,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
-) -> Result<Option<(f64, f64, f64)>, Error> {
+) -> Result<Option<PreparedDualPivot>, Error> {
+    let entering = selection.entering;
     Basis::extract_col_scaled(ctx.lp, entering.col, &mut ws.work_col)?;
     state.basis.ftran_with(
         &ws.work_col,
@@ -181,7 +258,7 @@ pub(super) fn prepare_dual_pivot(
         .work_row
         .get(entering.col)
         .ok_or(Error::DimensionMismatch)?;
-    if !pivots_agree(pivot, expected) || pivot.abs().total_cmp(&ctx.policy.pivot_tol()).is_le() {
+    if !pivots_agree(pivot, expected) || pivot.abs().total_cmp(&selection.pivot_floor).is_le() {
         return Ok(None);
     }
     ws.flip_rhs.clear();
@@ -222,26 +299,81 @@ pub(super) fn prepare_dual_pivot(
         .get(entering.col)
         .copied()
         .ok_or(Error::DimensionMismatch)?;
-    let dual_step = if entering.rc_mag == 0.0 {
+    let (dual_step, entering_rc_shift) = if entering.rc_mag == 0.0 {
         let cost = ctx
             .lp
             .min_cost(entering.col)
             .ok_or(Error::DimensionMismatch)?;
         let tol = effective_dual_tol(ctx.policy.dual_tol(), cost);
-        if (schedule.is_shifted() && rc_ent != 0.0) || rc_ent.abs().total_cmp(&tol).is_gt() {
-            overlay.add_cost_shift(state.basis.partition().col_count(), entering.col, -rc_ent)?;
-            *state
-                .iterate
-                .reduced_costs
-                .get_mut(entering.col)
-                .ok_or(Error::DimensionMismatch)? = 0.0;
-            schedule.set_shift_state(overlay.shift_state());
-        }
-        0.0
+        let shift = ((is_shifted && rc_ent != 0.0) || rc_ent.abs().total_cmp(&tol).is_gt())
+            .then_some(-rc_ent);
+        (0.0, shift)
     } else {
-        leaving.direction() * entering.ratio()
+        (leaving.direction() * entering.ratio(), None)
     };
-    Ok(Some((primal_step, dual_step, expected)))
+    Ok(Some(PreparedDualPivot {
+        primal_step,
+        dual_step,
+        expected,
+        entering_rc_shift,
+    }))
+}
+
+/// Outcome of a committed dual pivot transaction.
+pub(super) struct CommittedDualPivot {
+    pub(super) pivot: WeightPivot<Position>,
+    pub(super) refactor: Option<RefactorReason>,
+}
+
+/// Executes the prepared dual pivot via [`apply_pivot_tx`] and applies any deferred entering
+/// cost shift only after the transaction succeeds. Returns `None` on `SingularSlot`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "disjoint borrows keep driver thin without adding a borrow-bag struct"
+)]
+pub(super) fn commit_dual_pivot(
+    ctx: SolveContext<'_>,
+    state: &mut EngineState,
+    overlay: &mut PerturbOverlay,
+    schedule: &mut LoopSchedule,
+    aux_bounds: Option<BoxBounds>,
+    leaving: LeavingRow,
+    sel: DualSelection,
+    prep: PreparedDualPivot,
+    ws: &mut SimplexWorkspace,
+    control: &mut RunControl<'_>,
+) -> Result<Option<CommittedDualPivot>, Error> {
+    let leaving_range = active_range(ctx.lp, aux_bounds, leaving.col)?;
+    let req = PivotRequest {
+        leaving: leaving.position,
+        entering: sel.entering.col,
+        leaving_status: leaving.leaving_status(leaving_range),
+        leaving_bound: leaving.bound,
+        primal_step: prep.primal_step,
+        dual_step: prep.dual_step,
+        flip_count: ws.ratio.flips().len(),
+        expected_pivot: prep.expected,
+        pivot_floor: sel.pivot_floor,
+    };
+    match apply_pivot_tx(ctx.lp, state, ws, req, ctx.policy, control)? {
+        PivotOutcome::SingularSlot(_) => Ok(None),
+        PivotOutcome::Applied { delta, refactor } => {
+            if let Some(shift) = prep.entering_rc_shift {
+                let col_count = state.basis.partition().col_count();
+                overlay.add_cost_shift(col_count, sel.entering.col, shift)?;
+                schedule.set_shift_state(overlay.shift_state());
+            }
+            Ok(Some(CommittedDualPivot {
+                pivot: WeightPivot {
+                    leaving: delta.leaving_pos,
+                    entering: delta.entering,
+                    pivot_alpha: delta.pivot_elem,
+                    ref_norm_sq: 0.0,
+                },
+                refactor,
+            }))
+        }
+    }
 }
 
 /// Updates the infeasible-row queue (incremental vs full rescan) and dual edge weights after an

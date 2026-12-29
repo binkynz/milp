@@ -31,6 +31,9 @@ pub(super) struct PivotRequest {
     pub(super) flip_count: usize,
     /// Expected pivot element computed from the opposite solve (`BTRAN` vs `FTRAN`).
     pub(super) expected_pivot: f64,
+    /// Strict lower bound on `|pivot_elem|` required for this exchange (`policy.pivot_tol()`
+    /// unless a validated dual retry relaxed the floor).
+    pub(super) pivot_floor: f64,
 }
 
 /// Summary of an applied transactional pivot (changed rows are stored in `ws.ratio.changed_rows()`).
@@ -73,7 +76,9 @@ pub(super) fn apply_pivot_tx(
 ) -> Result<PivotOutcome, Error> {
     let pivot_elem = ws.alpha.get(req.leaving).ok_or(Error::DimensionMismatch)?;
     if !pivots_agree(pivot_elem, req.expected_pivot)
-        || pivot_elem.abs().total_cmp(&policy.pivot_tol()).is_le()
+        || !req.pivot_floor.is_finite()
+        || req.pivot_floor.total_cmp(&0.0).is_le()
+        || pivot_elem.abs().total_cmp(&req.pivot_floor).is_le()
         || !req.primal_step.is_finite()
         || !req.dual_step.is_finite()
     {
@@ -99,7 +104,7 @@ pub(super) fn apply_pivot_tx(
     let scale = f64_max(pivot_elem.abs(), req.expected_pivot.abs());
     let drift = (pivot_elem - req.expected_pivot).abs() / scale;
 
-    let basis_outcome = state.basis.pivot_with(
+    let basis_outcome = state.basis.pivot_with_floor(
         lp,
         PivotSpec {
             leaving: req.leaving,
@@ -108,6 +113,7 @@ pub(super) fn apply_pivot_tx(
             residual: drift,
         },
         policy,
+        req.pivot_floor,
         &mut ws.solve,
         control,
     )?;

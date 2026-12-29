@@ -266,6 +266,7 @@ impl PrimalLoop {
             dual_step: entering.rc / prep.expected,
             flip_count: 0,
             expected_pivot: prep.expected,
+            pivot_floor: ctx.policy.pivot_tol(),
         };
         match apply_pivot_tx(ctx.lp, state, ws, req, ctx.policy, control)? {
             PivotOutcome::SingularSlot(_pos) => {

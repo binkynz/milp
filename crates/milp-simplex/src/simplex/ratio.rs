@@ -258,9 +258,10 @@ impl RatioScratch {
             let bound = head.relaxed_floor;
             let mut best = *head;
             let mut size = 0_usize;
-            for cand in rest
+            for (_, cand) in rest
                 .iter()
-                .take_while(|cand| cand.ratio().total_cmp(&bound).is_le())
+                .enumerate()
+                .take_while(|&(offset, cand)| offset == 0 || cand.ratio().total_cmp(&bound).is_le())
             {
                 size = size.saturating_add(1);
                 if cand.oriented.abs().total_cmp(&best.oriented.abs()).is_gt() {
@@ -270,7 +271,7 @@ impl RatioScratch {
                     slope - width * cand.oriented.abs()
                 });
             }
-            let bucket_end = passed.saturating_add(size.max(1));
+            let bucket_end = passed.saturating_add(size);
             let improves = chosen.is_none_or(|prev| {
                 best.oriented.abs().total_cmp(&stable).is_ge()
                     || best

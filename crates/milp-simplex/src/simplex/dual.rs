@@ -6,18 +6,18 @@
 //! unperturbed iterates on a fresh factorization before declaring `Optimal` or `PrimalInfeasible`.
 
 use super::dual_bounds::{
-    DualPhase, LeavingRow, active_range, build_farkas_hint, build_recession_ray_hint,
-    is_real_dual_feasible, place_nonbasics,
+    DualPhase, LeavingRow, build_farkas_hint, build_recession_ray_hint, is_real_dual_feasible,
+    normalize_nonbasic_statuses, place_nonbasics,
 };
 use super::dual_restore::{
     apply_dual_perturbation, is_pivot_row_consistent, is_primal_consistent, reapply_cost_shifts,
     rebuild_dual_factor, recompute_primals, settle_dual, shift_dual_violations,
 };
 use super::dual_step::{
-    collect_dual_candidates, finish_dual_pivot, prepare_dual_pivot, select_leaving_row,
+    commit_dual_pivot, finish_dual_pivot, prepare_dual_pivot, select_dual_with_retry,
+    select_leaving_row,
 };
 use super::overlay::PerturbOverlay;
-use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use super::pricing::{price_row_transpose, unscale_min_objective};
 use super::schedule::{LoopAction, LoopSchedule, PivotObs, ShiftState};
 use super::weights::{EdgeWeightEngine, WeightPivot};
@@ -54,7 +54,11 @@ pub fn solve_dual(
         overlay: PerturbOverlay::new(DUAL_PERTURB_SEED),
         phase: DualPhase::phase_two(ctx.lp),
     };
-    loop_state.run(ctx, state, weights, ws, control)
+    let outcome = loop_state.run(ctx, state, weights, ws, control);
+    if outcome.is_ok() && loop_state.phase.is_phase_one() {
+        normalize_nonbasic_statuses(ctx.lp, state)?;
+    }
+    outcome
 }
 
 struct DualLoop {
@@ -165,12 +169,9 @@ impl DualLoop {
             .basis
             .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
         price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, ctx.col_view, control)?;
-        collect_dual_candidates(ctx, state, aux_bounds, leaving, ws)?;
         let excess = leaving.excess.abs();
-        let Some(entering) =
-            ws.ratio
-                .select_dual(self.schedule.pricing_rule(), excess, leaving.tol)?
-        else {
+        let rule = self.schedule.pricing_rule();
+        let Some(sel) = select_dual_with_retry(ctx, state, aux_bounds, leaving, rule, ws)? else {
             return self.on_blocked(
                 ctx,
                 state,
@@ -181,43 +182,44 @@ impl DualLoop {
                 control,
             );
         };
-        let Some((primal_step, dual_step, expected)) = prepare_dual_pivot(
+        let Some(prep) = prepare_dual_pivot(
             ctx,
             state,
             weights,
-            &mut self.overlay,
-            &mut self.schedule,
+            self.schedule.is_shifted(),
             leaving,
-            entering,
+            sel,
             ws,
             control,
         )?
         else {
             return self.recover(ctx, state, weights, ws, control);
         };
-        let leaving_range = active_range(ctx.lp, aux_bounds, leaving.col)?;
-        let req = PivotRequest {
-            leaving: leaving.position,
-            entering: entering.col,
-            leaving_status: leaving.leaving_status(leaving_range),
-            leaving_bound: leaving.bound,
-            primal_step,
-            dual_step,
-            flip_count: ws.ratio.flips().len(),
-            expected_pivot: expected,
+        let Some(committed) = commit_dual_pivot(
+            ctx,
+            state,
+            &mut self.overlay,
+            &mut self.schedule,
+            aux_bounds,
+            leaving,
+            sel,
+            prep,
+            ws,
+            control,
+        )?
+        else {
+            return self.recover(ctx, state, weights, ws, control);
         };
-        match apply_pivot_tx(ctx.lp, state, ws, req, ctx.policy, control)? {
-            PivotOutcome::SingularSlot(_pos) => self.recover(ctx, state, weights, ws, control),
-            PivotOutcome::Applied { delta, refactor } => {
-                let pivot = WeightPivot {
-                    leaving: delta.leaving_pos,
-                    entering: delta.entering,
-                    pivot_alpha: delta.pivot_elem,
-                    ref_norm_sq: 0.0,
-                };
-                self.after_pivot(ctx, state, weights, pivot, dual_step, refactor, ws, control)
-            }
-        }
+        self.after_pivot(
+            ctx,
+            state,
+            weights,
+            committed.pivot,
+            prep.dual_step,
+            committed.refactor,
+            ws,
+            control,
+        )
     }
 
     #[expect(

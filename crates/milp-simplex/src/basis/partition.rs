@@ -3,6 +3,7 @@
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 
+use crate::lp::ScaledRange;
 use crate::types::{Coeff, Col, ColumnKind, Error, LpRow, Position, classify_col, logical_col};
 
 /// Partition status of an extended column relative to the active simplex basis.
@@ -58,6 +59,17 @@ impl Status {
             (Endpoint::Finite(_), _) => Self::AtLower,
             (Endpoint::Unbounded, Endpoint::Finite(_)) => Self::AtUpper,
             (Endpoint::Unbounded, Endpoint::Unbounded) => Self::Free,
+        }
+    }
+
+    /// Clamps a nonbasic status to one valid for `range`, preserving already-valid statuses.
+    #[must_use]
+    pub(crate) fn sanitize_nonbasic(self, range: ScaledRange) -> Self {
+        match (self, range.is_lower_finite(), range.is_upper_finite()) {
+            _ if range.is_fixed() => Self::Fixed,
+            (Self::AtUpper, _, true) | (_, false, true) => Self::AtUpper,
+            (_, true, _) => Self::AtLower,
+            (_, false, false) => Self::Free,
         }
     }
 
