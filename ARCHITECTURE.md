@@ -26,8 +26,7 @@ milp-format        milp-simplex   (exact-certified LP engine & certs)         [i
 
 Supporting unpublished crates and standalone sub-projects:
 
-- `dev/milp-testkit` — shared IEEE-754 edge alphabets and deterministic multi-scale LP generators (dev-only) [implemented].
-- `dev/milp-bench` — deterministic benchmark, verification, and regression harness CLI [implemented].
+- `bench/` (`milp-bench`) — deterministic benchmark, verification, and regression harness CLI [implemented].
 - `fuzz/` — independent `cargo-fuzz` workspace targeting MPS parsing/scaling and VIPR checking.
 - `tools/dylint/` — 11 general, `dylint.toml`-driven Dylint lints enforcing architectural and invariant rules.
 - `examples/wasm/` — browser/WebAssembly demo targeting `wasm32-unknown-unknown` [skeleton].
@@ -37,7 +36,7 @@ Boundary rules enforced by `just check-boundaries`:
 - `milp-exact` has zero default dependencies.
 - `milp-core` and default `milp-simplex` do not depend on `num-bigint`, `flate2`, `serde`, or `clap`.
 - `milp` default features exclude `milp-format`, `clap`, `tracing`, `num-bigint`, and `flate2`.
-- Published crates never list `milp-testkit` or `milp-bench` as normal dependencies.
+- Published crates never list `milp-bench` as a normal dependency.
 
 ## `milp::engine` Downward DAG *(planned — currently module stubs)*
 

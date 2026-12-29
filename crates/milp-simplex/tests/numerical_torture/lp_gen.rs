@@ -11,31 +11,31 @@ use milp_core::rng::DeterministicRng;
 
 /// Raw exact constraint row pairing unique `(var_index, coeff)` entries with activity bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RawRow {
+pub(super) struct RawRow {
     /// Nonzero `(variable_slot, coefficient)` terms with unique ascending variable slots.
-    pub entries: Vec<(usize, i64)>,
+    pub(super) entries: Vec<(usize, i64)>,
     /// Allowed row activity interval.
-    pub bounds: Interval<i64>,
+    pub(super) bounds: Interval<i64>,
 }
 
 /// Raw exact `i64` linear program specification produced by [`MultiScaleLpGenerator`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RawLpSpec {
+pub(super) struct RawLpSpec {
     /// Optimization direction.
-    pub sense: ObjSense,
+    pub(super) sense: ObjSense,
     /// Constant objective offset.
-    pub obj_offset: i64,
+    pub(super) obj_offset: i64,
     /// Objective coefficients indexed by variable slot `0..var_bounds.len()`.
-    pub obj: Vec<i64>,
+    pub(super) obj: Vec<i64>,
     /// Variable bound intervals indexed by variable slot.
-    pub var_bounds: Vec<Interval<i64>>,
+    pub(super) var_bounds: Vec<Interval<i64>>,
     /// Constraint rows in generation order.
-    pub rows: Vec<RawRow>,
+    pub(super) rows: Vec<RawRow>,
 }
 
 /// Problem family produced by [`MultiScaleLpGenerator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LpFamily {
+pub(super) enum LpFamily {
     /// Coefficients and bounds drawn log-uniformly across `1..=10^9`.
     MultiScale,
     /// Objective coefficients spanning 6+ orders of magnitude.
@@ -48,14 +48,14 @@ pub enum LpFamily {
 
 /// Deterministic generator producing multi-scale and ill-conditioned [`RawLpSpec`] values.
 #[derive(Clone, Debug)]
-pub struct MultiScaleLpGenerator {
+pub(super) struct MultiScaleLpGenerator {
     rng: DeterministicRng,
 }
 
 impl MultiScaleLpGenerator {
     /// Creates a generator seeded deterministically from `seed`.
     #[must_use]
-    pub const fn new(seed: u64) -> MultiScaleLpGenerator {
+    pub(super) const fn new(seed: u64) -> MultiScaleLpGenerator {
         MultiScaleLpGenerator {
             rng: DeterministicRng::new(seed),
         }
@@ -63,7 +63,7 @@ impl MultiScaleLpGenerator {
 
     /// Generates a [`RawLpSpec`] from `family` with `rows` constraints and `vars` variables.
     #[must_use]
-    pub fn generate(&mut self, family: LpFamily, rows: usize, vars: usize) -> RawLpSpec {
+    pub(super) fn generate(&mut self, family: LpFamily, rows: usize, vars: usize) -> RawLpSpec {
         let rows = rows.max(1);
         let vars = vars.max(2);
         match family {

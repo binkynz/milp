@@ -1,4 +1,4 @@
-//! Differential oracle and numerical torture tests over `milp-testkit` generators
+//! Differential oracle and numerical torture tests over deterministic multi-scale LP generators
 //! plus hand-crafted ill-scaled, Hilbert-like, large-offset, Min/Max, and ranged/free/fixed cases.
 
 use milp_core::clock::{DetClock, FamilyWeights};
@@ -9,7 +9,10 @@ use milp_simplex::{
     BoundError, CertValue, EngineKind, Error, LpCol, LpOutcome, Model, Policy, RunControl,
     RunLimits, ScalingMode, WorkingView, solve,
 };
-use milp_testkit::lp_gen::{LpFamily, MultiScaleLpGenerator, RawLpSpec};
+#[path = "numerical_torture/lp_gen.rs"]
+mod lp_gen;
+
+use lp_gen::{LpFamily, MultiScaleLpGenerator, RawLpSpec};
 
 const ITER_CAP: u64 = 5_000;
 

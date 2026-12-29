@@ -20,8 +20,7 @@ A pure safe Rust, deterministic, exact LP and MILP solver.
 | `milp-simplex` | Yes | Implemented | Exact-certified LP solver (presolve, dual, primal, sifting, barrier, crossover) |
 | `milp` | Yes | Skeleton | Planned MILP engine (presolve, cuts, symmetry, heuristics, search, API) |
 | `milp-cli` | Yes | Skeleton | Planned command-line interface with automatic multi-core execution |
-| `milp-testkit` | No | Implemented | Shared IEEE-754 edge alphabets and deterministic multi-scale LP generators |
-| `milp-bench` | No | Skeleton | Planned benchmark harness and regression comparison CLI |
+| `milp-bench` | No | Implemented | Deterministic benchmark, verification, and regression harness CLI |
 
 Additional sub-projects live in `fuzz/` (libFuzzer targets for MPS and VIPR codecs), `tools/dylint/` (11 custom structural lints), and `examples/wasm/` (WebAssembly demo skeleton).
 

@@ -17,7 +17,6 @@ max_mut_borrows = 3
 nan_allowed_modules = [
     "milp_core::units",
     "milp_core::util",
-    "milp_testkit::numeric",
 ]
 
 [indexing_slicing_allowlist]

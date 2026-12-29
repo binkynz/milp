@@ -480,18 +480,9 @@ version = "0.1.0-dev"
 dependencies = [
  "milp-core",
  "milp-exact",
- "milp-testkit",
  "proptest",
  "thiserror",
  "tracing",
-]
-
-[[package]]
-name = "milp-testkit"
-version = "0.1.0-dev"
-dependencies = [
- "milp-core",
- "milp-exact",
 ]
 
 [[package]]

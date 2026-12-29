@@ -86,9 +86,9 @@ check-boundaries:
     forbid_dep milp-format "" "clap" "clap must not leak into milp-format"
     forbid_dep milp "" "milp-format|serde|clap|tracing|num-bigint|flate2" "default milp features must exclude format/serde/clap/tracing/num-bigint/flate2"
 
-    # No testkit or bench crate in normal deps of any published crate.
+    # No bench crate in normal deps of any published crate.
     for pub_crate in milp-exact milp-core milp-format milp-simplex milp milp-cli; do
-        forbid_dep "$pub_crate" "--all-features" "milp-testkit|milp-bench" "unpublished helper crate must not be a normal dependency of $pub_crate"
+        forbid_dep "$pub_crate" "--all-features" "milp-bench" "unpublished helper crate must not be a normal dependency of $pub_crate"
     done
 
     # Optional module graph check when cargo-modules is installed.
@@ -366,22 +366,25 @@ check-hygiene:
 
     seen_allowlisted = set()
     failed = False
-    for base in ("crates", "dev"):
-        for p in sorted(pathlib.Path(base).glob("*/src/**/*.rs")):
-            rel = p.as_posix()
-            if "tests" in p.parts or p.name in {"tests.rs", "fixtures.rs"}:
-                continue
-            loc = prod_loc(p)
-            if loc > warn_limit:
-                print(f"WARN: prod file > {warn_limit} LOC: {rel} ({loc} LOC)")
-            if rel in allowlist:
-                seen_allowlisted.add(rel)
-                if loc <= hard_limit:
-                    print(f"HYGIENE VIOLATION: allowlisted file is now <= {hard_limit} LOC ({loc}); remove from allowlist: {rel}")
-                    failed = True
-            elif loc > hard_limit:
-                print(f"HYGIENE VIOLATION: prod file > {hard_limit} LOC ({loc}): {rel}")
+    prod_paths = sorted(
+        list(pathlib.Path("crates").glob("*/src/**/*.rs"))
+        + list(pathlib.Path("bench/src").glob("**/*.rs"))
+    )
+    for p in prod_paths:
+        rel = p.as_posix()
+        if "tests" in p.parts or p.name in {"tests.rs", "fixtures.rs"}:
+            continue
+        loc = prod_loc(p)
+        if loc > warn_limit:
+            print(f"WARN: prod file > {warn_limit} LOC: {rel} ({loc} LOC)")
+        if rel in allowlist:
+            seen_allowlisted.add(rel)
+            if loc <= hard_limit:
+                print(f"HYGIENE VIOLATION: allowlisted file is now <= {hard_limit} LOC ({loc}); remove from allowlist: {rel}")
                 failed = True
+        elif loc > hard_limit:
+            print(f"HYGIENE VIOLATION: prod file > {hard_limit} LOC ({loc}): {rel}")
+            failed = True
 
     for rel in sorted(allowlist - seen_allowlisted):
         print(f"HYGIENE VIOLATION: allowlisted file is missing; remove from allowlist: {rel}")

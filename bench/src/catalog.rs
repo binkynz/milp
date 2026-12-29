@@ -86,10 +86,7 @@ impl Selector {
     }
 
     fn manifest_path(file: &str) -> PathBuf {
-        let rel = Path::new("dev")
-            .join("milp-bench")
-            .join("manifests")
-            .join(file);
+        let rel = Path::new("bench").join("manifests").join(file);
         if rel.exists() {
             return rel;
         }
@@ -155,7 +152,7 @@ pub struct Netlib {
 }
 
 impl Netlib {
-    /// Default manifest path (`dev/milp-bench/manifests/netlib.tsv` or crate root).
+    /// Default manifest path (`bench/manifests/netlib.tsv` or crate root).
     #[must_use]
     pub fn default_path() -> PathBuf {
         Selector::manifest_path("netlib.tsv")
@@ -265,7 +262,7 @@ pub struct Miplib {
 }
 
 impl Miplib {
-    /// Default manifest path (`dev/milp-bench/manifests/miplib.tsv` or crate root).
+    /// Default manifest path (`bench/manifests/miplib.tsv` or crate root).
     #[must_use]
     pub fn default_path() -> PathBuf {
         Selector::manifest_path("miplib.tsv")
