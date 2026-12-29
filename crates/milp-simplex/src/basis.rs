@@ -20,10 +20,9 @@ mod solve_sweep;
 mod tests;
 
 use milp_core::clock::{CounterFamily, Ops};
-use milp_core::domain::Interval;
 use milp_core::index::{BitSet, CapacityError, TableKind};
 use milp_core::sparse::Scattered;
-use milp_core::util::{u32_to_usize, usize_to_u64};
+use milp_core::util::usize_to_u64;
 
 pub use self::api::{
     FactorPrecision, PivotOutcome, PivotSpec, RefactorReason, RepairMode, RepairReport,
@@ -34,7 +33,8 @@ use self::api::{RepairCtx, build_basis_columns, repair_singular_slots, validate_
     reason = "canonical public function name at module root"
 )]
 pub use self::crash::{CrashMode, build_crash_basis};
-use self::lu::{FactorResult, Factorization, LuWork, factorize_basis};
+pub use self::lu::LuWork;
+use self::lu::{FactorResult, Factorization, factorize_basis};
 #[expect(
     clippy::module_name_repetitions,
     reason = "canonical public snapshot type name at module root"
@@ -50,17 +50,14 @@ use crate::types::{
 const MAX_REPAIR_ROUNDS: usize = 4;
 
 /// Single-owner basis pairing a [`Partition`] with its sparse LU factor, Forrest-Tomlin etas,
-/// reusable refactor workspace, and refactor diagnostics.
+/// and refactor diagnostics. Heavy refactorization scratch lives in [`LuWork`].
 #[derive(Clone, Debug)]
 pub struct Basis {
     partition: Partition,
     factor: Option<Factorization>,
-    lu_work: LuWork,
     singular_slots: BitSet<Position>,
-    precision: FactorPrecision,
-    markowitz_tol: f64,
     need_refactor: Option<RefactorReason>,
-    initial_max_pivot: f64,
+    precision: FactorPrecision,
 }
 
 impl Basis {
@@ -82,26 +79,28 @@ impl Basis {
         let bounds = model
             .all_var_bounds()
             .keys()
-            .map(|c| view.var_bounds(c).unwrap_or_else(Interval::unbounded));
+            .map(|c| view.var_bounds(c).ok_or(Error::DimensionMismatch))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self::from_partition(
-            Partition::logical_with_bounds(bounds, model.var_count(), model.row_count())?,
+            Partition::logical_with_bounds(
+                bounds.into_iter(),
+                model.var_count(),
+                model.row_count(),
+            )?,
             policy,
         ))
     }
 
     /// Wraps an existing validated `partition` without factoring yet.
     #[must_use]
-    pub fn from_partition(partition: Partition, policy: &Policy) -> Self {
+    pub fn from_partition(partition: Partition, _policy: &Policy) -> Self {
         let row_u32 = partition.row_count_u32();
         Self {
             partition,
             factor: None,
-            lu_work: LuWork::default(),
             singular_slots: BitSet::new(row_u32),
-            precision: FactorPrecision::default(),
-            markowitz_tol: policy.markowitz_tol(),
             need_refactor: Some(RefactorReason::Initial),
-            initial_max_pivot: 0.0,
+            precision: FactorPrecision::default(),
         }
     }
 
@@ -116,6 +115,19 @@ impl Basis {
         self.clear_factor(RefactorReason::BasisReset);
         self.singular_slots.clear();
         &mut self.partition
+    }
+
+    /// Updates the status of a nonbasic column without invalidating cached LU factors.
+    /// # Errors
+    /// Propagates errors from [`Partition::set_nonbasic_status`].
+    pub fn set_nonbasic_status(&mut self, col: Col, status: Status) -> Result<(), Error> {
+        self.partition.set_nonbasic_status(col, status)
+    }
+
+    /// Returns `true` when an active LU factorization is loaded.
+    #[must_use]
+    pub const fn has_factor(&self) -> bool {
+        self.factor.is_some()
     }
 
     /// Captures a cloneable [`BasisSnapshot`] of the current partition.
@@ -145,11 +157,12 @@ impl Basis {
         col: Col,
         out: &mut Scattered<LpRow, f64>,
     ) -> Result<(), Error> {
-        let var_count = u32_to_usize(lp.by_col().line_count());
-        let dim_u32 = lp.by_row().line_count();
+        let var_count = lp.var_count();
+        let dim = lp.row_count();
+        let dim_u32 = lp.row_count_u32();
         out.ensure_len(dim_u32);
         out.clear();
-        match classify_col(var_count, u32_to_usize(dim_u32), col).ok_or(Error::DimensionMismatch)? {
+        match classify_col(var_count, dim, col).ok_or(Error::DimensionMismatch)? {
             ColumnKind::Structural(lp_col) => {
                 let (rows, vals) = lp.col(lp_col).ok_or(Error::DimensionMismatch)?;
                 for (&row, &val) in rows.iter().zip(vals) {
@@ -171,10 +184,11 @@ impl Basis {
         &mut self,
         lp: &ScaledLp,
         policy: &Policy,
+        lu_work: &mut LuWork,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let dim_u32 = lp.by_row().line_count();
-        match self.run_factor_attempt(lp, policy, control)? {
+        let dim_u32 = lp.row_count_u32();
+        match self.run_factor_attempt(lp, policy, lu_work, control)? {
             FactorResult::Factored(factor) => self.install_factor(*factor, false),
             FactorResult::Singular(info) => {
                 self.singular_slots.resize(dim_u32);
@@ -193,22 +207,27 @@ impl Basis {
     /// # Errors
     /// Returns [`Error::SingularBasis`] when rank deficiency cannot be repaired, or propagates
     /// numerical, capacity, dimension, and limit errors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit workspace and RunControl threading matches public API"
+    )]
     pub fn refactorize_or_repair(
         &mut self,
         lp: &ScaledLp,
         view: WorkingView<'_>,
         policy: &Policy,
         mode: RepairMode,
+        lu_work: &mut LuWork,
         control: &mut RunControl<'_>,
     ) -> Result<RepairReport, Error> {
-        let var_count = u32_to_usize(lp.by_col().line_count());
-        let dim_u32 = lp.by_row().line_count();
+        let var_count = lp.var_count();
+        let dim_u32 = lp.row_count_u32();
         let mut repaired_slots = Vec::new();
         self.singular_slots.resize(dim_u32);
         self.singular_slots.clear();
 
         for _ in 0..MAX_REPAIR_ROUNDS {
-            match self.run_factor_attempt(lp, policy, control)? {
+            match self.run_factor_attempt(lp, policy, lu_work, control)? {
                 FactorResult::Factored(factor) => {
                     self.install_factor(*factor, !repaired_slots.is_empty())?;
                     return Ok(RepairReport { repaired_slots });
@@ -345,7 +364,6 @@ impl Basis {
                 Ok(
                     match self::api::check_refactor_trigger(
                         self.factor.as_ref(),
-                        self.initial_max_pivot,
                         policy,
                         spec.residual,
                     ) {
@@ -372,16 +390,14 @@ impl Basis {
         &mut self,
         lp: &ScaledLp,
         policy: &Policy,
+        lu_work: &mut LuWork,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        self.partition = Partition::logical(
-            u32_to_usize(lp.by_col().line_count()),
-            u32_to_usize(lp.by_row().line_count()),
-        )?;
-        self.singular_slots.resize(lp.by_row().line_count());
+        self.partition = Partition::logical(lp.var_count(), lp.row_count())?;
+        self.singular_slots.resize(lp.row_count_u32());
         self.singular_slots.clear();
         self.clear_factor(RefactorReason::BasisReset);
-        self.refactorize_with(lp, policy, control)
+        self.refactorize_with(lp, policy, lu_work, control)
     }
 
     /// Returns `true` when `pos` was flagged singular or repaired on the latest refactor.
@@ -409,10 +425,10 @@ impl Basis {
     pub fn lu_nnz(&self) -> usize {
         self.factor.as_ref().map_or(0, Factorization::lu_nnz)
     }
-    /// Active Markowitz threshold used by the current factorization.
+    /// Active Markowitz threshold used by the current factorization, if loaded.
     #[must_use]
-    pub const fn markowitz_tol(&self) -> f64 {
-        self.markowitz_tol
+    pub fn factor_markowitz_tol(&self) -> Option<f64> {
+        self.factor.as_ref().map(|f| f.active_markowitz_tol)
     }
     /// Configured factorization precision tier.
     #[must_use]
@@ -421,21 +437,22 @@ impl Basis {
     }
 
     fn run_factor_attempt(
-        &mut self,
+        &self,
         lp: &ScaledLp,
         policy: &Policy,
+        lu_work: &mut LuWork,
         control: &mut RunControl<'_>,
     ) -> Result<FactorResult, Error> {
-        let dim = u32_to_usize(lp.by_row().line_count());
-        let (cols, buf) = self.lu_work.build_buffers_mut();
+        let dim = lp.row_count();
+        let (cols, buf) = lu_work.build_buffers_mut();
         build_basis_columns(lp, &self.partition, cols, buf)?;
         control.tallies_mut().refactorizations =
             control.tallies().refactorizations.saturating_add(1);
-        let ops = Ops::new(usize_to_u64(self.lu_work.basis_nnz().max(dim)));
+        let ops = Ops::new(usize_to_u64(lu_work.basis_nnz().max(dim)));
         if !control.charge_ops(CounterFamily::Factorisation, ops) {
             return Err(Error::LimitReached);
         }
-        factorize_basis(dim, policy, policy.markowitz_tol(), &mut self.lu_work)
+        factorize_basis(dim, policy, policy.markowitz_tol(), lu_work)
     }
 
     fn clear_factor(&mut self, reason: RefactorReason) {
@@ -467,8 +484,6 @@ impl Basis {
     ) -> Result<(), Error> {
         let dim_u32 = u32::try_from(factor.dim())
             .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, factor.dim()))?;
-        self.markowitz_tol = factor.active_markowitz_tol;
-        self.initial_max_pivot = factor.max_pivot_entry;
         self.factor = Some(factor);
         self.need_refactor = None;
         self.singular_slots.resize(dim_u32);

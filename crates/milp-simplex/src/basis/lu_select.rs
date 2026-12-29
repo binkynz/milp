@@ -8,8 +8,25 @@ use crate::types::{Error, LpRow, Position};
 /// Maximum Markowitz row/column candidates checked after finding a valid pivot.
 const MAX_SEARCH_CANDIDATES: usize = 5;
 
+#[derive(Clone, Copy)]
+struct MarkowitzPivot {
+    cost: usize,
+    mag: f64,
+    row: LpRow,
+    col: Position,
+    val: f64,
+}
+
+#[derive(Clone, Copy)]
+struct FallbackPivot {
+    mag: f64,
+    row: LpRow,
+    col: Position,
+    val: f64,
+}
+
 struct SearchState {
-    best: Option<(usize, f64, LpRow, Position, f64)>,
+    best: Option<MarkowitzPivot>,
     best_cost: usize,
     after_best: usize,
     stopped: bool,
@@ -36,17 +53,22 @@ impl SearchState {
 
     fn consider(&mut self, deg: usize, cost: usize, row: LpRow, col: Position, val: f64) {
         let mag = val.abs();
-        let better = match self.best {
-            None => true,
-            Some((cc, cm, cr, cl, _)) => cc
+        let better = self.best.is_none_or(|cur| {
+            cur.cost
                 .cmp(&cost)
-                .then_with(|| mag.total_cmp(&cm))
-                .then_with(|| cr.cmp(&row))
-                .then_with(|| cl.cmp(&col))
-                .is_gt(),
-        };
+                .then_with(|| mag.total_cmp(&cur.mag))
+                .then_with(|| cur.row.cmp(&row))
+                .then_with(|| cur.col.cmp(&col))
+                .is_gt()
+        });
         if better {
-            self.best = Some((cost, mag, row, col, val));
+            self.best = Some(MarkowitzPivot {
+                cost,
+                mag,
+                row,
+                col,
+                val,
+            });
             self.best_cost = cost;
             let dm = deg.saturating_sub(1);
             if cost <= 1 || cost <= dm.saturating_mul(dm) {
@@ -90,8 +112,8 @@ impl Active {
                 }
             }
         }
-        if let Some((_, _, row, col, val)) = state.best {
-            return Ok(Some((row, col, val)));
+        if let Some(piv) = state.best {
+            return Ok(Some((piv.row, piv.col, piv.val)));
         }
         self.select_fallback(pivot_tol)
     }
@@ -178,7 +200,7 @@ impl Active {
         let mut cursor = self.row_deg.head(1);
         while let Some(row) = cursor {
             let next = self.row_deg.next(row);
-            if self.row_done.get(row).copied().unwrap_or(true) || self.matrix.row_len(row) != 1 {
+            if self.row_done.contains(row) || self.matrix.row_len(row) != 1 {
                 self.row_deg.remove(row);
                 cursor = next;
                 continue;
@@ -187,7 +209,7 @@ impl Active {
                 .matrix
                 .row_entry(row, 0)
                 .ok_or(Error::DimensionMismatch)?;
-            if self.col_done.get(col).copied().unwrap_or(true) {
+            if self.col_done.contains(col) {
                 self.row_deg.remove(row);
                 cursor = next;
                 continue;
@@ -203,7 +225,7 @@ impl Active {
         let mut cursor = self.col_deg.head(1);
         while let Some(col) = cursor {
             let next = self.col_deg.next(col);
-            if self.col_done.get(col).copied().unwrap_or(true) || self.matrix.col_len(col) != 1 {
+            if self.col_done.contains(col) || self.matrix.col_len(col) != 1 {
                 self.col_deg.remove(col);
                 cursor = next;
                 continue;
@@ -217,7 +239,7 @@ impl Active {
                 cursor = next;
                 continue;
             };
-            if self.row_done.get(row).copied().unwrap_or(true) {
+            if self.row_done.contains(row) {
                 self.col_deg.remove(col);
                 cursor = next;
                 continue;
@@ -234,9 +256,10 @@ impl Active {
     }
 
     fn select_fallback(&self, pivot_tol: f64) -> Result<Option<(LpRow, Position, f64)>, Error> {
-        let mut best: Option<(f64, LpRow, Position, f64)> = None;
-        for (col, &done) in self.col_done.iter() {
-            if done {
+        let mut best: Option<FallbackPivot> = None;
+        for raw in 0..self.col_done.len() {
+            let col = Position::new(raw);
+            if self.col_done.contains(col) {
                 continue;
             }
             let (rows, vals) = self
@@ -244,24 +267,24 @@ impl Active {
                 .col_entries(col)
                 .ok_or(Error::DimensionMismatch)?;
             for (&row, &val) in rows.iter().zip(vals) {
-                if self.row_done.get(row).copied().unwrap_or(true) {
+                if self.row_done.contains(row) {
                     continue;
                 }
                 let mag = val.abs();
                 if mag.total_cmp(&pivot_tol).is_lt() {
                     continue;
                 }
-                let better = best.is_none_or(|(cm, cr, cc, _)| {
-                    mag.total_cmp(&cm)
-                        .then_with(|| cr.cmp(&row))
-                        .then_with(|| cc.cmp(&col))
+                let better = best.is_none_or(|cur| {
+                    mag.total_cmp(&cur.mag)
+                        .then_with(|| cur.row.cmp(&row))
+                        .then_with(|| cur.col.cmp(&col))
                         .is_gt()
                 });
                 if better {
-                    best = Some((mag, row, col, val));
+                    best = Some(FallbackPivot { mag, row, col, val });
                 }
             }
         }
-        Ok(best.map(|(_, r, c, v)| (r, c, v)))
+        Ok(best.map(|piv| (piv.row, piv.col, piv.val)))
     }
 }

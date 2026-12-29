@@ -117,24 +117,6 @@ impl EtaArena {
         self.indices.len()
     }
 
-    /// Returns `true` when zero row etas are stored.
-    #[cfg(test)]
-    #[must_use]
-    pub(super) fn is_empty(&self) -> bool {
-        self.targets.is_empty()
-    }
-
-    /// Removes all stored row etas while retaining allocated capacity.
-    #[cfg(test)]
-    pub(super) fn clear(&mut self) {
-        self.targets.clear();
-        self.src_masks.clear();
-        self.starts.clear();
-        self.starts.push(0);
-        self.indices.clear();
-        self.values.clear();
-    }
-
     /// Verifies that appending one more row eta will not overflow the `u32` eta index.
     pub(super) fn ensure_can_push(&self) -> Result<(), Error> {
         let _ = u32::try_from(self.targets.len().saturating_add(1))

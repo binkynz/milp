@@ -82,17 +82,6 @@ impl<K: Key, E: Key> PeerSide<K, E> {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn reset_empty(&mut self, slot_count: usize) -> Result<(), Error> {
-        self.spans.clear();
-        self.spans.try_fill(slot_count, SlotSpan::default())?;
-        self.indices.clear();
-        self.values.clear();
-        self.peers.clear();
-        self.live_nnz = 0;
-        Ok(())
-    }
-
     fn slot_len(&self, slot: K) -> usize {
         self.spans.get(slot).map_or(0, |sp| u32_to_usize(sp.len))
     }
@@ -314,13 +303,6 @@ impl<R: Key, C: Key> PeerMatrix<R, C> {
         self.cols.reset_with_counts(col_counts)
     }
 
-    /// Resets storage to `row_count x col_count` with zero initial entries.
-    #[cfg(test)]
-    pub(super) fn reset_empty(&mut self, row_count: usize, col_count: usize) -> Result<(), Error> {
-        self.rows.reset_empty(row_count)?;
-        self.cols.reset_empty(col_count)
-    }
-
     /// Number of live nonzero entries.
     #[must_use]
     pub(super) const fn nnz(&self) -> usize {
@@ -457,42 +439,6 @@ impl<R: Key, C: Key> PeerMatrix<R, C> {
         }
         if self.cols.needs_compaction() {
             self.cols.compact()?;
-        }
-        Ok(())
-    }
-
-    /// Checks symmetry and cross-pointer integrity of every live entry (tests only).
-    #[cfg(test)]
-    pub(super) fn verify_invariants(&self) -> Result<(), Error> {
-        fn at<T: Copy>(slice: &[T], idx: usize) -> Result<T, Error> {
-            slice.get(idx).copied().ok_or(Error::DimensionMismatch)
-        }
-        if self.rows.live_nnz != self.cols.live_nnz {
-            return Err(Error::DimensionMismatch);
-        }
-        let mut seen = 0_usize;
-        for (row, &span) in self.rows.spans.iter() {
-            for off in 0..u32_to_usize(span.len) {
-                let r_idx = u32_to_usize(span.start).saturating_add(off);
-                let col = at(&self.rows.indices, r_idx)?;
-                let val = at(&self.rows.values, r_idx)?;
-                let c_off = u32_to_usize(at(&self.rows.peers, r_idx)?);
-                let c_span = *self.cols.spans.get(col).ok_or(Error::DimensionMismatch)?;
-                if c_off >= u32_to_usize(c_span.len) {
-                    return Err(Error::DimensionMismatch);
-                }
-                let c_idx = u32_to_usize(c_span.start).saturating_add(c_off);
-                if at(&self.cols.indices, c_idx)? != row
-                    || u32_to_usize(at(&self.cols.peers, c_idx)?) != off
-                    || at(&self.cols.values, c_idx)?.total_cmp(&val).is_ne()
-                {
-                    return Err(Error::DimensionMismatch);
-                }
-                seen = seen.saturating_add(1);
-            }
-        }
-        if seen != self.rows.live_nnz {
-            return Err(Error::DimensionMismatch);
         }
         Ok(())
     }

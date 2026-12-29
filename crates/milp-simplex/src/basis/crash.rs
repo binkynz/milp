@@ -45,8 +45,8 @@ struct CrashState<'a> {
 /// Returns [`Error::Capacity`] on `u32` overflow or [`Error::DimensionMismatch`] if `lp`
 /// metadata is inconsistent.
 pub fn build_crash_basis(lp: &ScaledLp, mode: CrashMode) -> Result<Partition, Error> {
-    let var_u32 = lp.by_col().line_count();
-    let row_u32 = lp.by_row().line_count();
+    let var_u32 = lp.var_count_u32();
+    let row_u32 = lp.row_count_u32();
     let var_count = u32_to_usize(var_u32);
     let row_count = u32_to_usize(row_u32);
 
@@ -149,7 +149,7 @@ impl<'a> CrashState<'a> {
         &self,
         active: &ActiveSubmatrix,
     ) -> (SingletonQueues<LpRow>, SingletonQueues<LpCol>) {
-        let mut row_q = SingletonQueues::new(self.lp.by_row().line_count());
+        let mut row_q = SingletonQueues::new(self.lp.row_count_u32());
         for (row, &deg) in active.row_deg.iter() {
             if deg == 1
                 && let Some(&class) = self.row_class.get(row)
@@ -158,7 +158,7 @@ impl<'a> CrashState<'a> {
                 row_q.push(class.priority(), row);
             }
         }
-        let mut col_q = SingletonQueues::new(self.lp.by_col().line_count());
+        let mut col_q = SingletonQueues::new(self.lp.var_count_u32());
         for (col, &deg) in active.col_deg.iter() {
             if deg == 1
                 && active.cols.contains(col)

@@ -46,11 +46,11 @@ impl Adjacency for UpperRows<'_> {
 /// Reusable DFS reachability state and adaptive sparsity EMA.
 #[derive(Clone, Debug, Default)]
 pub(super) struct DfsScratch {
-    seeds: Vec<(Position, f64)>,
-    order: Vec<Position>,
-    stack: Vec<(Position, usize)>,
-    reach_ema: f64,
-    dense_streak: u32,
+    pub(super) seeds: Vec<(Position, f64)>,
+    pub(super) order: Vec<Position>,
+    pub(super) stack: Vec<(Position, usize)>,
+    pub(super) reach_ema: f64,
+    pub(super) dense_streak: u32,
 }
 
 impl DfsScratch {
@@ -92,11 +92,6 @@ impl DfsScratch {
         if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_le() {
             self.dense_streak = 0;
         }
-    }
-
-    #[cfg(test)]
-    pub(super) const fn reach_ema(&self) -> f64 {
-        self.reach_ema
     }
 }
 
@@ -144,11 +139,6 @@ impl SolveScratch {
         self.marks_row.ensure_len(dim_u32);
         self.unit_rhs.ensure_len(dim_u32);
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) const fn reach_ema(&self) -> f64 {
-        self.dfs.reach_ema()
     }
 }
 

@@ -1,8 +1,6 @@
 //! O(1) monotonic-rank Forrest-Tomlin updates with [`super::peer::PeerMatrix`]-backed upper-core
 //! row/column replacements.
 
-use std::cmp::Reverse;
-
 use milp_core::index::IndexVec;
 use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize};
@@ -166,7 +164,7 @@ fn apply_transformed_update(
     eliminate_leaving_row(factor, slot, zero_tol, eta_elim)?;
 
     let mut new_diag = f_vec.get(slot)?;
-    for &(source, mult) in &eta_elim.entries {
+    for &(source, mult) in eta_elim.entries() {
         new_diag -= mult * f_vec.get(source)?;
     }
     if !new_diag.is_finite() {
@@ -201,7 +199,7 @@ fn apply_transformed_update(
     if mag.total_cmp(&factor.max_pivot_entry).is_gt() {
         factor.max_pivot_entry = mag;
     }
-    factor.etas.push_slice(slot, &eta_elim.entries)
+    factor.etas.push_slice(slot, eta_elim.entries())
 }
 
 fn eliminate_leaving_row(
@@ -210,7 +208,7 @@ fn eliminate_leaving_row(
     zero_tol: f64,
     eta_elim: &mut EtaElimScratch,
 ) -> Result<(), Error> {
-    eta_elim.entries.clear();
+    eta_elim.clear_entries();
     let (row_cols, row_vals) = factor
         .upper
         .mat
@@ -220,8 +218,8 @@ fn eliminate_leaving_row(
         return Ok(());
     }
 
-    let stamp = eta_elim.begin(factor.upper.order.len());
-    eta_elim.heap.reserve(row_cols.len());
+    eta_elim.begin(factor.upper.order.len())?;
+    eta_elim.reserve_heap(row_cols.len());
 
     let res = (|| -> Result<(), Error> {
         for (&col, &val) in row_cols.iter().zip(row_vals) {
@@ -231,25 +229,9 @@ fn eliminate_leaving_row(
                 .get(col)
                 .copied()
                 .ok_or(Error::DimensionMismatch)?;
-            if let Some(acc) = eta_elim.work.get_mut(r) {
-                *acc += val;
-            }
-            if let Some(flag) = eta_elim.stamp.get_mut(r)
-                && *flag != stamp
-            {
-                *flag = stamp;
-                eta_elim.heap.push(Reverse(r));
-            }
+            eta_elim.add(r, val)?;
         }
-        while let Some(Reverse(rank_j)) = eta_elim.heap.pop() {
-            let val = eta_elim
-                .work
-                .get(rank_j)
-                .copied()
-                .ok_or(Error::DimensionMismatch)?;
-            if let Some(acc) = eta_elim.work.get_mut(rank_j) {
-                *acc = 0.0;
-            }
+        while let Some((rank_j, val)) = eta_elim.pop_next()? {
             if val.abs().total_cmp(&zero_tol).is_le() {
                 continue;
             }
@@ -277,7 +259,7 @@ fn eliminate_leaving_row(
             if mult.abs().total_cmp(&zero_tol).is_le() {
                 continue;
             }
-            eta_elim.entries.push((j, mult));
+            eta_elim.push_entry(j, mult);
             if let Some((j_cols, j_vals)) = factor.upper.mat.row_entries(j) {
                 for (&k, &u_jk) in j_cols.iter().zip(j_vals) {
                     let rank_k = factor
@@ -286,23 +268,15 @@ fn eliminate_leaving_row(
                         .get(k)
                         .copied()
                         .ok_or(Error::DimensionMismatch)?;
-                    if let Some(acc) = eta_elim.work.get_mut(rank_k) {
-                        *acc -= mult * u_jk;
-                    }
-                    if let Some(flag) = eta_elim.stamp.get_mut(rank_k)
-                        && *flag != stamp
-                    {
-                        *flag = stamp;
-                        eta_elim.heap.push(Reverse(rank_k));
-                    }
+                    eta_elim.add(rank_k, -mult * u_jk)?;
                 }
             }
         }
         Ok(())
     })();
+    eta_elim.clear();
     if res.is_err() {
-        eta_elim.clear_heap();
-        eta_elim.entries.clear();
+        eta_elim.clear_entries();
     }
     res
 }

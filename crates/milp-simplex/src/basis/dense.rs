@@ -67,13 +67,15 @@ impl DenseTrailingLu {
     ) -> Result<(), Error> {
         self.row_ids.clear();
         self.col_ids.clear();
-        for (row, &done) in active.row_done.iter() {
-            if !done {
+        for raw in 0..active.row_done.len() {
+            let row = LpRow::new(raw);
+            if !active.row_done.contains(row) {
                 self.row_ids.push(row);
             }
         }
-        for (col, &done) in active.col_done.iter() {
-            if !done {
+        for raw in 0..active.col_done.len() {
+            let col = Position::new(raw);
+            if !active.col_done.contains(col) {
                 self.col_ids.push(col);
             }
         }
@@ -88,7 +90,7 @@ impl DenseTrailingLu {
         self.data.resize(total, 0.0);
 
         col_map.clear();
-        col_map.try_fill(active.col_done.len(), ABSENT)?;
+        col_map.try_fill(u32_to_usize(active.col_done.len()), ABSENT)?;
         for (c_idx, &col) in self.col_ids.iter().enumerate() {
             let raw = u32::try_from(c_idx)
                 .map_err(|_| CapacityError::u32_overflow(TableKind::Columns, c_idx))?;

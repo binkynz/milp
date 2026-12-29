@@ -3,9 +3,8 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use milp_core::index::{CapacityError, IndexVec, TableKind};
+use milp_core::index::{CapacityError, IndexVec, TableKind, define_index_id};
 use milp_core::sparse::Scattered;
-use milp_core::util::u32_to_usize;
 
 use super::lu::{Factorization, ORDER_TOMBSTONE};
 use super::partition::Partition;
@@ -13,40 +12,78 @@ use super::solve::{Adjacency, SolveScratch, UpperCols, UpperRows, btran_core};
 use crate::lp::ScaledLp;
 use crate::types::{Col, Error, Position, logical_col, structural_col};
 
+define_index_id! {
+    /// Typed rank position in `upper.order` during Forrest-Tomlin row elimination.
+    pub(super) struct ElimRank;
+}
+
 /// Reusable Forrest-Tomlin leaving-row elimination buffers.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct EtaElimScratch {
-    pub(super) work: Vec<f64>,
-    pub(super) stamp: Vec<u32>,
-    pub(super) generation: u32,
-    pub(super) heap: BinaryHeap<Reverse<usize>>,
-    pub(super) entries: Vec<(Position, f64)>,
+    work: Scattered<ElimRank, f64>,
+    heap: BinaryHeap<Reverse<ElimRank>>,
+    entries: Vec<(Position, f64)>,
+}
+
+impl Default for EtaElimScratch {
+    fn default() -> Self {
+        Self {
+            work: Scattered::new(0),
+            heap: BinaryHeap::new(),
+            entries: Vec::new(),
+        }
+    }
 }
 
 impl EtaElimScratch {
-    pub(super) fn begin(&mut self, rank_cap: usize) -> u32 {
-        if self.work.len() < rank_cap {
-            self.work.resize(rank_cap, 0.0);
-        }
-        if self.stamp.len() < rank_cap {
-            self.stamp.resize(rank_cap, 0);
-        }
+    pub(super) fn begin(&mut self, rank_cap: usize) -> Result<(), Error> {
+        let cap_u32 = u32::try_from(rank_cap)
+            .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, rank_cap))?;
+        self.work.ensure_len(cap_u32);
+        self.work.clear();
         self.heap.clear();
-        if self.generation == u32::MAX {
-            self.stamp.fill(0);
-            self.generation = 1;
-        } else {
-            self.generation += 1;
-        }
-        self.generation
+        Ok(())
     }
 
-    pub(super) fn clear_heap(&mut self) {
-        while let Some(Reverse(rank)) = self.heap.pop() {
-            if let Some(acc) = self.work.get_mut(rank) {
-                *acc = 0.0;
-            }
+    pub(super) fn add(&mut self, rank: usize, delta: f64) -> Result<(), Error> {
+        let raw =
+            u32::try_from(rank).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, rank))?;
+        let key = ElimRank::new(raw);
+        let was_marked = self.work.is_marked(key);
+        self.work.accumulate(key, delta, |acc, d| acc + d)?;
+        if !was_marked {
+            self.heap.push(Reverse(key));
         }
+        Ok(())
+    }
+
+    pub(super) fn pop_next(&mut self) -> Result<Option<(usize, f64)>, Error> {
+        let Some(Reverse(key)) = self.heap.pop() else {
+            return Ok(None);
+        };
+        let val = self.work.get(key).ok_or(Error::DimensionMismatch)?;
+        Ok(Some((key.index(), val)))
+    }
+
+    pub(super) fn reserve_heap(&mut self, additional: usize) {
+        self.heap.reserve(additional);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.work.clear();
+        self.heap.clear();
+    }
+
+    pub(super) fn entries(&self) -> &[(Position, f64)] {
+        &self.entries
+    }
+
+    pub(super) fn clear_entries(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn push_entry(&mut self, slot: Position, mult: f64) {
+        self.entries.push((slot, mult));
     }
 }
 
@@ -168,9 +205,9 @@ pub(super) fn extract_tableau_row_impl(
     scratch: &mut SolveScratch,
 ) -> Result<(), Error> {
     let dim = factor.dim();
-    let var_count = u32_to_usize(lp.by_col().line_count());
+    let var_count = lp.var_count();
     let col_count = var_count
-        .checked_add(u32_to_usize(lp.by_row().line_count()))
+        .checked_add(lp.row_count())
         .ok_or_else(|| CapacityError::u32_overflow(TableKind::Columns, usize::MAX))?;
     let col_u32 = u32::try_from(col_count)
         .map_err(|_| CapacityError::u32_overflow(TableKind::Columns, col_count))?;

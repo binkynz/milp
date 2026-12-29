@@ -48,8 +48,12 @@ impl<K: Key> DegreeList<K> {
         if deg == 0 {
             return;
         }
-        let prev_raw = self.prev.get(key).copied().unwrap_or(ABSENT);
-        let next_raw = self.next.get(key).copied().unwrap_or(ABSENT);
+        let Some(&prev_raw) = self.prev.get(key) else {
+            return;
+        };
+        let Some(&next_raw) = self.next.get(key) else {
+            return;
+        };
         if prev_raw == ABSENT {
             if let Some(slot) = self.head.get_mut(u32_to_usize(deg)) {
                 *slot = next_raw;
@@ -103,29 +107,17 @@ impl<K: Key> DegreeList<K> {
         }
     }
 
-    /// Pops one key from degree bucket `1`, if non-empty.
-    #[cfg(test)]
-    pub(super) fn pop_singleton(&mut self) -> Option<K> {
-        let raw = self.head.get(1).copied().unwrap_or(ABSENT);
-        if raw == ABSENT {
-            return None;
-        }
-        let key = K::from_index(raw);
-        self.remove(key);
-        Some(key)
-    }
-
     /// Head key of degree bucket `deg`, if non-empty.
     #[must_use]
     pub(super) fn head(&self, deg: usize) -> Option<K> {
-        let raw = self.head.get(deg).copied().unwrap_or(ABSENT);
+        let raw = self.head.get(deg).copied()?;
         (raw != ABSENT).then(|| K::from_index(raw))
     }
 
     /// Next key after `key` in its degree bucket, if any.
     #[must_use]
     pub(super) fn next(&self, key: K) -> Option<K> {
-        let raw = self.next.get(key).copied().unwrap_or(ABSENT);
+        let raw = self.next.get(key).copied()?;
         (raw != ABSENT).then(|| K::from_index(raw))
     }
 
@@ -144,12 +136,5 @@ impl<K: Key> DegreeList<K> {
     #[must_use]
     pub(super) fn max_bucket(&self) -> usize {
         self.head.len()
-    }
-
-    /// Returns `true` when degree bucket `1` is non-empty.
-    #[cfg(test)]
-    #[must_use]
-    pub(super) fn has_singleton(&self) -> bool {
-        self.head(1).is_some()
     }
 }

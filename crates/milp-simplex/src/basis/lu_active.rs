@@ -1,7 +1,7 @@
 //! Peer-indexed active submatrix for Markowitz LU elimination: loading, lazy column-maximum
 //! tracking, pivot extraction, and Schur-complement updates.
 
-use milp_core::index::{CapacityError, IndexVec, TableKind};
+use milp_core::index::{BitSet, CapacityError, IndexVec, TableKind};
 use milp_core::units::Peak;
 use milp_core::util::u32_to_usize;
 
@@ -15,16 +15,16 @@ use crate::types::{Error, LpRow, Position, Stage};
 pub(super) struct ColMaxCache {
     values: IndexVec<Position, f64>,
     dirty: Vec<Position>,
-    is_dirty: IndexVec<Position, bool>,
+    is_dirty: BitSet<Position>,
 }
 
 impl ColMaxCache {
-    fn reset(&mut self, dim: usize) -> Result<(), Error> {
+    fn reset(&mut self, dim: usize, dim_u32: u32) -> Result<(), Error> {
         self.values.clear();
         self.values.try_fill(dim, 0.0)?;
         self.dirty.clear();
+        self.is_dirty.resize(dim_u32);
         self.is_dirty.clear();
-        self.is_dirty.try_fill(dim, false)?;
         Ok(())
     }
 
@@ -49,9 +49,10 @@ impl ColMaxCache {
     }
 
     pub(super) fn mark_dirty(&mut self, col: Position) -> Result<(), Error> {
-        let flag = self.is_dirty.get_mut(col).ok_or(Error::DimensionMismatch)?;
-        if !*flag {
-            *flag = true;
+        if col.get() >= self.is_dirty.len() {
+            return Err(Error::DimensionMismatch);
+        }
+        if self.is_dirty.insert(col) {
             self.dirty.push(col);
         }
         Ok(())
@@ -96,8 +97,8 @@ pub(super) struct SchurLimits {
 #[derive(Clone, Debug)]
 pub(super) struct Active {
     pub(super) matrix: PeerMatrix<LpRow, Position>,
-    pub(super) row_done: IndexVec<LpRow, bool>,
-    pub(super) col_done: IndexVec<Position, bool>,
+    pub(super) row_done: BitSet<LpRow>,
+    pub(super) col_done: BitSet<Position>,
     pub(super) col_max: ColMaxCache,
     pub(super) row_deg: DegreeList<LpRow>,
     pub(super) col_deg: DegreeList<Position>,
@@ -109,8 +110,8 @@ impl Default for Active {
     fn default() -> Self {
         Self {
             matrix: PeerMatrix::default(),
-            row_done: IndexVec::new(),
-            col_done: IndexVec::new(),
+            row_done: BitSet::new(0),
+            col_done: BitSet::new(0),
             col_max: ColMaxCache::default(),
             row_deg: DegreeList::default(),
             col_deg: DegreeList::default(),
@@ -137,13 +138,14 @@ impl Active {
         if u32_to_usize(columns.line_count()) != dim {
             return Err(Error::DimensionMismatch);
         }
+        let dim_u32 = columns.line_count();
         scratch.row_counts.clear();
         scratch.row_counts.resize(dim, 0);
         scratch.col_counts.clear();
         scratch.col_counts.resize(dim, 0);
         scratch.row_stamp.clear();
         scratch.row_stamp.try_fill(dim, ABSENT)?;
-        self.col_max.reset(dim)?;
+        self.col_max.reset(dim, dim_u32)?;
 
         let mut max_initial = Peak::ZERO;
         for col_u in 0..columns.line_count() {
@@ -189,10 +191,10 @@ impl Active {
 
         self.matrix
             .reset_with_counts(&scratch.row_counts, &scratch.col_counts)?;
+        self.row_done.resize(dim_u32);
         self.row_done.clear();
-        self.row_done.try_fill(dim, false)?;
+        self.col_done.resize(dim_u32);
         self.col_done.clear();
-        self.col_done.try_fill(dim, false)?;
         self.row_lookup.clear();
         self.row_lookup.try_fill(dim, ABSENT)?;
 
@@ -234,12 +236,8 @@ impl Active {
 
     pub(super) fn flush_dirty_col_max(&mut self) -> Result<(), Error> {
         while let Some(col) = self.col_max.dirty.pop() {
-            *self
-                .col_max
-                .is_dirty
-                .get_mut(col)
-                .ok_or(Error::DimensionMismatch)? = false;
-            if self.col_done.get(col).copied().unwrap_or(true) {
+            let _ = self.col_max.is_dirty.remove(col);
+            if self.col_done.contains(col) {
                 continue;
             }
             let mut peak = Peak::ZERO;
@@ -260,10 +258,10 @@ impl Active {
         out: &mut Vec<(Position, f64)>,
         touched_cols: &mut Vec<Position>,
     ) -> Result<(), Error> {
-        *self
-            .row_done
-            .get_mut(piv_row)
-            .ok_or(Error::DimensionMismatch)? = true;
+        if piv_row.get() >= self.row_done.len() {
+            return Err(Error::DimensionMismatch);
+        }
+        let _ = self.row_done.insert(piv_row);
         self.row_deg.remove(piv_row);
         out.clear();
         touched_cols.clear();
@@ -286,10 +284,10 @@ impl Active {
         out: &mut Vec<(LpRow, f64)>,
         touched_rows: &mut Vec<LpRow>,
     ) -> Result<(), Error> {
-        *self
-            .col_done
-            .get_mut(piv_col)
-            .ok_or(Error::DimensionMismatch)? = true;
+        if piv_col.get() >= self.col_done.len() {
+            return Err(Error::DimensionMismatch);
+        }
+        let _ = self.col_done.insert(piv_col);
         self.col_deg.remove(piv_col);
         out.clear();
         touched_rows.clear();
@@ -399,12 +397,12 @@ impl Active {
 
     pub(super) fn update_degrees(&mut self, rows: &[LpRow], cols: &[Position]) {
         for &row in rows {
-            if !self.row_done.get(row).copied().unwrap_or(true) {
+            if !self.row_done.contains(row) {
                 self.row_deg.set(row, self.matrix.row_len(row));
             }
         }
         for &col in cols {
-            if !self.col_done.get(col).copied().unwrap_or(true) {
+            if !self.col_done.contains(col) {
                 self.col_deg.set(col, self.matrix.col_len(col));
             }
         }

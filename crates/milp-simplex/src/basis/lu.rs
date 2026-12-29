@@ -98,6 +98,7 @@ pub(super) struct Factorization {
     pub(super) upper: UpperCore,
     pub(super) etas: EtaArena,
     pub(super) initial_nnz: usize,
+    pub(super) initial_max_pivot: f64,
     pub(super) max_pivot_entry: f64,
     pub(super) active_markowitz_tol: f64,
 }
@@ -126,36 +127,6 @@ impl Factorization {
     pub(super) fn lu_nnz(&self) -> usize {
         self.lower.cols.nnz().saturating_add(self.upper.nnz())
     }
-
-    #[cfg(test)]
-    pub(super) fn row_perm_fwd(&self, step: Position) -> Option<LpRow> {
-        self.row_perm.fwd.get(step).copied()
-    }
-
-    #[cfg(test)]
-    pub(super) fn col_perm_fwd(&self, step: Position) -> Option<Position> {
-        self.col_perm.fwd.get(step).copied()
-    }
-
-    #[cfg(test)]
-    pub(super) fn lower_col(&self, step: Position) -> Option<(&[Position], &[f64])> {
-        self.lower.cols.line(step.get())
-    }
-
-    #[cfg(test)]
-    pub(super) fn upper_row(&self, step: Position) -> Option<(&[Position], &[f64])> {
-        self.upper.mat.row_entries(step)
-    }
-
-    #[cfg(test)]
-    pub(super) fn upper_diag(&self, step: Position) -> Option<f64> {
-        self.upper.diag.get(step).copied()
-    }
-
-    #[cfg(test)]
-    pub(super) fn upper_order_len(&self) -> usize {
-        self.upper.order.len()
-    }
 }
 
 /// Rank-deficiency details returned when factorization cannot complete all pivots.
@@ -177,7 +148,7 @@ pub(super) enum FactorResult {
 
 /// Reusable workspace for sparse Markowitz LU and dense trailing factorization.
 #[derive(Clone, Debug, Default)]
-pub(super) struct LuWork {
+pub struct LuWork {
     basis_cols: RawLines<LpRow>,
     build_buf: Vec<(LpRow, f64)>,
     active: Active,
@@ -194,22 +165,18 @@ pub(super) struct LuWork {
 }
 
 impl LuWork {
+    /// Creates an empty reusable LU refactorization workspace.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub(super) fn build_buffers_mut(&mut self) -> (&mut RawLines<LpRow>, &mut Vec<(LpRow, f64)>) {
         (&mut self.basis_cols, &mut self.build_buf)
     }
 
     pub(super) fn basis_nnz(&self) -> usize {
         self.basis_cols.nnz()
-    }
-
-    #[cfg(test)]
-    pub(super) fn basis_cols(&self) -> &RawLines<LpRow> {
-        &self.basis_cols
-    }
-
-    #[cfg(test)]
-    pub(super) fn basis_cols_mut(&mut self) -> &mut RawLines<LpRow> {
-        &mut self.basis_cols
     }
 
     /// Builds the ascending Markowitz escalation ladder starting at `requested` (saturating at
@@ -352,17 +319,13 @@ fn factorize_single_tier(
         let Some((piv_row, piv_col, piv_val)) =
             work.active.select_pivot(markowitz_tol, pivot_tol)?
         else {
-            let missing_rows = work
-                .active
-                .row_done
-                .iter()
-                .filter_map(|(r, &done)| (!done).then_some(r))
+            let missing_rows = (0..work.active.row_done.len())
+                .map(LpRow::new)
+                .filter(|&r| !work.active.row_done.contains(r))
                 .collect();
-            let singular_cols = work
-                .active
-                .col_done
-                .iter()
-                .filter_map(|(c, &done)| (!done).then_some(c))
+            let singular_cols = (0..work.active.col_done.len())
+                .map(Position::new)
+                .filter(|&c| !work.active.col_done.contains(c))
                 .collect();
             return Ok(TierOutcome::Singular(SingularInfo {
                 rank: step,
@@ -409,6 +372,7 @@ fn factorize_single_tier(
         upper,
         etas: EtaArena::default(),
         initial_nnz,
+        initial_max_pivot: work.active.growth.max_seen,
         max_pivot_entry: work.active.growth.max_seen,
         active_markowitz_tol: markowitz_tol,
     };

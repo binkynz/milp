@@ -3,7 +3,7 @@
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 
-use crate::types::{Coeff, Col, Error, LpRow, Position, logical_col};
+use crate::types::{Coeff, Col, ColumnKind, Error, LpRow, Position, classify_col, logical_col};
 
 /// Partition status of an extended column relative to the active simplex basis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -341,6 +341,19 @@ impl Partition {
             .saturating_sub(self.basis_header.len())
     }
 
+    /// Returns `true` when every basic column is a logical (slack/surplus) column.
+    #[must_use]
+    pub fn is_all_logical(&self) -> bool {
+        let var_count = self.var_count();
+        let row_count = self.row_count();
+        self.basis_header.iter().all(|(_, &col)| {
+            matches!(
+                classify_col(var_count, row_count, col),
+                Some(ColumnKind::Logical(_))
+            )
+        })
+    }
+
     /// Number of constraint rows (and basis slots).
     #[must_use]
     pub fn row_count(&self) -> usize {
@@ -361,6 +374,18 @@ impl Partition {
     #[must_use]
     pub fn col_count(&self) -> usize {
         self.col_status.len()
+    }
+
+    /// Total number of extended columns as `u32`.
+    #[must_use]
+    pub fn col_count_u32(&self) -> u32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "IndexVec<Col, _> enforces length <= u32::MAX"
+        )]
+        {
+            self.col_status.len() as u32
+        }
     }
 
     /// Verifies that `basis_header` and `col_status` form a consistent bijection.

@@ -138,6 +138,26 @@ impl ScaledLp {
         })
     }
 
+    /// Number of structural variables in the scaled matrix.
+    #[must_use]
+    pub(crate) fn var_count(&self) -> usize {
+        milp_core::util::u32_to_usize(self.by_col.line_count())
+    }
+    /// Number of structural variables as `u32`.
+    #[must_use]
+    pub(crate) fn var_count_u32(&self) -> u32 {
+        self.by_col.line_count()
+    }
+    /// Number of constraint rows in the scaled matrix.
+    #[must_use]
+    pub(crate) fn row_count(&self) -> usize {
+        milp_core::util::u32_to_usize(self.by_row.line_count())
+    }
+    /// Number of constraint rows as `u32`.
+    #[must_use]
+    pub(crate) fn row_count_u32(&self) -> u32 {
+        self.by_row.line_count()
+    }
     /// Column-major scaled matrix.
     #[must_use]
     pub const fn by_col(&self) -> &Lines<LpRow, f64> {

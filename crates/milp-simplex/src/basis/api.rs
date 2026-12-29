@@ -1,6 +1,5 @@
 //! Public basis policy/outcome types and basis-column extraction helper.
 
-use milp_core::domain::Interval;
 use milp_core::index::BitSet;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
@@ -94,8 +93,8 @@ pub(super) fn build_basis_columns(
     columns: &mut RawLines<LpRow>,
     buf: &mut Vec<(LpRow, f64)>,
 ) -> Result<(), Error> {
-    let var_count = u32_to_usize(lp.by_col().line_count());
-    let dim = u32_to_usize(lp.by_row().line_count());
+    let var_count = lp.var_count();
+    let dim = lp.row_count();
     columns.reset(dim, dim);
     for (_, &col) in partition.basic_cols().iter() {
         buf.clear();
@@ -146,7 +145,7 @@ pub(super) fn repair_singular_slots(
             RepairMode::RestingBound => Status::default_nonbasic(
                 ctx.view
                     .col_bounds(leaving)
-                    .unwrap_or_else(Interval::unbounded),
+                    .ok_or(Error::DimensionMismatch)?,
             ),
         };
         let _ = partition.swap(slot, log, status)?;
@@ -174,7 +173,6 @@ pub(super) fn validate_pivot_spec(partition: &Partition, spec: PivotSpec) -> Res
 
 pub(super) fn check_refactor_trigger(
     factor: Option<&Factorization>,
-    initial_max_pivot: f64,
     policy: &Policy,
     residual: f64,
 ) -> Option<RefactorReason> {
@@ -193,8 +191,8 @@ pub(super) fn check_refactor_trigger(
             return Some(RefactorReason::Growth);
         }
     }
-    if initial_max_pivot.total_cmp(&0.0).is_gt()
-        && (factor.max_pivot_entry / initial_max_pivot)
+    if factor.initial_max_pivot.total_cmp(&0.0).is_gt()
+        && (factor.max_pivot_entry / factor.initial_max_pivot)
             .total_cmp(&policy.growth_limit())
             .is_gt()
     {
