@@ -9,7 +9,7 @@ use milp_core::sparse::{Lines, Matrix};
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, max_finite_abs, usize_to_u64};
 
-use super::point::BarrierPoint;
+use super::BarrierPoint;
 use crate::error::{Error, Stage};
 use crate::lp::{Col, ScaledLp, ScaledRange};
 

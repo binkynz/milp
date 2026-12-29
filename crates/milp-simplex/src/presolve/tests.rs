@@ -16,7 +16,7 @@ use super::ops::RecoveryOp;
 use super::passes::{PresolvePassId, PresolveWorkspace};
 use super::{Orientation, PresolveResult, PresolveState, presolve};
 use crate::basis::{NonbasicStatus, Partition, Status};
-use crate::cert::{CertValue, FarkasCertificate, OptimalityCertificate, value};
+use crate::cert::{self as value, CertValue, FarkasCertificate, OptimalityCertificate};
 use crate::error::{CertError, Error};
 use crate::lp::{Col, Model, WorkingView};
 use crate::policy::{Policy, PresolveMode};

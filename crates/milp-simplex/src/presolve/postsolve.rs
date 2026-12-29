@@ -10,7 +10,7 @@ use super::dualize::DualizedModel;
 use super::ops::RecoveryOp;
 use super::replay::{apply_farkas_op, apply_primal_dual_op, map_cert_vec};
 use super::replay_ext::{apply_f64_primal_all, apply_unbounded_all};
-use crate::cert::{CertScalar, CertValue, value};
+use crate::cert::{self as value, CertScalar, CertValue};
 use crate::error::{CertError, Error};
 
 /// Postsolved exact `(primal, dual)` vector pair.

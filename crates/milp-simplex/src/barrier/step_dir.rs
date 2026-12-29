@@ -251,117 +251,123 @@ pub(super) fn compute_homog_denom(
     Ok(denom)
 }
 
-pub(crate) fn max_step_lengths(
-    std_lp: &StandardForm,
-    pt: &HsdPoint,
-    dir: &StepDirection,
-    frac: f64,
-) -> (f64, f64) {
-    let mut ap = 1.0_f64;
-    let mut ad = 1.0_f64;
-    for ((&kind, (&xj, &zj)), (&dxj, &dzj)) in std_lp
-        .kinds
-        .as_slice()
-        .iter()
-        .zip(pt.x.iter().zip(&pt.z))
-        .zip(dir.dx.iter().zip(&dir.dz))
-    {
-        if matches!(kind, VarKind::Free) {
-            continue;
+impl HsdPoint {
+    pub(super) fn max_step_lengths(
+        &self,
+        std_lp: &StandardForm,
+        dir: &StepDirection,
+        frac: f64,
+    ) -> (f64, f64) {
+        let pt = self;
+        let mut ap = 1.0_f64;
+        let mut ad = 1.0_f64;
+        for ((&kind, (&xj, &zj)), (&dxj, &dzj)) in std_lp
+            .kinds
+            .as_slice()
+            .iter()
+            .zip(pt.x.iter().zip(&pt.z))
+            .zip(dir.dx.iter().zip(&dir.dz))
+        {
+            if matches!(kind, VarKind::Free) {
+                continue;
+            }
+            if dxj.total_cmp(&0.0).is_lt() {
+                ap = f64_min(ap, -xj / dxj);
+            }
+            if dzj.total_cmp(&0.0).is_lt() {
+                ad = f64_min(ad, -zj / dzj);
+            }
         }
-        if dxj.total_cmp(&0.0).is_lt() {
-            ap = f64_min(ap, -xj / dxj);
+        for ((&wk, &vk), (&dwk, &dvk)) in pt.w.iter().zip(&pt.v).zip(dir.dw.iter().zip(&dir.dv)) {
+            if dwk.total_cmp(&0.0).is_lt() {
+                ap = f64_min(ap, -wk / dwk);
+            }
+            if dvk.total_cmp(&0.0).is_lt() {
+                ad = f64_min(ad, -vk / dvk);
+            }
         }
-        if dzj.total_cmp(&0.0).is_lt() {
-            ad = f64_min(ad, -zj / dzj);
+        if dir.dtau.total_cmp(&0.0).is_lt() {
+            ap = f64_min(ap, -pt.tau / dir.dtau);
         }
+        if dir.dkappa.total_cmp(&0.0).is_lt() {
+            ad = f64_min(ad, -pt.kappa / dir.dkappa);
+        }
+        (
+            f64_min(f64_max(frac * ap, 0.0), 1.0),
+            f64_min(f64_max(frac * ad, 0.0), 1.0),
+        )
     }
-    for ((&wk, &vk), (&dwk, &dvk)) in pt.w.iter().zip(&pt.v).zip(dir.dw.iter().zip(&dir.dv)) {
-        if dwk.total_cmp(&0.0).is_lt() {
-            ap = f64_min(ap, -wk / dwk);
-        }
-        if dvk.total_cmp(&0.0).is_lt() {
-            ad = f64_min(ad, -vk / dvk);
-        }
-    }
-    if dir.dtau.total_cmp(&0.0).is_lt() {
-        ap = f64_min(ap, -pt.tau / dir.dtau);
-    }
-    if dir.dkappa.total_cmp(&0.0).is_lt() {
-        ad = f64_min(ad, -pt.kappa / dir.dkappa);
-    }
-    (
-        f64_min(f64_max(frac * ap, 0.0), 1.0),
-        f64_min(f64_max(frac * ad, 0.0), 1.0),
-    )
-}
 
-pub(super) fn projected_mu(
-    std_lp: &StandardForm,
-    pt: &HsdPoint,
-    dir: &StepDirection,
-    ap: f64,
-    ad: f64,
-) -> Result<f64, Error> {
-    let mut sum = f64_max(pt.tau + ap * dir.dtau, 0.0) * f64_max(pt.kappa + ad * dir.dkappa, 0.0);
-    for ((&kind, (&xj, &zj)), (&dxj, &dzj)) in std_lp
-        .kinds
-        .as_slice()
-        .iter()
-        .zip(pt.x.iter().zip(&pt.z))
-        .zip(dir.dx.iter().zip(&dir.dz))
-    {
-        if !matches!(kind, VarKind::Free) {
-            sum += f64_max(xj + ap * dxj, 0.0) * f64_max(zj + ad * dzj, 0.0);
+    pub(super) fn projected_mu(
+        &self,
+        std_lp: &StandardForm,
+        dir: &StepDirection,
+        ap: f64,
+        ad: f64,
+    ) -> Result<f64, Error> {
+        let pt = self;
+        let mut sum =
+            f64_max(pt.tau + ap * dir.dtau, 0.0) * f64_max(pt.kappa + ad * dir.dkappa, 0.0);
+        for ((&kind, (&xj, &zj)), (&dxj, &dzj)) in std_lp
+            .kinds
+            .as_slice()
+            .iter()
+            .zip(pt.x.iter().zip(&pt.z))
+            .zip(dir.dx.iter().zip(&dir.dz))
+        {
+            if !matches!(kind, VarKind::Free) {
+                sum += f64_max(xj + ap * dxj, 0.0) * f64_max(zj + ad * dzj, 0.0);
+            }
         }
+        for ((&wk, &vk), (&dwk, &dvk)) in pt.w.iter().zip(&pt.v).zip(dir.dw.iter().zip(&dir.dv)) {
+            sum += f64_max(wk + ap * dwk, 0.0) * f64_max(vk + ad * dvk, 0.0);
+        }
+        let count = HsdPoint::comp_count(std_lp);
+        Ok(sum / f64::from(TableKind::IndexTable.check_u32(count)?))
     }
-    for ((&wk, &vk), (&dwk, &dvk)) in pt.w.iter().zip(&pt.v).zip(dir.dw.iter().zip(&dir.dv)) {
-        sum += f64_max(wk + ap * dwk, 0.0) * f64_max(vk + ad * dvk, 0.0);
-    }
-    let count = HsdPoint::comp_count(std_lp);
-    Ok(sum / f64::from(TableKind::IndexTable.check_u32(count)?))
-}
 
-pub(crate) fn apply_step(
-    std_lp: &StandardForm,
-    pt: &mut HsdPoint,
-    dir: &StepDirection,
-    ap: f64,
-    ad: f64,
-) -> Result<(), Error> {
-    for (x, &dx) in pt.x.iter_mut().zip(&dir.dx) {
-        *x += ap * dx;
-    }
-    for (w, &dw) in pt.w.iter_mut().zip(&dir.dw) {
-        *w += ap * dw;
-    }
-    for (y, &dy) in pt.y.iter_mut().zip(&dir.dy) {
-        let next_y = *y + ad * dy;
-        if !next_y.is_finite() {
+    pub(super) fn apply_step(
+        &mut self,
+        std_lp: &StandardForm,
+        dir: &StepDirection,
+        ap: f64,
+        ad: f64,
+    ) -> Result<(), Error> {
+        let pt = self;
+        for (x, &dx) in pt.x.iter_mut().zip(&dir.dx) {
+            *x += ap * dx;
+        }
+        for (w, &dw) in pt.w.iter_mut().zip(&dir.dw) {
+            *w += ap * dw;
+        }
+        for (y, &dy) in pt.y.iter_mut().zip(&dir.dy) {
+            let next_y = *y + ad * dy;
+            if !next_y.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: Stage::Barrier,
+                });
+            }
+            *y = next_y;
+        }
+        for ((z, &dz), &kind) in pt.z.iter_mut().zip(&dir.dz).zip(std_lp.kinds.as_slice()) {
+            if !matches!(kind, VarKind::Free) {
+                *z += ad * dz;
+            }
+        }
+        for (v, &dv) in pt.v.iter_mut().zip(&dir.dv) {
+            *v += ad * dv;
+        }
+        pt.tau += ap * dir.dtau;
+        pt.kappa += ad * dir.dkappa;
+        if !pt.tau.is_finite()
+            || !pt.kappa.is_finite()
+            || pt.tau.total_cmp(&0.0).is_le()
+            || pt.kappa.total_cmp(&0.0).is_le()
+        {
             return Err(Error::NumericalFailure {
                 stage: Stage::Barrier,
             });
         }
-        *y = next_y;
+        Ok(())
     }
-    for ((z, &dz), &kind) in pt.z.iter_mut().zip(&dir.dz).zip(std_lp.kinds.as_slice()) {
-        if !matches!(kind, VarKind::Free) {
-            *z += ad * dz;
-        }
-    }
-    for (v, &dv) in pt.v.iter_mut().zip(&dir.dv) {
-        *v += ad * dv;
-    }
-    pt.tau += ap * dir.dtau;
-    pt.kappa += ad * dir.dkappa;
-    if !pt.tau.is_finite()
-        || !pt.kappa.is_finite()
-        || pt.tau.total_cmp(&0.0).is_le()
-        || pt.kappa.total_cmp(&0.0).is_le()
-    {
-        return Err(Error::NumericalFailure {
-            stage: Stage::Barrier,
-        });
-    }
-    Ok(())
 }

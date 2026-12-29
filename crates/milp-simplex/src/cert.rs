@@ -5,32 +5,29 @@
 //! [`Value`] is attempted first, escalating to [`milp_exact::Rational`] (under `feature = "bigint"`)
 //! only on overflow or when an input already requires arbitrary precision.
 
-mod recon;
 mod solve;
 #[cfg(test)]
 mod tests;
-pub(crate) mod value;
-mod verify;
+pub(crate) mod verify;
 
 use std::num::{NonZeroU32, NonZeroU64};
 
 use milp_core::coord::{LpCol, LpRow};
-use milp_core::index::IndexVec;
+use milp_core::index::{IndexVec, Key};
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "canonical public type name re-exported at crate root and crate::cert"
+)]
+pub use milp_exact::CertValue;
 use milp_exact::ExactScalar;
 #[cfg(feature = "bigint")]
 use milp_exact::Rational;
 use milp_exact::dyadic::Dyadic;
 use milp_exact::value::Value;
 
-pub(crate) use self::recon::{ReconMode, reconstruct_f64_cert};
 pub(crate) use self::solve::{
     solve_basis_exact, solve_basis_pair, solve_basis_transpose_exact, solve_farkas_basis,
 };
-#[expect(
-    clippy::module_name_repetitions,
-    reason = "canonical public type name re-exported at crate root and crate::cert"
-)]
-pub use self::value::CertValue;
 pub(crate) use self::verify::{exact_objective, exact_residuals};
 use crate::error::{CertError, Error};
 use crate::lp::WorkingView;
@@ -100,7 +97,7 @@ impl CertScalar for Rational {
         abs_tol: &Self,
         max_steps: NonZeroU32,
     ) -> Option<Self> {
-        self::recon::bigint_convergent_exact(target, max_denom, abs_tol, max_steps)
+        bigint_convergent_exact(target, max_denom, abs_tol, max_steps)
     }
 }
 
@@ -342,4 +339,205 @@ impl UnboundedRayCertificate {
         entries.sort_unstable_by_key(|&(col, _)| col);
         milp_core::proof::Ray::new(entries)
     }
+}
+
+/// Attempts a fast 384-bit [`Value`] computation, escalating to [`Rational`] strictly on
+/// `None` input or [`Error::ExactOverflow`] under `feature = "bigint"`.
+pub(crate) fn escalate<T>(
+    small_attempt: impl FnOnce() -> Result<Option<Result<T, Error>>, Error>,
+    #[cfg(feature = "bigint")] big_attempt: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    if let Some(res) = small_attempt()? {
+        match res {
+            Ok(val) => return Ok(val),
+            Err(Error::ExactOverflow) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(feature = "bigint")]
+    {
+        big_attempt()
+    }
+    #[cfg(not(feature = "bigint"))]
+    {
+        Err(Error::ExactOverflow)
+    }
+}
+
+/// Narrows every element of an [`IndexVec`] into 384-bit [`Value`]s when all fit.
+pub(crate) fn narrow_vec<K: Key>(
+    values: &IndexVec<K, CertValue>,
+) -> Result<Option<IndexVec<K, Value>>, Error> {
+    let mut out = IndexVec::with_capacity(values.len());
+    for (_, val) in values.iter() {
+        let Some(small) = val.to_value() else {
+            return Ok(None);
+        };
+        let _ = out.push(small)?;
+    }
+    Ok(Some(out))
+}
+
+/// Narrows every pair value into a 384-bit [`Value`] when all fit.
+pub(crate) fn narrow_pairs<K: Copy>(pairs: &[(K, CertValue)]) -> Option<Vec<(K, Value)>> {
+    pairs
+        .iter()
+        .map(|&(k, ref v)| v.to_value().map(|s| (k, s)))
+        .collect()
+}
+
+/// Losslessly lifts every element of an [`IndexVec`] into [`Rational`].
+#[cfg(feature = "bigint")]
+pub(crate) fn lift_vec<K: Key>(
+    values: &IndexVec<K, CertValue>,
+) -> Result<IndexVec<K, Rational>, Error> {
+    let mut out = IndexVec::with_capacity(values.len());
+    for (_, val) in values.iter() {
+        let _ = out.push(val.to_rational())?;
+    }
+    Ok(out)
+}
+
+/// Losslessly lifts every pair value into [`Rational`].
+#[cfg(feature = "bigint")]
+pub(crate) fn lift_pairs<K: Copy>(pairs: &[(K, CertValue)]) -> Vec<(K, Rational)> {
+    pairs
+        .iter()
+        .map(|&(k, ref v)| (k, v.to_rational()))
+        .collect()
+}
+
+const DEFAULT_MAX_DENOM: u64 = 100_000_000;
+const DEFAULT_CF_TOL: f64 = 1e-9;
+const ZERO_SNAP_TOL: f64 = 1e-13;
+const MAX_CF_MAG: f64 = 1e18;
+const MAX_CF_STEPS: u32 = 64;
+
+/// Mode converting a finite `f64` candidate into an exact scalar.
+///
+/// Both modes snap magnitudes `<= 1e-13` directly to exact zero; [`Self::Rational`] also accepts
+/// `0` whenever `|value| <= 1e-9 * (1 + |value|)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ReconMode {
+    /// Small-denominator continued-fraction convergent reconstruction with exact dyadic fallback.
+    #[default]
+    Rational,
+    /// Exact IEEE-754 dyadic decoding, snapping values with `|value| <= 1e-13` to exact zero.
+    Dyadic,
+}
+
+#[must_use]
+fn reconstruct_cf<S: CertScalar>(
+    value: f64,
+    max_denom: NonZeroU64,
+    rel_tol: f64,
+    max_steps: NonZeroU32,
+) -> Option<S> {
+    if !value.is_finite() || !rel_tol.is_finite() || rel_tol < 0.0 {
+        return None;
+    }
+    let abs_val = value.abs();
+    if abs_val.total_cmp(&ZERO_SNAP_TOL).is_le() {
+        return Some(S::zero());
+    }
+    if abs_val.total_cmp(&MAX_CF_MAG).is_gt() {
+        return None;
+    }
+    let target = S::from_f64(value)?;
+    let abs_tol = S::from_f64(rel_tol * (1.0 + abs_val))?;
+    S::convergent_within_tol(&target, max_denom, &abs_tol, max_steps)
+}
+
+#[must_use]
+fn reconstruct_dyadic<S: CertScalar>(value: f64, zero_snap_tol: f64) -> Option<S> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value.abs().total_cmp(&zero_snap_tol).is_le() {
+        Some(S::zero())
+    } else {
+        Dyadic::from_f64(value).and_then(S::from_dyadic)
+    }
+}
+
+#[must_use]
+fn reconstruct_f64<S: CertScalar>(value: f64, mode: ReconMode) -> Option<S> {
+    match mode {
+        ReconMode::Rational => {
+            let max_d = NonZeroU64::new(DEFAULT_MAX_DENOM)?;
+            let steps = NonZeroU32::new(MAX_CF_STEPS)?;
+            reconstruct_cf::<S>(value, max_d, DEFAULT_CF_TOL, steps)
+                .or_else(|| reconstruct_dyadic::<S>(value, ZERO_SNAP_TOL))
+        }
+        ReconMode::Dyadic => reconstruct_dyadic::<S>(value, ZERO_SNAP_TOL),
+    }
+}
+
+/// Reconstructs a finite `f64` into a [`CertValue`], attempting 384-bit [`Value`] first and
+/// escalating to [`milp_exact::Rational`] when `feature = "bigint"` is enabled.
+#[must_use]
+pub(crate) fn reconstruct_f64_cert(value: f64, mode: ReconMode) -> Option<CertValue> {
+    if let Some(small) = reconstruct_f64::<Value>(value, mode) {
+        return Some(CertValue::from_value(small));
+    }
+    #[cfg(feature = "bigint")]
+    {
+        reconstruct_f64::<Rational>(value, mode).map(CertValue::from_rational)
+    }
+    #[cfg(not(feature = "bigint"))]
+    {
+        None
+    }
+}
+
+/// Exact integer-loop continued-fraction convergent search over arbitrary-precision
+/// [`milp_exact::Rational`].
+#[cfg(feature = "bigint")]
+fn bigint_convergent_exact(
+    target: &Rational,
+    max_denom: NonZeroU64,
+    abs_tol: &Rational,
+    max_steps: NonZeroU32,
+) -> Option<Rational> {
+    use milp_exact::integer::Integer;
+
+    if abs_tol.is_negative() {
+        return None;
+    }
+    if target.is_zero() {
+        return Some(Rational::ZERO);
+    }
+    let negative = target.is_negative();
+    let abs_target = target.abs();
+    if &abs_target <= abs_tol {
+        return Some(Rational::ZERO);
+    }
+    let max_d = Rational::from(i128::from(max_denom.get()))
+        .numerator()
+        .into_owned();
+    let mut rem_num = abs_target.numerator().into_owned();
+    let mut rem_den = abs_target.denominator().into_owned();
+    let mut p_prev = Rational::ZERO.numerator().into_owned();
+    let mut p_curr = Rational::ONE.numerator().into_owned();
+    let mut q_prev = p_curr.clone();
+    let mut q_curr = p_prev.clone();
+
+    for _ in 0..max_steps.get() {
+        let Some((quot, rem)) = rem_num.div_rem(&rem_den) else {
+            break;
+        };
+        let p_next = quot.checked_mul(&p_curr)?.checked_add(&p_prev)?;
+        let q_next = quot.checked_mul(&q_curr)?.checked_add(&q_prev)?;
+        if q_next > max_d {
+            break;
+        }
+        (p_prev, p_curr) = (p_curr, p_next);
+        (q_prev, q_curr) = (q_curr, q_next);
+        let candidate = Rational::from_bigints(p_curr.clone(), q_curr.clone()).ok()?;
+        if (&candidate - &abs_target).abs() <= *abs_tol {
+            return Some(if negative { -candidate } else { candidate });
+        }
+        (rem_num, rem_den) = (rem_den, rem);
+    }
+    None
 }

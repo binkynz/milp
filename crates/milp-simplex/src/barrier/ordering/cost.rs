@@ -4,9 +4,8 @@
 use milp_core::clock::{CounterFamily, Ops, RunControl};
 use milp_core::util::usize_to_u64;
 
-use super::amf::compute_amf_ordering;
 use super::nd::compute_nd_ordering;
-use super::{Adjacency, Ordering, charge_if_large, compute_amd_ordering};
+use super::{Adjacency, Ordering, charge_if_large, compute_amd_ordering, compute_amf_ordering};
 use crate::error::{Error, FACTOR_BLOCK_FLOPS};
 
 const ND_MIN_DIM_FOR_TOURNAMENT: usize = 128;

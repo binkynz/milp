@@ -4,6 +4,7 @@
 
 mod bounds;
 mod restore;
+mod row_heap;
 mod step;
 
 use milp_core::clock::RunControl;
@@ -27,6 +28,9 @@ pub(super) use self::restore::{
     SelectLeavingEnv, enqueue_all_infeasible, reapply_cost_shifts, select_leaving_row,
 };
 #[cfg(test)]
+pub(super) use self::row_heap::InfeasibleRowHeap;
+use self::row_heap::InfeasibleRowHeap as DualRowHeap;
+#[cfg(test)]
 pub(super) use self::step::{
     DualCommitReq, DualPrepReq, collect_dual_candidates_with_floor, commit_dual_pivot,
     prepare_dual_pivot, select_dual_with_retry,
@@ -40,7 +44,6 @@ use self::step::{
 use self::step::{is_pivot_row_consistent, is_primal_consistent};
 use super::perturb::PerturbOverlay;
 use super::pricing::{effective_dual_tol, price_row_transpose};
-use super::row_heap::InfeasibleRowHeap;
 use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs};
 use super::weights::{EdgeWeightEngine, WeightPivot};
 use super::{
@@ -73,7 +76,7 @@ pub(crate) fn solve_dual(
     }
     ws.ensure_dims(row_count, col_count)?;
     ws.row_queue.clear();
-    let mut row_heap = InfeasibleRowHeap::new();
+    let mut row_heap = DualRowHeap::new();
     row_heap.ensure_dim(row_count)?;
     let mut driver = DualDriver {
         ctx,
@@ -103,7 +106,7 @@ struct DualDriver<'a> {
     schedule: LoopSchedule,
     overlay: PerturbOverlay,
     phase: DualPhase,
-    row_heap: InfeasibleRowHeap,
+    row_heap: DualRowHeap,
     progress: DualProgress,
     rejected_streak: u32,
 }

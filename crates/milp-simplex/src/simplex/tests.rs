@@ -11,13 +11,12 @@ use milp_core::units::PositiveFiniteF64;
 use proptest::prelude::*;
 
 use super::dual::{
-    BoxBounds, DualCommitReq, DualPhase, DualPrepReq, LeavingRow, SelectLeavingEnv,
-    collect_dual_candidates_with_floor, commit_dual_pivot, enqueue_all_infeasible,
-    inspect_leaving_row, normalize_nonbasic_statuses, prepare_dual_pivot, reapply_cost_shifts,
-    select_dual_with_retry, select_leaving_row,
+    BoxBounds, DualCommitReq, DualPhase, DualPrepReq, InfeasibleRowHeap, LeavingRow,
+    SelectLeavingEnv, collect_dual_candidates_with_floor, commit_dual_pivot,
+    enqueue_all_infeasible, inspect_leaving_row, normalize_nonbasic_statuses, prepare_dual_pivot,
+    reapply_cost_shifts, select_dual_with_retry, select_leaving_row,
 };
 use super::perturb::PerturbOverlay;
-use super::pivot::{self, PivotRequest, apply_pivot_tx};
 use super::pricing::{
     is_genuine_row_entry, pivots_agree, price_row_transpose, unscale_safe_min_lower_bound,
 };
@@ -26,12 +25,14 @@ use super::primal::{
     collect_primal_breakpoints, finish_primal_weights,
 };
 use super::ratio::{DualCandidate, PrimalBreakpoint, RatioScratch};
-use super::row_heap::InfeasibleRowHeap;
 use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs, PricingRule};
 use super::weights::{
     DEFAULT_DEVEX_RESET_PERIOD, EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState,
 };
-use super::{EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual, solve_primal};
+use super::{
+    EngineState, PhaseOutcome, PivotOutcome as TxPivotOutcome, PivotRequest, SimplexWorkspace,
+    SolveContext, apply_pivot_tx, solve_dual, solve_primal,
+};
 use crate::basis::{
     Basis, NonbasicStatus, Partition, PivotOutcome, PivotSpec, RefactorReason, RepairMode, Status,
 };
@@ -1299,7 +1300,7 @@ fn masked_pivot_rc_and_nan_guard() {
         &mut c_mk,
     )
     .expect("tx");
-    assert!(matches!(p_out, pivot::PivotOutcome::Applied { .. }));
+    assert!(matches!(p_out, TxPivotOutcome::Applied { .. }));
     assert!(
         stmk.iterate
             .reduced_costs

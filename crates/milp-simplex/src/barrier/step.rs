@@ -6,8 +6,8 @@ use milp_core::util::{f64_max, f64_min};
 
 use super::space::{HsdPoint, HsdResiduals, assemble_normal_rhs};
 use super::step_dir::{
-    RefineBuffers, RefineIo, StepDirection, apply_step, build_scaling, compute_dx_component,
-    compute_homog_denom, max_step_lengths, projected_mu,
+    RefineBuffers, RefineIo, StepDirection, build_scaling, compute_dx_component,
+    compute_homog_denom,
 };
 use crate::barrier::cholesky::{CholeskySolver, FactorCtx, FactorParams, FactorStatus};
 use crate::barrier::standard::{StandardForm, VarKind};
@@ -133,8 +133,8 @@ impl StepState {
             return Ok(false);
         }
 
-        let (aff_primal, aff_dual) = max_step_lengths(std_lp, pt, &self.aff, 1.0);
-        let mu_aff = projected_mu(std_lp, pt, &self.aff, aff_primal, aff_dual)?;
+        let (aff_primal, aff_dual) = pt.max_step_lengths(std_lp, &self.aff, 1.0);
+        let mu_aff = pt.projected_mu(std_lp, &self.aff, aff_primal, aff_dual)?;
         let ratio = if res.mu.total_cmp(&0.0).is_gt() {
             f64_min(f64_max(mu_aff / res.mu, 0.0), 1.0)
         } else {
@@ -182,11 +182,11 @@ impl StepState {
             return Ok(false);
         }
 
-        let (mut ap, mut ad) = max_step_lengths(std_lp, pt, &self.corr, FRAC_TO_BOUNDARY);
+        let (mut ap, mut ad) = pt.max_step_lengths(std_lp, &self.corr, FRAC_TO_BOUNDARY);
         let aff_min = f64_min(aff_primal, aff_dual);
         let use_affine = f64_min(ap, ad) < 0.25 * aff_min && aff_min > 1e-6;
         let dir = if use_affine {
-            let (ap2, ad2) = max_step_lengths(std_lp, pt, &self.aff, FRAC_TO_BOUNDARY);
+            let (ap2, ad2) = pt.max_step_lengths(std_lp, &self.aff, FRAC_TO_BOUNDARY);
             ap = ap2;
             ad = ad2;
             &self.aff
@@ -197,7 +197,7 @@ impl StepState {
             return Ok(false);
         }
 
-        apply_step(std_lp, pt, dir, ap, ad)?;
+        pt.apply_step(std_lp, dir, ap, ad)?;
         Ok(true)
     }
 

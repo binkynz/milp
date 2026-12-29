@@ -8,8 +8,8 @@ use super::{BOUND_PUSH_REL, CrossoverDriver, CrossoverOutcome};
 use crate::basis::{Basis, NonbasicStatus, RepairMode, Status};
 use crate::error::Error;
 use crate::lp::{Col, ColumnKind, Position, ScaledRange};
-use crate::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use crate::simplex::pricing::price_row_transpose;
+use crate::simplex::{PivotOutcome, PivotRequest, apply_pivot_tx};
 
 const DUAL_PUSH_REL: f64 = 1e-5;
 const MAX_DUAL_PUSH_PASSES: usize = 2;

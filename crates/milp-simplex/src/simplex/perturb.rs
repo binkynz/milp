@@ -8,7 +8,7 @@ use milp_core::domain::BoundSide;
 use milp_core::index::IndexVec;
 use milp_core::util::{f64_max, u64_to_f64};
 
-use super::pricing::{effective_primal_tol, endpoint_value};
+use super::pricing::effective_primal_tol;
 use crate::error::{Error, ModelError};
 use crate::lp::{Col, ScaledLp, ScaledRange};
 
@@ -174,7 +174,7 @@ impl PerturbOverlay {
         col: Col,
         side: BoundSide,
     ) -> Result<f64, Error> {
-        Ok(endpoint_value(self.effective_bounds(lp, col)?, side))
+        Ok(self.effective_bounds(lp, col)?.endpoint(side))
     }
 
     /// Widens the finite endpoints of `col` outward by `(below, above)` lazily.

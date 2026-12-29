@@ -7,8 +7,10 @@ use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use super::super::standard::StandardForm;
 use super::super::symbolic::SymbolicFactor;
-use super::solve::{RHS_BATCH, solve_supernodal_batch, solve_supernodal_single};
-use super::{CholeskyWork, FactorCtx, FactorParams, FactorStatus};
+use super::{
+    CholeskyWork, FactorCtx, FactorParams, FactorStatus, RHS_BATCH, solve_supernodal_batch,
+    solve_supernodal_single,
+};
 use crate::error::{Error, charge_factor_flops};
 
 /// Borrowed supernodal factor slices passed into [`DenseSmw::build`].

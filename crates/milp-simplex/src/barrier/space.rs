@@ -5,7 +5,7 @@ use milp_core::index::TableKind;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
-use crate::barrier::standard::{StandardForm, VarKind};
+use super::standard::{StandardForm, VarKind};
 use crate::error::{Error, Stage};
 
 /// Strictly interior HSD primal/dual/homogenizing state.

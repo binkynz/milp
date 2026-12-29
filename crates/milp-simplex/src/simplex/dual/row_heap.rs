@@ -13,10 +13,10 @@ const MIN_TOL_FLOOR: f64 = 1e-12;
 
 /// One scored infeasible basic row stored in [`InfeasibleRowHeap`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct HeapEntry {
-    pub(super) pos: Position,
-    pub(super) col: Col,
-    pub(super) score: f64,
+pub(crate) struct HeapEntry {
+    pub(crate) pos: Position,
+    pub(crate) col: Col,
+    pub(crate) score: f64,
 }
 
 impl HeapEntry {
@@ -43,7 +43,7 @@ pub(super) fn dual_row_score(excess: f64, tol: f64, weight: f64, floor: f64) -> 
 /// Indexed binary max-heap tracking primal-infeasible basis positions alongside a
 /// per-factorization rejected-row skip list.
 #[derive(Clone, Debug)]
-pub(super) struct InfeasibleRowHeap {
+pub(crate) struct InfeasibleRowHeap {
     heap: Vec<HeapEntry>,
     slot_of: IndexVec<Position, u32>,
     rejected: BitSet<Position>,
@@ -59,7 +59,7 @@ impl Default for InfeasibleRowHeap {
 impl InfeasibleRowHeap {
     /// Creates an empty heap sized lazily via [`Self::ensure_dim`].
     #[must_use]
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             heap: Vec::new(),
             slot_of: IndexVec::new(),
@@ -196,7 +196,7 @@ impl InfeasibleRowHeap {
     }
 
     /// Iterates currently queued entries in arbitrary heap order (used by Bland / fallback scans).
-    pub(super) fn entries(&self) -> &[HeapEntry] {
+    pub(crate) fn entries(&self) -> &[HeapEntry] {
         &self.heap
     }
 

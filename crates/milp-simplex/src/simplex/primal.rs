@@ -31,13 +31,12 @@ use self::pricing::{
     select_entering,
 };
 use super::perturb::PerturbOverlay;
-use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use super::ratio::PrimalBreakpoint;
 use super::schedule::{LoopAction, LoopSchedule, PivotObs};
 use super::weights::{EdgeWeightEngine, WeightPivot};
 use super::{
-    EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, build_dual_ray_hint, classify_error,
-    handle_empty_rows,
+    EngineState, PhaseOutcome, PivotOutcome, PivotRequest, SimplexWorkspace, SolveContext,
+    apply_pivot_tx, build_dual_ray_hint, classify_error, handle_empty_rows,
 };
 use crate::basis::{PivotFtranIo, RefactorReason};
 use crate::error::{Error, Stage};

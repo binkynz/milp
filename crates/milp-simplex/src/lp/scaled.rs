@@ -1,7 +1,7 @@
 //! Single-pass materialized floating-point [`ScaledLp`] representation.
 
 use milp_core::coord::{LpCol, LpRow};
-use milp_core::domain::{Coeff, Endpoint, Interval};
+use milp_core::domain::{BoundSide, Coeff, Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::sparse::{Lines, Matrix};
 use milp_core::util::{canonical_zero, u32_to_usize};
@@ -59,6 +59,23 @@ impl ScaledRange {
     #[must_use]
     pub(crate) const fn is_free(self) -> bool {
         !self.lower.is_finite() && !self.upper.is_finite()
+    }
+    /// Returns `Some(upper - lower)` when both endpoints are finite.
+    #[must_use]
+    pub(crate) fn width(self) -> Option<f64> {
+        if self.lower.is_finite() && self.upper.is_finite() {
+            Some(self.upper - self.lower)
+        } else {
+            None
+        }
+    }
+    /// Reads one endpoint (`±inf` if unbounded).
+    #[must_use]
+    pub(crate) const fn endpoint(self, side: BoundSide) -> f64 {
+        match side {
+            BoundSide::Lower => self.lower,
+            BoundSide::Upper => self.upper,
+        }
     }
 }
 

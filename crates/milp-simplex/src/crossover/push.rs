@@ -8,8 +8,8 @@ use super::{CrossoverDriver, CrossoverOutcome};
 use crate::basis::{Basis, NonbasicStatus, RepairMode, Status};
 use crate::error::Error;
 use crate::lp::{Col, Position, ScaledRange};
-use crate::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use crate::simplex::pricing::price_row_transpose;
+use crate::simplex::{PivotOutcome, PivotRequest, apply_pivot_tx};
 
 struct PushLeave {
     pos: Position,

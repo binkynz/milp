@@ -11,9 +11,7 @@ use crate::basis::{NonbasicStatus, RepairMode, Status};
 use crate::error::Error;
 use crate::lp::{Col, Position};
 use crate::simplex::perturb::PerturbOverlay;
-use crate::simplex::pricing::{
-    apply_dual_step, effective_primal_tol, pivots_agree, price_row_transpose,
-};
+use crate::simplex::pricing::{effective_primal_tol, pivots_agree, price_row_transpose};
 use crate::simplex::ratio::PrimalBreakpoint;
 use crate::simplex::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
@@ -97,7 +95,7 @@ pub(super) fn refresh_phase1_state(
             .basis
             .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
         price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, control)?;
-        apply_dual_step(&mut state.iterate, &ws.rho, &ws.work_row, 1.0)?;
+        state.iterate.apply_dual_step(&ws.rho, &ws.work_row, 1.0)?;
         Ok(PrimalPhase::PhaseOne)
     } else {
         ws.unit.clear();
@@ -163,7 +161,7 @@ pub(super) fn recompute_phase1_duals(
         .basis
         .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
     price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, control)?;
-    apply_dual_step(&mut state.iterate, &ws.rho, &ws.work_row, 1.0)
+    state.iterate.apply_dual_step(&ws.rho, &ws.work_row, 1.0)
 }
 
 /// Computes `ws.edge_dots = (B^{-T} alpha)^T [A, -I]` for primal steepest-edge updates.

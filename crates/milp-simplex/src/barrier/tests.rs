@@ -11,17 +11,16 @@ use milp_core::util::f64_max;
 use milp_exact::dyadic::mul_pow2;
 
 use super::cholesky::{CholeskySolver, FactorCtx, FactorParams, FactorStatus};
-use super::hsd::{
-    HsdPoint, HsdResiduals, StepDirection, StepState, apply_normal_op, apply_step, max_step_lengths,
-};
 use super::ordering::{
     Adjacency, DenseSplit, Ordering, compute_amd_ordering, compute_amf_ordering,
     compute_nd_ordering, estimate_ordering_cost, postorder_tree, select_best_ordering,
 };
-use super::point::{BarrierOutcome, BarrierPoint};
-use super::solve_barrier;
+use super::space::{HsdPoint, HsdResiduals, apply_normal_op};
 use super::standard::{StandardForm, StandardResult};
+use super::step::StepState;
+use super::step_dir::StepDirection;
 use super::symbolic::SymbolicFactor;
+use super::{BarrierOutcome, BarrierPoint, solve_barrier};
 use crate::error::Error;
 use crate::lp::{Col, Model, ScaledLp, Scaling, WorkingView};
 use crate::policy::{Policy, ScalingMode};
@@ -1389,10 +1388,10 @@ fn hsd_applies_split_step_lengths_preserving_positivity() {
         dtau: -0.5,
         dkappa: -0.5,
     };
-    let (ap, ad) = max_step_lengths(&std_lp, &pt, &dir, 0.99);
+    let (ap, ad) = pt.max_step_lengths(&std_lp, &dir, 0.99);
     assert!((ap - 0.495).abs() < 1e-12);
     assert!((ad - 0.099).abs() < 1e-12);
-    apply_step(&std_lp, &mut pt, &dir, ap, ad).expect("apply");
+    pt.apply_step(&std_lp, &dir, ap, ad).expect("apply");
     assert!((pt.x.first().copied().expect("x0") - (0.5 - ap)).abs() < 1e-12);
     assert!((pt.z.first().copied().expect("z0") - (1.0 - 10.0 * ad)).abs() < 1e-12);
     assert!(pt.tau > 0.0 && pt.kappa > 0.0);

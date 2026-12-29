@@ -3,6 +3,7 @@
 use milp_core::clock::{CounterFamily, Ops, RunControl};
 use milp_core::coord::{LpCol, LpRow};
 use milp_core::index::{IndexVec, TableKind};
+use milp_core::sparse::Scattered;
 use milp_core::units::{FiniteF64, Peak};
 use milp_core::util::usize_to_u64;
 use milp_exact::dyadic::mul_pow2;
@@ -40,6 +41,30 @@ impl Iterate {
             dual: IndexVec::try_constant(row_count, 0.0)?,
             reduced_costs: IndexVec::try_constant(total, 0.0)?,
         })
+    }
+
+    /// Applies `dual[r] += step * rho[r]` and `reduced_costs[c] -= step * row_vals[c]`.
+    pub(super) fn apply_dual_step(
+        &mut self,
+        rho: &Scattered<LpRow, f64>,
+        row_vals: &Scattered<Col, f64>,
+        step: f64,
+    ) -> Result<(), Error> {
+        if step == 0.0 {
+            return Ok(());
+        }
+        for &row in rho.touched() {
+            let delta = rho.get(row).ok_or(Error::DimensionMismatch)?;
+            *self.dual.get_mut(row).ok_or(Error::DimensionMismatch)? += step * delta;
+        }
+        for &col in row_vals.touched() {
+            let delta = row_vals.get(col).ok_or(Error::DimensionMismatch)?;
+            *self
+                .reduced_costs
+                .get_mut(col)
+                .ok_or(Error::DimensionMismatch)? -= step * delta;
+        }
+        Ok(())
     }
 
     /// Transforms primal, dual, and reduced-cost iterate vectors between unscaled model space and

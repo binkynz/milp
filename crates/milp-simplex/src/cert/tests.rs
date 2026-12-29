@@ -15,12 +15,11 @@ use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 use proptest::prelude::*;
 
-use super::recon::reconstruct_f64;
 #[cfg(feature = "bigint")]
 use super::solve::run_bounded_exact;
 use super::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
-    reconstruct_f64_cert, solve_basis_exact, solve_basis_pair, solve_farkas_basis,
+    reconstruct_f64, reconstruct_f64_cert, solve_basis_exact, solve_basis_pair, solve_farkas_basis,
 };
 use crate::error::Error;
 use crate::lp::{Col, Model, WorkingView};

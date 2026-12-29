@@ -9,12 +9,12 @@ use super::DualDriver;
 use super::bounds::{
     BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, is_real_dual_feasible, place_nonbasics,
 };
+use super::row_heap::{InfeasibleRowHeap, dual_row_score};
 use crate::basis::{NonbasicStatus, RepairMode, Status};
 use crate::error::Error;
 use crate::lp::{Col, Position};
 use crate::simplex::perturb::PerturbOverlay;
 use crate::simplex::pricing::{effective_dual_tol, price_row_transpose};
-use crate::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
 use crate::simplex::schedule::PricingRule;
 use crate::simplex::weights::EdgeWeightEngine;
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};

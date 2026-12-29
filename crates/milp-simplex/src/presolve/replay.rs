@@ -13,7 +13,7 @@ use super::replay_ext::{
     split_parallel_col_exact,
 };
 use super::{Postsolve, RawFarkas, RawRay, RawSolution};
-use crate::cert::{CertScalar, CertValue, value};
+use crate::cert::{self as value, CertScalar, CertValue};
 use crate::error::Error;
 
 #[derive(Clone, Copy)]

@@ -9,19 +9,20 @@ use milp_core::util::{f64_max, f64_min};
 use super::DualDriver;
 use super::bounds::{BoxBounds, LeavingRow, active_range, inspect_leaving_row};
 use super::restore::enqueue_all_infeasible;
+use super::row_heap::dual_row_score;
 use crate::basis::{Basis, NonbasicStatus, PivotFtranIo, RefactorReason, Status};
 use crate::error::{Error, Stage};
 use crate::lp::Position;
 use crate::simplex::perturb::PerturbOverlay;
-use crate::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use crate::simplex::pricing::{
-    effective_dual_tol, is_genuine_row_entry, pivots_agree, range_width, should_full_rescan,
+    effective_dual_tol, is_genuine_row_entry, pivots_agree, should_full_rescan,
 };
 use crate::simplex::ratio::DualCandidate;
-use crate::simplex::row_heap::dual_row_score;
 use crate::simplex::schedule::PricingRule;
 use crate::simplex::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
-use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
+use crate::simplex::{
+    EngineState, PivotOutcome, PivotRequest, SimplexWorkspace, SolveContext, apply_pivot_tx,
+};
 
 const ACTIVITY_ROUNDOFF: f64 = 1e-11;
 
@@ -176,7 +177,7 @@ pub(crate) fn collect_dual_candidates_with_floor(
             continue;
         }
         let abs_oriented = oriented.abs();
-        let width = range_width(active_range(ctx.lp, aux_bounds, col)?);
+        let width = active_range(ctx.lp, aux_bounds, col)?.width();
         if abs_oriented.total_cmp(&pivot_floor).is_le() {
             if abs_oriented.total_cmp(&speck_zero).is_gt()
                 || is_genuine_row_entry(ctx.lp, &ws.rho, col, abs_oriented, zero_tol)

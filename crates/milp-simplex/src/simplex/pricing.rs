@@ -3,7 +3,6 @@
 
 use milp_core::clock::{CounterFamily, Ops, RunControl};
 use milp_core::coord::LpRow;
-use milp_core::domain::BoundSide;
 use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, f64_min, i64_to_f64, u32_to_usize, usize_to_u64};
 use milp_exact::dyadic::mul_pow2;
@@ -110,30 +109,6 @@ pub(crate) fn price_row_transpose(
     Ok(())
 }
 
-/// Applies `dual[r] += step * rho[r]` and `reduced_costs[c] -= step * row_vals[c]`.
-pub(super) fn apply_dual_step(
-    iterate: &mut Iterate,
-    rho: &Scattered<LpRow, f64>,
-    row_vals: &Scattered<Col, f64>,
-    step: f64,
-) -> Result<(), Error> {
-    if step == 0.0 {
-        return Ok(());
-    }
-    for &row in rho.touched() {
-        let delta = rho.get(row).ok_or(Error::DimensionMismatch)?;
-        *iterate.dual.get_mut(row).ok_or(Error::DimensionMismatch)? += step * delta;
-    }
-    for &col in row_vals.touched() {
-        let delta = row_vals.get(col).ok_or(Error::DimensionMismatch)?;
-        *iterate
-            .reduced_costs
-            .get_mut(col)
-            .ok_or(Error::DimensionMismatch)? -= step * delta;
-    }
-    Ok(())
-}
-
 /// Distinguishes genuine pivot-row entries from cancellation roundoff specks via a column-local
 /// magnitude test (`|rho^T A_j| > zero_tol * sum(|rho_r * A_{r,j}|)`).
 #[must_use]
@@ -215,16 +190,6 @@ pub(super) fn place_nonbasic_status(
     }
 }
 
-/// Returns `Some(upper - lower)` when both endpoints of `range` are finite.
-#[must_use]
-pub(super) fn range_width(range: ScaledRange) -> Option<f64> {
-    if range.is_lower_finite() && range.is_upper_finite() {
-        Some(range.upper() - range.lower())
-    } else {
-        None
-    }
-}
-
 /// Converts a scaled Lagrangian lower bound to a conservative unscaled lower bound, subtracting
 /// a rounding margin covering both `min_obj_offset` conversion and addition.
 #[must_use]
@@ -237,15 +202,6 @@ pub(super) fn unscale_safe_min_lower_bound(
     let offset = i64_to_f64(min_obj_offset);
     let safe = (scaled + offset) - BOUND_ROUNDOFF * (offset.abs() + scaled.abs());
     safe.is_finite().then_some(safe)
-}
-
-/// Reads one endpoint of `range` (`±inf` if unbounded).
-#[must_use]
-pub(super) const fn endpoint_value(range: ScaledRange, side: BoundSide) -> f64 {
-    match side {
-        BoundSide::Lower => range.lower(),
-        BoundSide::Upper => range.upper(),
-    }
 }
 
 impl Iterate {
