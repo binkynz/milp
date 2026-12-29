@@ -13,7 +13,6 @@ use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
-use crate::engine::presolve::activity::{exact_div_i128_coeff, wide_to_coeff};
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
@@ -114,7 +113,7 @@ fn transfer_bounds(
             return Some(None);
         };
         let num = i128::from(rhs.get()) - i128::from(coeff_x.get()) * i128::from(vx.get());
-        exact_div_i128_coeff(num, coeff_y).map(Some)
+        Coeff::div_exact_i128(num, coeff_y).map(Some)
     };
     let same_sign = (coeff_x.get() > 0) == (coeff_y.get() > 0);
     // y = (rhs - cx * x) / cy is decreasing in x when same_sign, increasing otherwise.
@@ -203,14 +202,14 @@ fn try_substitute(
     };
     let min_obj_x = state.min_obj(col_x)?;
     let min_obj_y = state.min_obj(col_y)?;
-    let Some(mult_c) = exact_div_i128_coeff(i128::from(min_obj_x.get()), coeff_x) else {
+    let Some(mult_c) = Coeff::div_exact_i128(i128::from(min_obj_x.get()), coeff_x) else {
         return Ok(false);
     };
     let obj_shift = Wide::from_i128(i128::from(mult_c.get()) * i128::from(rhs.get()));
     let next_obj_y_w = Wide::from_i64(min_obj_y.get()).checked_sub(&Wide::from_i128(
         i128::from(mult_c.get()) * i128::from(coeff_y.get()),
     ));
-    let Some(next_obj_y) = next_obj_y_w.and_then(wide_to_coeff) else {
+    let Some(next_obj_y) = next_obj_y_w.and_then(Coeff::from_wide) else {
         return Ok(false);
     };
 
@@ -230,7 +229,7 @@ fn try_substitute(
         if let Some(stop) = control.check_stop() {
             return Err(Error::LimitReached(stop));
         }
-        let Some(mult_r) = exact_div_i128_coeff(i128::from(d_ix.get()), coeff_x) else {
+        let Some(mult_r) = Coeff::div_exact_i128(i128::from(d_ix.get()), coeff_x) else {
             return Ok(false);
         };
         let shift = i128::from(mult_r.get()) * i128::from(rhs.get());
@@ -249,7 +248,7 @@ fn try_substitute(
             if *c == col_y {
                 let Some(nv) = Wide::from_i64(v.get())
                     .checked_sub(&delta_y)
-                    .and_then(wide_to_coeff)
+                    .and_then(Coeff::from_wide)
                 else {
                     return Ok(false);
                 };
@@ -259,7 +258,7 @@ fn try_substitute(
             }
         }
         if !found_y {
-            let Some(nv) = Wide::ZERO.checked_sub(&delta_y).and_then(wide_to_coeff) else {
+            let Some(nv) = Wide::ZERO.checked_sub(&delta_y).and_then(Coeff::from_wide) else {
                 return Ok(false);
             };
             if !nv.is_zero() {

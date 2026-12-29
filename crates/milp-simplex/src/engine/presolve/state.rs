@@ -10,7 +10,7 @@ use milp_core::index::{BitSet, IndexVec, TableKind, Worklist};
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
-use super::activity::{RowActivity, RowBoundsCache, term_pair, wide_to_coeff};
+use super::activity::{RowActivity, RowBoundsCache, term_pair};
 use super::ops::RecoveryOp;
 use crate::engine::lp::Model;
 use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
@@ -261,7 +261,7 @@ impl PresolveState {
         match self
             .obj_offset
             .checked_add(&delta)
-            .filter(|&next| wide_to_coeff(next).is_some())
+            .filter(|&next| Coeff::from_wide(next).is_some())
         {
             Some(next) => {
                 self.obj_offset = next;

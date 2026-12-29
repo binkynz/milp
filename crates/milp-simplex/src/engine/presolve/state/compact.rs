@@ -8,10 +8,9 @@ use milp_core::util::usize_to_u64;
 
 use super::{PresolveState, orient_cost};
 use crate::engine::lp::Model;
-use crate::engine::presolve::activity::wide_to_coeff;
 use crate::engine::presolve::basis_map::BasisMap;
 use crate::engine::presolve::postsolve::Postsolve;
-use crate::engine::types::{Error, LpCol, LpRow, RunControl};
+use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl};
 
 impl PresolveState {
     pub(crate) fn into_reduced_model(
@@ -31,7 +30,7 @@ impl PresolveState {
         let mut red_to_orig_col: IndexVec<PresolvedCol, OrigCol> =
             IndexVec::with_capacity(self.active_col_count);
         let mut builder = Model::builder().with_sense(self.sense);
-        let offset = wide_to_coeff(self.obj_offset).ok_or(Error::ExactOverflow)?;
+        let offset = Coeff::from_wide(self.obj_offset).ok_or(Error::ExactOverflow)?;
         builder.set_obj_offset_coeff(orient_cost(self.sense, offset));
         for idx in 0..self.orig_var_count {
             let raw = u32::try_from(idx)

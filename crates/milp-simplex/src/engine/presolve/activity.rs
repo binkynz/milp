@@ -16,17 +16,73 @@ pub(super) enum TermEnd {
     Inf,
 }
 
-/// Lower and upper activity bounds for one constraint row, valid when `overflowed` is unset.
+/// One side (lower or upper) of an exact row-activity bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ActivityEnd {
+    /// Exact finite sum of contributing terms (meaningful when `inf == 0`).
+    pub(super) sum: Wide,
+    /// Number of active nonzeros contributing an infinite bound.
+    pub(super) inf: u32,
+}
+
+impl Default for ActivityEnd {
+    fn default() -> Self {
+        Self {
+            sum: Wide::ZERO,
+            inf: 0,
+        }
+    }
+}
+
+impl ActivityEnd {
+    fn apply(&mut self, end: TermEnd, add: bool) -> bool {
+        match end {
+            TermEnd::Inf => {
+                self.inf = if add {
+                    self.inf.saturating_add(1)
+                } else {
+                    self.inf.saturating_sub(1)
+                };
+                true
+            }
+            TermEnd::Finite(v) => {
+                let w = Wide::from_i128(v);
+                let next = if add {
+                    self.sum.checked_add(&w)
+                } else {
+                    self.sum.checked_sub(&w)
+                };
+                if let Some(val) = next {
+                    self.sum = val;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn checked_sub(self, end: TermEnd) -> Option<Self> {
+        match end {
+            TermEnd::Inf => Some(Self {
+                sum: self.sum,
+                inf: self.inf.checked_sub(1)?,
+            }),
+            TermEnd::Finite(v) => Some(Self {
+                sum: self.sum.checked_sub(&Wide::from_i128(v))?,
+                inf: self.inf,
+            }),
+        }
+    }
+}
+
+/// Lower and upper activity bounds for one constraint row, valid when `overflowed` is unset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct RowActivity {
-    /// Exact finite sum of lower contributions (meaningful when `lo_inf == 0`).
-    pub(super) lo: Wide,
-    /// Number of active nonzeros contributing `-∞` to the lower activity bound.
-    pub(super) lo_inf: u32,
-    /// Exact finite sum of upper contributions (meaningful when `hi_inf == 0`).
-    pub(super) hi: Wide,
-    /// Number of active nonzeros contributing `+∞` to the upper activity bound.
-    pub(super) hi_inf: u32,
+    /// Lower activity bound accumulator.
+    pub(super) lo: ActivityEnd,
+    /// Upper activity bound accumulator.
+    pub(super) hi: ActivityEnd,
 }
 
 /// Exact product `coeff * bound` (never overflows `i128` because `Coeff` forbids `i64::MIN`).
@@ -55,20 +111,14 @@ pub(super) fn term_pair(coeff: Coeff, bounds: Interval<Coeff>) -> (TermEnd, Term
 /// Incremental exact row-activity cache avoiding duplicate activity calculators across passes.
 #[derive(Clone, Debug)]
 pub(super) struct RowBoundsCache {
-    lo_sum: IndexVec<LpRow, Wide>,
-    hi_sum: IndexVec<LpRow, Wide>,
-    lo_inf: IndexVec<LpRow, u32>,
-    hi_inf: IndexVec<LpRow, u32>,
+    activities: IndexVec<LpRow, RowActivity>,
     overflowed: BitSet<LpRow>,
 }
 
 impl RowBoundsCache {
     pub(super) fn new(row_count: usize, row_u32: u32) -> Result<Self, Error> {
         Ok(Self {
-            lo_sum: IndexVec::try_constant(row_count, Wide::ZERO)?,
-            hi_sum: IndexVec::try_constant(row_count, Wide::ZERO)?,
-            lo_inf: IndexVec::try_constant(row_count, 0)?,
-            hi_inf: IndexVec::try_constant(row_count, 0)?,
+            activities: IndexVec::try_constant(row_count, RowActivity::default())?,
             overflowed: BitSet::new(row_u32),
         })
     }
@@ -83,15 +133,11 @@ impl RowBoundsCache {
         if self.overflowed.contains(row) {
             return Ok(());
         }
-        let lo_sum = self.lo_sum.get_mut(row).ok_or(Error::DimensionMismatch)?;
-        let lo_inf = self.lo_inf.get_mut(row).ok_or(Error::DimensionMismatch)?;
-        if !apply_end(lo_sum, lo_inf, lo, add) {
-            let _ = self.overflowed.insert(row);
-            return Ok(());
-        }
-        let hi_sum = self.hi_sum.get_mut(row).ok_or(Error::DimensionMismatch)?;
-        let hi_inf = self.hi_inf.get_mut(row).ok_or(Error::DimensionMismatch)?;
-        if !apply_end(hi_sum, hi_inf, hi, add) {
+        let act = self
+            .activities
+            .get_mut(row)
+            .ok_or(Error::DimensionMismatch)?;
+        if !act.lo.apply(lo, add) || !act.hi.apply(hi, add) {
             let _ = self.overflowed.insert(row);
         }
         Ok(())
@@ -103,12 +149,7 @@ impl RowBoundsCache {
         if self.overflowed.contains(row) {
             return None;
         }
-        Some(RowActivity {
-            lo: *self.lo_sum.get(row)?,
-            lo_inf: *self.lo_inf.get(row)?,
-            hi: *self.hi_sum.get(row)?,
-            hi_inf: *self.hi_inf.get(row)?,
-        })
+        self.activities.get(row).copied()
     }
 
     /// Returns exact activity bounds of `row` excluding the term `(coeff, bounds)` for one column.
@@ -119,17 +160,12 @@ impl RowBoundsCache {
         coeff: Coeff,
         bounds: Interval<Coeff>,
     ) -> Option<RowActivity> {
-        let mut act = self.activity(row)?;
+        let act = self.activity(row)?;
         let (lo_t, hi_t) = term_pair(coeff, bounds);
-        match lo_t {
-            TermEnd::Inf => act.lo_inf = act.lo_inf.checked_sub(1)?,
-            TermEnd::Finite(v) => act.lo = act.lo.checked_sub(&Wide::from_i128(v))?,
-        }
-        match hi_t {
-            TermEnd::Inf => act.hi_inf = act.hi_inf.checked_sub(1)?,
-            TermEnd::Finite(v) => act.hi = act.hi.checked_sub(&Wide::from_i128(v))?,
-        }
-        Some(act)
+        Some(RowActivity {
+            lo: act.lo.checked_sub(lo_t)?,
+            hi: act.hi.checked_sub(hi_t)?,
+        })
     }
 
     pub(super) fn reset_row(
@@ -140,10 +176,10 @@ impl RowBoundsCache {
         var_bounds: &IndexVec<LpCol, Interval<Coeff>>,
     ) -> Result<(), Error> {
         self.overflowed.remove(row);
-        *self.lo_sum.get_mut(row).ok_or(Error::DimensionMismatch)? = Wide::ZERO;
-        *self.hi_sum.get_mut(row).ok_or(Error::DimensionMismatch)? = Wide::ZERO;
-        *self.lo_inf.get_mut(row).ok_or(Error::DimensionMismatch)? = 0;
-        *self.hi_inf.get_mut(row).ok_or(Error::DimensionMismatch)? = 0;
+        *self
+            .activities
+            .get_mut(row)
+            .ok_or(Error::DimensionMismatch)? = RowActivity::default();
         for &(col, coeff) in entries {
             if !active_cols.contains(col) || coeff.is_zero() {
                 continue;
@@ -154,68 +190,4 @@ impl RowBoundsCache {
         }
         Ok(())
     }
-}
-
-fn apply_end(sum: &mut Wide, inf_count: &mut u32, end: TermEnd, add: bool) -> bool {
-    match end {
-        TermEnd::Inf => {
-            *inf_count = if add {
-                inf_count.saturating_add(1)
-            } else {
-                inf_count.saturating_sub(1)
-            };
-            true
-        }
-        TermEnd::Finite(v) => {
-            let w = Wide::from_i128(v);
-            let next = if add {
-                sum.checked_add(&w)
-            } else {
-                sum.checked_sub(&w)
-            };
-            if let Some(val) = next {
-                *sum = val;
-                true
-            } else {
-                false
-            }
-        }
-    }
-}
-
-/// Converts a `Wide` integer to [`Coeff`] if it lies in `[i64::MIN + 1, i64::MAX]`.
-#[must_use]
-pub(super) fn wide_to_coeff(value: Wide) -> Option<Coeff> {
-    value.to_i64().and_then(Coeff::from_non_min)
-}
-
-/// Exact integer quotient `num / den` as [`Coeff`] only when remainder is zero and result fits.
-#[must_use]
-pub(super) fn exact_div_coeff(num: Wide, den: Coeff) -> Option<Coeff> {
-    if den.is_zero() {
-        return None;
-    }
-    let d = Wide::from_i64(den.get());
-    let (q, r) = num.div_rem(&d)?;
-    if r != Wide::ZERO {
-        return None;
-    }
-    wide_to_coeff(q)
-}
-
-/// Exact integer quotient `num / den` in `i128` as [`Coeff`] when remainder is zero and fits.
-#[must_use]
-pub(super) fn exact_div_i128_coeff(num: i128, den: Coeff) -> Option<Coeff> {
-    let d = i128::from(den.get());
-    if d == 0 || num % d != 0 {
-        return None;
-    }
-    let q = i64::try_from(num / d).ok()?;
-    Coeff::from_non_min(q)
-}
-
-/// Compares `Wide` against a finite `Coeff` endpoint.
-#[must_use]
-pub(super) fn cmp_wide_coeff(w: Wide, c: Coeff) -> Ordering {
-    w.cmp(&Wide::from_i64(c.get()))
 }

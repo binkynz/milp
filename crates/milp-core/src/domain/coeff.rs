@@ -54,6 +54,42 @@ impl Coeff {
         crate::util::narrow_model_i64(value).map(Self)
     }
 
+    /// Converts a [`milp_exact::wide::Wide`] integer into a non-`i64::MIN` [`Coeff`].
+    #[must_use]
+    pub fn from_wide(value: milp_exact::wide::Wide) -> Option<Self> {
+        value.to_i64().and_then(Self::from_non_min)
+    }
+
+    /// Widens this coefficient into a [`milp_exact::wide::Wide`] integer.
+    #[must_use]
+    pub fn to_wide(self) -> milp_exact::wide::Wide {
+        milp_exact::wide::Wide::from_i64(self.0)
+    }
+
+    /// Exact integer quotient `num / den` as [`Coeff`] only when remainder is zero and result fits.
+    #[must_use]
+    pub fn div_exact_wide(num: milp_exact::wide::Wide, den: Self) -> Option<Self> {
+        if den.is_zero() {
+            return None;
+        }
+        let (q, r) = num.div_rem(&den.to_wide())?;
+        if r != milp_exact::wide::Wide::ZERO {
+            return None;
+        }
+        Self::from_wide(q)
+    }
+
+    /// Exact integer quotient `num / den` in `i128` as [`Coeff`] when remainder is zero and fits.
+    #[must_use]
+    pub fn div_exact_i128(num: i128, den: Self) -> Option<Self> {
+        let d = i128::from(den.get());
+        if d == 0 || num % d != 0 {
+            return None;
+        }
+        let q = i64::try_from(num / d).ok()?;
+        Self::from_non_min(q)
+    }
+
     /// Returns the underlying `i64` value (never `i64::MIN`).
     #[must_use]
     pub const fn get(self) -> i64 {

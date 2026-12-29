@@ -17,7 +17,7 @@ use milp_core::util::{u32_to_usize, usize_to_u64};
 pub(crate) use self::classify::CrashMode;
 use self::classify::{
     ActiveSubmatrix, CandidateKey, LineClass, SingletonQueues, is_good_pivot, is_nonzero,
-    meter_crash, nonbasic_status, seed_singletons, unique_active_col, unique_active_row,
+    meter_crash, nonbasic_status,
 };
 use super::partition::Partition;
 use crate::engine::lp::ScaledLp;
@@ -81,12 +81,11 @@ fn build_crash_basis_inner(
     meter_crash(&mut control, usize_to_u64(lp.by_col().nnz()))?;
 
     let (state, mut active) = CrashState::new(lp, var_u32, row_u32, mode)?;
-    let (mut row_q, mut col_q) = seed_singletons(
+    let (mut row_q, mut col_q) = active.seed_singletons(
         lp.row_count_u32(),
         lp.var_count_u32(),
         &state.row_class,
         &state.col_class,
-        &active,
     );
     state.eliminate_singletons(
         &mut active,
@@ -224,7 +223,7 @@ impl<'a> CrashState<'a> {
         if !active.cols.contains(col) || active.col_deg.get(col).copied() != Some(1) {
             return Ok(0);
         }
-        let Some((row, abs_a)) = unique_active_row(self.lp, col, active)? else {
+        let Some((row, abs_a)) = active.unique_active_row(self.lp, col)? else {
             return Ok(0);
         };
         let r_class = self
@@ -265,7 +264,7 @@ impl<'a> CrashState<'a> {
         {
             return Ok(0);
         }
-        let Some((col, abs_a)) = unique_active_col(self.lp, row, active)? else {
+        let Some((col, abs_a)) = active.unique_active_col(self.lp, row)? else {
             return Ok(0);
         };
         let max_a = self

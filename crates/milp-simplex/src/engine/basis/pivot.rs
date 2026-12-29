@@ -1,16 +1,13 @@
 //! Public basis policy/outcome types and basis-column extraction helper.
 
 use milp_core::clock::{CounterFamily, Ops};
-use milp_core::index::BitSet;
 use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
 use super::Basis;
-use super::dd_refine::refine_ftran;
-use super::eta::{push_update, push_update_cached};
 use super::lu::{Factorization, RawLines, SingularInfo};
-use super::partition::{NonbasicStatus, Partition, Status};
-use super::solve::{SolveScratch, ftran_for_pivot_sparse, ftran_sparse, ftran_tau_sparse};
+use super::partition::{NonbasicStatus, Status};
+use super::solve::SolveScratch;
 use crate::engine::lp::{ScaledLp, WorkingView};
 use crate::engine::types::{
     Col, ColumnKind, Error, LpRow, ModelError, Policy, Position, RunControl, Stage, classify_col,
@@ -169,9 +166,9 @@ impl Basis {
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
-        ftran_tau_sparse(factor, rhs, out, policy.zero_tol(), scratch)?;
+        factor.ftran_tau_sparse(rhs, out, policy.zero_tol(), scratch)?;
         if self.precision == FactorPrecision::Dd {
-            refine_ftran(factor, rhs, out, policy.zero_tol(), scratch, control)?;
+            factor.refine_ftran(rhs, out, policy.zero_tol(), scratch, control)?;
         }
         Self::charge_solve(control, out.touched_count())
     }
@@ -192,8 +189,7 @@ impl Basis {
         let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
         let res = Self::extract_col_scaled(lp, entering, &mut spike).and_then(|()| {
             if self.precision == FactorPrecision::F64 {
-                ftran_for_pivot_sparse(
-                    factor,
+                factor.ftran_for_pivot_sparse(
                     &spike,
                     out,
                     policy.zero_tol(),
@@ -201,8 +197,8 @@ impl Basis {
                     scratch,
                 )
             } else {
-                ftran_sparse(factor, &spike, out, policy.zero_tol(), scratch)?;
-                refine_ftran(factor, &spike, out, policy.zero_tol(), scratch, control)
+                factor.ftran_sparse(&spike, out, policy.zero_tol(), scratch)?;
+                factor.refine_ftran(&spike, out, policy.zero_tol(), scratch, control)
             }
         });
         spike.clear();
@@ -249,7 +245,7 @@ impl Basis {
             });
         }
         let _ = self.require_factor()?;
-        validate_pivot_spec(&self.partition, spec)?;
+        self.validate_pivot_spec(spec)?;
         let use_cached = use_cached_spike
             && self.precision == FactorPrecision::F64
             && scratch.cached_spike.matches(spec.entering, self.factor_gen);
@@ -258,8 +254,7 @@ impl Basis {
                 stage: Stage::Factorization,
             })?;
             let nnz = scratch.cached_spike.touched().len();
-            let res = push_update_cached(
-                factor,
+            let res = factor.push_update_cached(
                 spec.leaving,
                 &scratch.cached_spike,
                 pivot_floor,
@@ -273,8 +268,7 @@ impl Basis {
                 let factor = self.factor.as_mut().ok_or(Error::NumericalFailure {
                     stage: Stage::Factorization,
                 })?;
-                push_update(
-                    factor,
+                factor.push_update(
                     spec.leaving,
                     &spike,
                     pivot_floor,
@@ -312,14 +306,17 @@ impl Basis {
                     CounterFamily::Update,
                     Ops::new(usize_to_u64(spike_nnz.max(1))),
                 );
-                let outcome =
-                    match check_refactor_trigger(self.factor.as_ref(), policy, spec.residual) {
-                        Some(reason) => {
-                            self.need_refactor = Some(reason);
-                            PivotOutcome::NeedsRefactor(reason)
-                        }
-                        None => PivotOutcome::Applied,
-                    };
+                let outcome = match self
+                    .factor
+                    .as_ref()
+                    .and_then(|f| f.check_refactor_trigger(policy, spec.residual))
+                {
+                    Some(reason) => {
+                        self.need_refactor = Some(reason);
+                        PivotOutcome::NeedsRefactor(reason)
+                    }
+                    None => PivotOutcome::Applied,
+                };
                 Ok(outcome)
             }
             Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {
@@ -331,34 +328,6 @@ impl Basis {
     }
 }
 
-pub(super) fn build_basis_columns(
-    lp: &ScaledLp,
-    partition: &Partition,
-    columns: &mut RawLines<LpRow>,
-    buf: &mut Vec<(LpRow, f64)>,
-) -> Result<(), Error> {
-    let var_count = lp.var_count();
-    let dim = lp.row_count();
-    columns.reset(dim, dim);
-    for (_, &col) in partition.basic_cols().iter() {
-        buf.clear();
-        match classify_col(var_count, dim, col).ok_or(Error::DimensionMismatch)? {
-            ColumnKind::Structural(lp_col) => {
-                let (rows, vals) = lp.col(lp_col).ok_or(Error::DimensionMismatch)?;
-                buf.reserve(rows.len());
-                for (&row, &val) in rows.iter().zip(vals) {
-                    if val != 0.0 {
-                        buf.push((row, val));
-                    }
-                }
-            }
-            ColumnKind::Logical(row) => buf.push((row, -1.0)),
-        }
-        columns.push_line(buf)?;
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct RepairCtx<'a> {
     pub(super) var_count: usize,
@@ -366,78 +335,112 @@ pub(super) struct RepairCtx<'a> {
     pub(super) mode: RepairMode,
 }
 
-pub(super) fn repair_singular_slots(
-    info: &SingularInfo,
-    ctx: RepairCtx<'_>,
-    partition: &mut Partition,
-    singular_slots: &mut BitSet<Position>,
-    repaired_slots: &mut Vec<(Position, Col, Status)>,
-) -> Result<(), Error> {
-    if info.missing_rows.is_empty() || info.missing_rows.len() != info.singular_cols.len() {
-        return Err(Error::SingularBasis);
+impl Basis {
+    pub(super) fn build_basis_columns(
+        &self,
+        lp: &ScaledLp,
+        columns: &mut RawLines<LpRow>,
+        buf: &mut Vec<(LpRow, f64)>,
+    ) -> Result<(), Error> {
+        let var_count = lp.var_count();
+        let dim = lp.row_count();
+        columns.reset(dim, dim);
+        for (_, &col) in self.partition.basic_cols().iter() {
+            buf.clear();
+            match classify_col(var_count, dim, col).ok_or(Error::DimensionMismatch)? {
+                ColumnKind::Structural(lp_col) => {
+                    let (rows, vals) = lp.col(lp_col).ok_or(Error::DimensionMismatch)?;
+                    buf.reserve(rows.len());
+                    for (&row, &val) in rows.iter().zip(vals) {
+                        if val != 0.0 {
+                            buf.push((row, val));
+                        }
+                    }
+                }
+                ColumnKind::Logical(row) => buf.push((row, -1.0)),
+            }
+            columns.push_line(buf)?;
+        }
+        Ok(())
     }
-    for &row in &info.missing_rows {
-        if partition.is_basic(logical_col(ctx.var_count, row)?) {
+
+    pub(super) fn repair_singular_slots(
+        &mut self,
+        info: &SingularInfo,
+        ctx: RepairCtx<'_>,
+        repaired_slots: &mut Vec<(Position, Col, Status)>,
+    ) -> Result<(), Error> {
+        if info.missing_rows.is_empty() || info.missing_rows.len() != info.singular_cols.len() {
             return Err(Error::SingularBasis);
         }
+        for &row in &info.missing_rows {
+            if self.partition.is_basic(logical_col(ctx.var_count, row)?) {
+                return Err(Error::SingularBasis);
+            }
+        }
+        for (&slot, &row) in info.singular_cols.iter().zip(&info.missing_rows) {
+            let log = logical_col(ctx.var_count, row)?;
+            let leaving = self
+                .partition
+                .basic_col(slot)
+                .ok_or(Error::DimensionMismatch)?;
+            let status = match ctx.mode {
+                RepairMode::EjectToSuperBasic => NonbasicStatus::SuperBasic,
+                RepairMode::RestingBound => NonbasicStatus::default_for_bounds(
+                    ctx.view
+                        .col_bounds(leaving)
+                        .ok_or(Error::DimensionMismatch)?,
+                ),
+            };
+            let _ = self.partition.swap(slot, log, status)?;
+            let _ = self.singular_slots.insert(slot);
+            repaired_slots.push((slot, leaving, Status::Nonbasic(status)));
+        }
+        Ok(())
     }
-    for (&slot, &row) in info.singular_cols.iter().zip(&info.missing_rows) {
-        let log = logical_col(ctx.var_count, row)?;
-        let leaving = partition.basic_col(slot).ok_or(Error::DimensionMismatch)?;
-        let status = match ctx.mode {
-            RepairMode::EjectToSuperBasic => NonbasicStatus::SuperBasic,
-            RepairMode::RestingBound => NonbasicStatus::default_for_bounds(
-                ctx.view
-                    .col_bounds(leaving)
-                    .ok_or(Error::DimensionMismatch)?,
-            ),
-        };
-        let _ = partition.swap(slot, log, status)?;
-        let _ = singular_slots.insert(slot);
-        repaired_slots.push((slot, leaving, Status::Nonbasic(status)));
+
+    pub(super) fn validate_pivot_spec(&self, spec: PivotSpec) -> Result<(), Error> {
+        let entering = self
+            .partition
+            .status(spec.entering)
+            .ok_or(Error::DimensionMismatch)?;
+        if entering.is_basic() {
+            return Err(Error::InvalidModel(ModelError::ColumnAlreadyBasic));
+        }
+        if self.partition.basic_col(spec.leaving).is_none() {
+            return Err(Error::DimensionMismatch);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-pub(super) fn validate_pivot_spec(partition: &Partition, spec: PivotSpec) -> Result<(), Error> {
-    let entering = partition
-        .status(spec.entering)
-        .ok_or(Error::DimensionMismatch)?;
-    if entering.is_basic() {
-        return Err(Error::InvalidModel(ModelError::ColumnAlreadyBasic));
-    }
-    if partition.basic_col(spec.leaving).is_none() {
-        return Err(Error::DimensionMismatch);
-    }
-    Ok(())
-}
-
-pub(super) fn check_refactor_trigger(
-    factor: Option<&Factorization>,
-    policy: &Policy,
-    residual: f64,
-) -> Option<RefactorReason> {
-    let factor = factor?;
-    if factor.eta_count() >= u32_to_usize(policy.refactor_max_updates()) {
-        return Some(RefactorReason::UpdateLimit);
-    }
-    let drift_tol = f64_max(1e-7, 100.0 * policy.zero_tol());
-    if !residual.is_finite() || residual.abs().total_cmp(&drift_tol).is_gt() {
-        return Some(RefactorReason::ResidualDrift);
-    }
-    if factor.initial_nnz > 0 {
-        let ratio = u64_to_f64(usize_to_u64(factor.current_nnz()))
-            / u64_to_f64(usize_to_u64(factor.initial_nnz));
-        if ratio.total_cmp(&policy.refactor_growth_trigger()).is_gt() {
+impl Factorization {
+    pub(crate) fn check_refactor_trigger(
+        &self,
+        policy: &Policy,
+        residual: f64,
+    ) -> Option<RefactorReason> {
+        if self.eta_count() >= u32_to_usize(policy.refactor_max_updates()) {
+            return Some(RefactorReason::UpdateLimit);
+        }
+        let drift_tol = f64_max(1e-7, 100.0 * policy.zero_tol());
+        if !residual.is_finite() || residual.abs().total_cmp(&drift_tol).is_gt() {
+            return Some(RefactorReason::ResidualDrift);
+        }
+        if self.initial_nnz > 0 {
+            let ratio = u64_to_f64(usize_to_u64(self.current_nnz()))
+                / u64_to_f64(usize_to_u64(self.initial_nnz));
+            if ratio.total_cmp(&policy.refactor_growth_trigger()).is_gt() {
+                return Some(RefactorReason::Growth);
+            }
+        }
+        if self.initial_max_pivot.total_cmp(&0.0).is_gt()
+            && (self.max_pivot_entry / self.initial_max_pivot)
+                .total_cmp(&policy.growth_limit())
+                .is_gt()
+        {
             return Some(RefactorReason::Growth);
         }
+        None
     }
-    if factor.initial_max_pivot.total_cmp(&0.0).is_gt()
-        && (factor.max_pivot_entry / factor.initial_max_pivot)
-            .total_cmp(&policy.growth_limit())
-            .is_gt()
-    {
-        return Some(RefactorReason::Growth);
-    }
-    None
 }

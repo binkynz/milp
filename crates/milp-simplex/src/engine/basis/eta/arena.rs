@@ -10,7 +10,7 @@ use crate::engine::types::{Col, Error, Position};
 
 /// Read-only view of a single Forrest-Tomlin row eta `x[target] -= sum(mult_i * x[source_i])`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RowEta<'a> {
+pub(crate) struct RowEta<'a> {
     target: Position,
     src_mask: u64,
     indices: &'a [Position],
@@ -19,27 +19,27 @@ pub(super) struct RowEta<'a> {
 
 impl<'a> RowEta<'a> {
     #[must_use]
-    pub(super) const fn target(self) -> Position {
+    pub(crate) const fn target(self) -> Position {
         self.target
     }
 
     #[must_use]
-    pub(super) const fn src_mask(self) -> u64 {
+    pub(crate) const fn src_mask(self) -> u64 {
         self.src_mask
     }
 
     #[must_use]
-    pub(super) const fn indices(self) -> &'a [Position] {
+    pub(crate) const fn indices(self) -> &'a [Position] {
         self.indices
     }
 
     #[must_use]
-    pub(super) const fn values(self) -> &'a [f64] {
+    pub(crate) const fn values(self) -> &'a [f64] {
         self.values
     }
 
     /// Applies `E * work` in place using dense indexing.
-    pub(super) fn apply_forward(self, work: &mut IndexVec<Position, f64>) {
+    pub(crate) fn apply_forward(self, work: &mut IndexVec<Position, f64>) {
         let mut delta = 0.0_f64;
         for (&source, &mult) in self.indices.iter().zip(self.values) {
             if let Some(&val) = work.get(source)
@@ -56,7 +56,7 @@ impl<'a> RowEta<'a> {
     }
 
     /// Applies `E^T * work` in place using dense indexing.
-    pub(super) fn apply_transpose(self, work: &mut IndexVec<Position, f64>) {
+    pub(crate) fn apply_transpose(self, work: &mut IndexVec<Position, f64>) {
         let Some(&val) = work.get(self.target) else {
             return;
         };
@@ -73,7 +73,7 @@ impl<'a> RowEta<'a> {
 
 /// Flat contiguous arena storing Forrest-Tomlin row etas with 64-bit modulo support masks.
 #[derive(Clone, Debug)]
-pub(super) struct EtaArena {
+pub(crate) struct EtaArena {
     targets: Vec<Position>,
     src_masks: Vec<u64>,
     starts: Vec<u32>,
@@ -90,7 +90,7 @@ impl Default for EtaArena {
 impl EtaArena {
     /// Creates an empty eta arena.
     #[must_use]
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             targets: Vec::new(),
             src_masks: Vec::new(),
@@ -102,31 +102,31 @@ impl EtaArena {
 
     /// Maps a factor step position to its modulo-64 bit in an eta `src_mask`.
     #[must_use]
-    pub(super) const fn slot_bit(step: Position) -> u64 {
+    pub(crate) const fn slot_bit(step: Position) -> u64 {
         1_u64 << (step.get() & 63)
     }
 
     /// Number of stored row etas.
     #[must_use]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.targets.len()
     }
 
     /// Total stored nonzero eta multipliers.
     #[must_use]
-    pub(super) fn eta_nnz(&self) -> usize {
+    pub(crate) fn eta_nnz(&self) -> usize {
         self.indices.len()
     }
 
     /// Verifies that appending one more row eta will not overflow the `u32` eta index.
-    pub(super) fn ensure_can_push(&self) -> Result<(), Error> {
+    pub(crate) fn ensure_can_push(&self) -> Result<(), Error> {
         let _ = u32::try_from(self.targets.len().saturating_add(1))
             .map_err(|_| CapacityError::u32_overflow(TableKind::Lines, self.targets.len()))?;
         Ok(())
     }
 
     /// Appends one row eta targeting `target` with `(source, mult)` entries.
-    pub(super) fn push_slice(
+    pub(crate) fn push_slice(
         &mut self,
         target: Position,
         entries: &[(Position, f64)],
@@ -153,7 +153,7 @@ impl EtaArena {
     }
 
     /// Iterates stored row etas in application (oldest-to-newest) order.
-    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = RowEta<'_>> + '_ {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = RowEta<'_>> + '_ {
         (0..self.targets.len()).filter_map(move |idx| {
             let range = self.eta_range(idx)?;
             Some(RowEta {
@@ -167,9 +167,9 @@ impl EtaArena {
 }
 
 /// Cached post-`L`/eta spike vector (`f_vec`) captured during `ftran_for_pivot` and reused in
-/// `eta::push_update_cached` to skip duplicate column extraction and `L^-1`/eta solves.
+/// `Factorization::push_update_cached` to skip duplicate column extraction and `L^-1`/eta solves.
 #[derive(Clone, Debug)]
-pub(super) struct CachedSpike {
+pub(crate) struct CachedSpike {
     col: Col,
     factor_gen: u64,
     valid: bool,
@@ -194,23 +194,23 @@ impl Default for CachedSpike {
 }
 
 impl CachedSpike {
-    pub(super) const fn invalidate(&mut self) {
+    pub(crate) const fn invalidate(&mut self) {
         self.valid = false;
     }
 
-    pub(super) fn matches(&self, col: Col, factor_gen: u64) -> bool {
+    pub(crate) fn matches(&self, col: Col, factor_gen: u64) -> bool {
         self.valid && self.col == col && self.factor_gen == factor_gen
     }
 
-    pub(super) const fn is_sparse(&self) -> bool {
+    pub(crate) const fn is_sparse(&self) -> bool {
         self.is_sparse
     }
 
-    pub(super) fn touched(&self) -> &[Position] {
+    pub(crate) fn touched(&self) -> &[Position] {
         &self.touched
     }
 
-    pub(super) fn get(&self, slot: Position) -> Result<f64, Error> {
+    pub(crate) fn get(&self, slot: Position) -> Result<f64, Error> {
         if !self.is_sparse || self.marked.contains(slot) {
             self.work.get(slot).copied().ok_or(Error::DimensionMismatch)
         } else {
@@ -218,11 +218,11 @@ impl CachedSpike {
         }
     }
 
-    pub(super) fn work(&self) -> &IndexVec<Position, f64> {
+    pub(crate) fn work(&self) -> &IndexVec<Position, f64> {
         &self.work
     }
 
-    pub(super) fn capture_from(
+    pub(crate) fn capture_from(
         &mut self,
         col: Col,
         factor_gen: u64,

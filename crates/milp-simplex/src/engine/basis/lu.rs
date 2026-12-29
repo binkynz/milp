@@ -4,24 +4,28 @@
 
 mod active;
 mod build;
+mod dense;
 mod select;
 
 use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::util::u32_to_usize;
 
-pub(super) use self::active::Active;
-#[cfg(test)]
-pub(super) use self::active::LoadScratch;
-#[cfg(not(test))]
-use self::active::LoadScratch;
 use self::active::SchurLimits;
+#[cfg(test)]
+pub(super) use self::active::{Active, DegreeList, LoadScratch};
+#[cfg(not(test))]
+use self::active::{Active, LoadScratch};
+use self::build::PivotState;
 pub(super) use self::build::RawLines;
-use self::build::{PivotState, build_lower_factor, build_upper_core, run_sparse_pivot};
-use super::dd_refine::DdBasis;
-use super::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu, growth_abs_limit};
+use self::dense::growth_abs_limit;
+#[cfg(test)]
+pub(super) use self::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu};
+#[cfg(not(test))]
+use self::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu};
+use super::dd::DdBasis;
 use super::eta::EtaArena;
 use super::peer::PeerMatrix;
-use super::solve::{ProbeBufs, check_probe_residual};
+use super::solve::ProbeBufs;
 use crate::engine::types::{
     Error, FACTOR_CHARGE_FLUSH_FLOPS, LpRow, Policy, Position, RunControl, Stage,
     charge_factor_flops,
@@ -230,98 +234,224 @@ impl LuWork {
     }
 }
 
-/// Outcome and telemetry returned by [`factorize_basis_tiered`].
+/// Outcome and telemetry returned by [`Factorization::factorize_tiered`].
 pub(super) struct FactorMeta {
     pub(super) result: FactorResult,
     pub(super) tier_used: usize,
 }
 
-/// Factorizes `work.basis_cols` (`dim x dim`), starting from `start_tier` and escalating only
-/// on actual pivot growth, singularity, or solve residual failure.
-pub(super) fn factorize_basis_tiered(
-    dim: usize,
-    policy: &Policy,
-    requested_tol: f64,
-    start_tier: usize,
-    work: &mut LuWork,
-    control: &mut RunControl<'_>,
-) -> Result<FactorMeta, Error> {
-    if u32_to_usize(work.basis_cols.line_count()) != dim {
-        return Err(Error::DimensionMismatch);
-    }
-    let (tiers, tier_count) = LuWork::markowitz_tiers(requested_tol);
-    let begin = start_tier.min(tier_count.saturating_sub(1));
-    let mut best: Option<(f64, usize, Box<Factorization>)> = None;
-    let mut last_singular: Option<SingularInfo> = None;
-    let mut last_err: Option<Error> = None;
-
-    for (tier_idx, &tier) in tiers.iter().take(tier_count).enumerate().skip(begin) {
-        if let Some(stop) = control.check_stop() {
-            return Err(Error::LimitReached(stop));
+impl Factorization {
+    /// Factorizes `work.basis_cols` (`dim x dim`), starting from `start_tier` and escalating only
+    /// on actual pivot growth, singularity, or solve residual failure.
+    pub(super) fn factorize_tiered(
+        dim: usize,
+        policy: &Policy,
+        requested_tol: f64,
+        start_tier: usize,
+        work: &mut LuWork,
+        control: &mut RunControl<'_>,
+    ) -> Result<FactorMeta, Error> {
+        if u32_to_usize(work.basis_cols.line_count()) != dim {
+            return Err(Error::DimensionMismatch);
         }
-        let mut pending_flops = 0_u64;
-        let tier_res = factorize_single_tier(dim, policy, tier, work, &mut pending_flops, control);
-        charge_factor_flops(pending_flops, control)?;
-        match tier_res {
-            Ok(TierOutcome::Factored {
-                spread,
-                max_initial,
-                factor,
-            }) => {
-                let ok = spread.total_cmp(&DIAGONAL_SPREAD_TRIGGER).is_le()
-                    || check_probe_residual(
-                        dim,
-                        &work.basis_cols,
-                        &factor,
-                        max_initial,
-                        ProbeBufs {
-                            probe: &mut work.probe,
-                            resid: &mut work.probe_resid,
-                        },
-                        control,
-                    )?;
-                if ok {
-                    return Ok(FactorMeta {
-                        result: FactorResult::Factored(factor),
-                        tier_used: tier_idx,
-                    });
-                }
-                if best
-                    .as_ref()
-                    .is_none_or(|(bs, _, _)| spread.total_cmp(bs).is_lt())
-                {
-                    if let Some((_, _, old)) = best.replace((spread, tier_idx, factor)) {
-                        work.spare_upper = Some(old.upper.mat);
+        let (tiers, tier_count) = LuWork::markowitz_tiers(requested_tol);
+        let begin = start_tier.min(tier_count.saturating_sub(1));
+        let mut best: Option<(f64, usize, Box<Factorization>)> = None;
+        let mut last_singular: Option<SingularInfo> = None;
+        let mut last_err: Option<Error> = None;
+
+        for (tier_idx, &tier) in tiers.iter().take(tier_count).enumerate().skip(begin) {
+            if let Some(stop) = control.check_stop() {
+                return Err(Error::LimitReached(stop));
+            }
+            let mut pending_flops = 0_u64;
+            let tier_res =
+                Self::factorize_single_tier(dim, policy, tier, work, &mut pending_flops, control);
+            charge_factor_flops(pending_flops, control)?;
+            match tier_res {
+                Ok(TierOutcome::Factored {
+                    spread,
+                    max_initial,
+                    factor,
+                }) => {
+                    let ok = spread.total_cmp(&DIAGONAL_SPREAD_TRIGGER).is_le()
+                        || factor.check_probe_residual(
+                            dim,
+                            &work.basis_cols,
+                            max_initial,
+                            ProbeBufs {
+                                probe: &mut work.probe,
+                                resid: &mut work.probe_resid,
+                            },
+                            control,
+                        )?;
+                    if ok {
+                        return Ok(FactorMeta {
+                            result: FactorResult::Factored(factor),
+                            tier_used: tier_idx,
+                        });
                     }
-                } else {
-                    work.spare_upper = Some(factor.upper.mat);
+                    if best
+                        .as_ref()
+                        .is_none_or(|(bs, _, _)| spread.total_cmp(bs).is_lt())
+                    {
+                        if let Some((_, _, old)) = best.replace((spread, tier_idx, factor)) {
+                            work.spare_upper = Some(old.upper.mat);
+                        }
+                    } else {
+                        work.spare_upper = Some(factor.upper.mat);
+                    }
                 }
+                Ok(TierOutcome::Singular(info)) => {
+                    last_singular = Some(info);
+                }
+                Err(err @ Error::NumericalFailure { .. }) => {
+                    last_err = Some(err);
+                }
+                Err(other) => return Err(other),
             }
-            Ok(TierOutcome::Singular(info)) => {
-                last_singular = Some(info);
-            }
-            Err(err @ Error::NumericalFailure { .. }) => {
-                last_err = Some(err);
-            }
-            Err(other) => return Err(other),
         }
+
+        if let Some((_, tier_used, factor)) = best {
+            return Ok(FactorMeta {
+                result: FactorResult::Factored(factor),
+                tier_used,
+            });
+        }
+        if let Some(info) = last_singular {
+            return Ok(FactorMeta {
+                result: FactorResult::Singular(info),
+                tier_used: begin,
+            });
+        }
+        Err(last_err.unwrap_or(Error::NumericalFailure {
+            stage: Stage::Factorization,
+        }))
     }
 
-    if let Some((_, tier_used, factor)) = best {
-        return Ok(FactorMeta {
-            result: FactorResult::Factored(factor),
-            tier_used,
-        });
+    fn factorize_single_tier(
+        dim: usize,
+        policy: &Policy,
+        markowitz_tol: f64,
+        work: &mut LuWork,
+        pending_flops: &mut u64,
+        control: &mut RunControl<'_>,
+    ) -> Result<TierOutcome, Error> {
+        let dim_u32 =
+            u32::try_from(dim).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, dim))?;
+        let pivot_tol = policy.pivot_tol();
+        let zero_tol = policy.zero_tol();
+        let growth_limit = policy.growth_limit();
+
+        work.pivots.reset(dim)?;
+        work.active
+            .load_from_columns(dim, &work.basis_cols, zero_tol, &mut work.load)?;
+        let max_initial = work.active.growth.max_initial;
+        let growth_abs_cap = growth_abs_limit(max_initial, growth_limit);
+        let init_nnz = work.basis_cols.nnz();
+        work.raw_lower.reset(dim, init_nnz);
+        work.raw_upper.reset(dim, init_nnz);
+
+        for step in 0..dim {
+            let active_dim = dim.saturating_sub(step);
+            let has_singletons =
+                work.active.row_deg.head(1).is_some() || work.active.col_deg.head(1).is_some();
+            if !has_singletons && DenseTrailingLu::should_switch(active_dim, work.active.live_nnz())
+            {
+                work.dense
+                    .load_from_active(&work.active, &mut work.load.col_map)?;
+                let mut dense_pivots: Vec<DensePivot> = Vec::with_capacity(active_dim);
+                let sink = DenseSink {
+                    raw_lower: &mut work.raw_lower,
+                    raw_upper: &mut work.raw_upper,
+                    pivots: &mut dense_pivots,
+                };
+                let limits = DenseLimits {
+                    base_step: step,
+                    pivot_tol,
+                    zero_tol,
+                    max_initial,
+                    growth_limit,
+                };
+                let singular = work.dense.factorize_and_emit(
+                    limits,
+                    &mut work.active.growth.max_seen,
+                    pending_flops,
+                    control,
+                    sink,
+                )?;
+                for pv in dense_pivots {
+                    work.pivots.record_pivot(pv.step, pv.row, pv.col, pv.diag)?;
+                }
+                if let Some(info) = singular {
+                    return Ok(TierOutcome::Singular(info));
+                }
+                break;
+            }
+
+            let Some((piv_row, piv_col, piv_val)) =
+                work.active.select_pivot(markowitz_tol, pivot_tol)?
+            else {
+                let missing_rows = (0..work.active.row_done.len())
+                    .map(LpRow::new)
+                    .filter(|&r| !work.active.row_done.contains(r))
+                    .collect();
+                let singular_cols = (0..work.active.col_done.len())
+                    .map(Position::new)
+                    .filter(|&c| !work.active.col_done.contains(c))
+                    .collect();
+                return Ok(TierOutcome::Singular(SingularInfo {
+                    rank: step,
+                    missing_rows,
+                    singular_cols,
+                }));
+            };
+            let step_raw = u32::try_from(step)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, step))?;
+            work.pivots
+                .record_pivot(Position::new(step_raw), piv_row, piv_col, piv_val)?;
+            work.run_sparse_pivot(
+                piv_row,
+                piv_col,
+                piv_val,
+                SchurLimits {
+                    zero_tol,
+                    growth_abs_cap,
+                },
+                pending_flops,
+            )?;
+            if *pending_flops >= FACTOR_CHARGE_FLUSH_FLOPS {
+                let charge = *pending_flops;
+                *pending_flops = 0;
+                charge_factor_flops(charge, control)?;
+            }
+        }
+
+        let spread = work.pivots.diag_spread();
+        let lower = work.build_lower_factor(dim_u32)?;
+        let upper = work.build_upper_core(dim)?;
+        let initial_nnz = lower.nnz().saturating_add(upper.nnz());
+        let factor = Factorization {
+            core: std::sync::Arc::new(LuStaticCore {
+                row_perm: work.pivots.row_perm.clone(),
+                col_perm: work.pivots.col_perm.clone(),
+                lower,
+            }),
+            upper,
+            etas: EtaArena::default(),
+            initial_nnz,
+            initial_max_pivot: work.active.growth.max_seen,
+            max_pivot_entry: work.active.growth.max_seen,
+            #[cfg(test)]
+            active_markowitz_tol: markowitz_tol,
+            dd_basis: None,
+        };
+        Ok(TierOutcome::Factored {
+            spread,
+            max_initial,
+            factor: Box::new(factor),
+        })
     }
-    if let Some(info) = last_singular {
-        return Ok(FactorMeta {
-            result: FactorResult::Singular(info),
-            tier_used: begin,
-        });
-    }
-    Err(last_err.unwrap_or(Error::NumericalFailure {
-        stage: Stage::Factorization,
-    }))
 }
 
 enum TierOutcome {
@@ -331,139 +461,4 @@ enum TierOutcome {
         factor: Box<Factorization>,
     },
     Singular(SingularInfo),
-}
-
-fn factorize_single_tier(
-    dim: usize,
-    policy: &Policy,
-    markowitz_tol: f64,
-    work: &mut LuWork,
-    pending_flops: &mut u64,
-    control: &mut RunControl<'_>,
-) -> Result<TierOutcome, Error> {
-    let dim_u32 =
-        u32::try_from(dim).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, dim))?;
-    let pivot_tol = policy.pivot_tol();
-    let zero_tol = policy.zero_tol();
-    let growth_limit = policy.growth_limit();
-
-    work.pivots.reset(dim)?;
-    work.active
-        .load_from_columns(dim, &work.basis_cols, zero_tol, &mut work.load)?;
-    let max_initial = work.active.growth.max_initial;
-    let growth_abs_cap = growth_abs_limit(max_initial, growth_limit);
-    let init_nnz = work.basis_cols.nnz();
-    work.raw_lower.reset(dim, init_nnz);
-    work.raw_upper.reset(dim, init_nnz);
-
-    for step in 0..dim {
-        let active_dim = dim.saturating_sub(step);
-        let has_singletons =
-            work.active.row_deg.head(1).is_some() || work.active.col_deg.head(1).is_some();
-        if !has_singletons && DenseTrailingLu::should_switch(active_dim, work.active.live_nnz()) {
-            work.dense
-                .load_from_active(&work.active, &mut work.load.col_map)?;
-            let mut dense_pivots: Vec<DensePivot> = Vec::with_capacity(active_dim);
-            let sink = DenseSink {
-                raw_lower: &mut work.raw_lower,
-                raw_upper: &mut work.raw_upper,
-                pivots: &mut dense_pivots,
-            };
-            let limits = DenseLimits {
-                base_step: step,
-                pivot_tol,
-                zero_tol,
-                max_initial,
-                growth_limit,
-            };
-            let singular = work.dense.factorize_and_emit(
-                limits,
-                &mut work.active.growth.max_seen,
-                pending_flops,
-                control,
-                sink,
-            )?;
-            for pv in dense_pivots {
-                work.pivots.record_pivot(pv.step, pv.row, pv.col, pv.diag)?;
-            }
-            if let Some(info) = singular {
-                return Ok(TierOutcome::Singular(info));
-            }
-            break;
-        }
-
-        let Some((piv_row, piv_col, piv_val)) =
-            work.active.select_pivot(markowitz_tol, pivot_tol)?
-        else {
-            let missing_rows = (0..work.active.row_done.len())
-                .map(LpRow::new)
-                .filter(|&r| !work.active.row_done.contains(r))
-                .collect();
-            let singular_cols = (0..work.active.col_done.len())
-                .map(Position::new)
-                .filter(|&c| !work.active.col_done.contains(c))
-                .collect();
-            return Ok(TierOutcome::Singular(SingularInfo {
-                rank: step,
-                missing_rows,
-                singular_cols,
-            }));
-        };
-        let step_raw =
-            u32::try_from(step).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, step))?;
-        work.pivots
-            .record_pivot(Position::new(step_raw), piv_row, piv_col, piv_val)?;
-        run_sparse_pivot(
-            work,
-            piv_row,
-            piv_col,
-            piv_val,
-            SchurLimits {
-                zero_tol,
-                growth_abs_cap,
-            },
-            pending_flops,
-        )?;
-        if *pending_flops >= FACTOR_CHARGE_FLUSH_FLOPS {
-            let charge = *pending_flops;
-            *pending_flops = 0;
-            charge_factor_flops(charge, control)?;
-        }
-    }
-
-    let spread = work.pivots.diag_spread();
-    let lower = build_lower_factor(
-        dim_u32,
-        &work.pivots.row_perm.inv,
-        &work.raw_lower,
-        &mut work.mapped_lower,
-    )?;
-    let upper = build_upper_core(
-        dim,
-        &work.pivots,
-        &work.raw_upper,
-        &mut work.load,
-        &mut work.spare_upper,
-    )?;
-    let initial_nnz = lower.nnz().saturating_add(upper.nnz());
-    let factor = Factorization {
-        core: std::sync::Arc::new(LuStaticCore {
-            row_perm: work.pivots.row_perm.clone(),
-            col_perm: work.pivots.col_perm.clone(),
-            lower,
-        }),
-        upper,
-        etas: EtaArena::default(),
-        initial_nnz,
-        initial_max_pivot: work.active.growth.max_seen,
-        max_pivot_entry: work.active.growth.max_seen,
-        #[cfg(test)]
-        active_markowitz_tol: markowitz_tol,
-        dd_basis: None,
-    };
-    Ok(TierOutcome::Factored {
-        spread,
-        max_initial,
-        factor: Box::new(factor),
-    })
 }

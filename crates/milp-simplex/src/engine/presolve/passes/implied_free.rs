@@ -11,7 +11,6 @@ use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
 use super::singleton_col::try_elim_col_in_eq_row;
-use crate::engine::presolve::activity::wide_to_coeff;
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::state::PresolveState;
 use crate::engine::presolve::{PassStats, PresolveTerminal};
@@ -88,18 +87,18 @@ fn is_implied_free_by_eq_row(
         let lo_ok = match *col_iv.lower() {
             Endpoint::Unbounded => true,
             Endpoint::Finite(l) => {
-                excl.hi_inf == 0
+                excl.hi.inf == 0
                     && rhs
-                        .checked_sub(&excl.hi)
+                        .checked_sub(&excl.hi.sum)
                         .is_some_and(|v| v >= Wide::from_i128(a * i128::from(l.get())))
             }
         };
         let hi_ok = match *col_iv.upper() {
             Endpoint::Unbounded => true,
             Endpoint::Finite(u) => {
-                excl.lo_inf == 0
+                excl.lo.inf == 0
                     && rhs
-                        .checked_sub(&excl.lo)
+                        .checked_sub(&excl.lo.sum)
                         .is_some_and(|v| v <= Wide::from_i128(a * i128::from(u.get())))
             }
         };
@@ -109,18 +108,18 @@ fn is_implied_free_by_eq_row(
         let lo_ok = match *col_iv.lower() {
             Endpoint::Unbounded => true,
             Endpoint::Finite(l) => {
-                excl.lo_inf == 0
+                excl.lo.inf == 0
                     && rhs
-                        .checked_sub(&excl.lo)
+                        .checked_sub(&excl.lo.sum)
                         .is_some_and(|v| v <= Wide::from_i128(a * i128::from(l.get())))
             }
         };
         let hi_ok = match *col_iv.upper() {
             Endpoint::Unbounded => true,
             Endpoint::Finite(u) => {
-                excl.hi_inf == 0
+                excl.hi.inf == 0
                     && rhs
-                        .checked_sub(&excl.hi)
+                        .checked_sub(&excl.hi.sum)
                         .is_some_and(|v| v >= Wide::from_i128(a * i128::from(u.get())))
             }
         };
@@ -236,7 +235,7 @@ fn commit_substitution(
     for &(k, a_k) in &pivot_entries {
         let delta = Wide::from_i128(i128::from(min_obj_col.get()) * sign * i128::from(a_k.get()));
         let cur = Wide::from_i64(state.min_obj(k)?.get());
-        let Some(next) = cur.checked_sub(&delta).and_then(wide_to_coeff) else {
+        let Some(next) = cur.checked_sub(&delta).and_then(Coeff::from_wide) else {
             return Ok(false);
         };
         new_costs.push((k, next));
@@ -337,7 +336,7 @@ fn merge_substituted_row(
             (None, None) => break,
         };
         if combined != Wide::ZERO {
-            out.push((col, wide_to_coeff(combined)?));
+            out.push((col, Coeff::from_wide(combined)?));
         }
     }
     Some(out)

@@ -6,9 +6,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
-use milp_exact::wide::Wide;
 
-use crate::engine::presolve::activity::exact_div_i128_coeff;
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::state::PresolveState;
 use crate::engine::presolve::{PassStats, PresolveTerminal};
@@ -80,15 +78,15 @@ fn handle_singleton_row(
 
     // Check exact infeasibility without dividing (handles non-integer conflicts cleanly).
     if let Some(act) = state.activity(row) {
-        if act.lo_inf == 0
+        if act.lo.inf == 0
             && let Endpoint::Finite(hi) = *row_iv.upper()
-            && act.lo > Wide::from_i64(hi.get())
+            && act.lo.sum > hi.to_wide()
         {
             return Ok(Some(PresolveTerminal::Infeasible(vec![(row, -1)])));
         }
-        if act.hi_inf == 0
+        if act.hi.inf == 0
             && let Endpoint::Finite(lo) = *row_iv.lower()
-            && act.hi < Wide::from_i64(lo.get())
+            && act.hi.sum < lo.to_wide()
         {
             return Ok(Some(PresolveTerminal::Infeasible(vec![(row, 1)])));
         }
@@ -174,7 +172,7 @@ fn exact_endpoint(ep: Endpoint<Coeff>, coeff: Coeff) -> Option<Endpoint<Coeff>> 
     match ep {
         Endpoint::Unbounded => Some(Endpoint::Unbounded),
         Endpoint::Finite(v) => {
-            exact_div_i128_coeff(i128::from(v.get()), coeff).map(Endpoint::Finite)
+            Coeff::div_exact_i128(i128::from(v.get()), coeff).map(Endpoint::Finite)
         }
     }
 }

@@ -8,7 +8,6 @@ use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
-use crate::engine::presolve::activity::{exact_div_i128_coeff, wide_to_coeff};
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::state::PresolveState;
 use crate::engine::presolve::{PassStats, PresolveTerminal};
@@ -121,7 +120,7 @@ pub(super) fn try_elim_col_in_eq_row(
     let mut new_costs: Vec<(LpCol, Coeff)> = Vec::new();
     let mut obj_shift = Wide::ZERO;
     if !min_obj_col.is_zero() {
-        let Some(mult) = exact_div_i128_coeff(i128::from(min_obj_col.get()), coeff) else {
+        let Some(mult) = Coeff::div_exact_i128(i128::from(min_obj_col.get()), coeff) else {
             return Ok(false);
         };
         obj_shift = Wide::from_i128(i128::from(mult.get()) * i128::from(rhs.get()));
@@ -129,7 +128,7 @@ pub(super) fn try_elim_col_in_eq_row(
         for &(other, a_k) in &row_entries {
             let delta = Wide::from_i128(i128::from(mult.get()) * i128::from(a_k.get()));
             let cur = Wide::from_i64(state.min_obj(other)?.get());
-            let Some(next) = cur.checked_sub(&delta).and_then(wide_to_coeff) else {
+            let Some(next) = cur.checked_sub(&delta).and_then(Coeff::from_wide) else {
                 return Ok(false);
             };
             new_costs.push((other, next));

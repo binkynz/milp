@@ -1,17 +1,13 @@
 //! Rank-2 basis management: [`Partition`], deterministic crash basis, sparse Markowitz LU with
 //! dense trailing fallback, Forrest-Tomlin row-eta updates, and hyper-sparse `FTRAN`/`BTRAN`.
 
-mod api;
 mod crash;
 mod dd;
-mod dd_refine;
-mod degree;
-mod dense;
 mod eta;
-mod eta_arena;
 mod lu;
 mod partition;
 mod peer;
+mod pivot;
 mod solve;
 #[cfg(test)]
 mod tests;
@@ -21,18 +17,17 @@ use milp_core::index::{BitSet, CapacityError, TableKind};
 use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 
-pub(crate) use self::api::{
+pub(crate) use self::crash::{CrashMode, build_crash_basis_metered};
+pub(crate) use self::lu::LuWork;
+use self::lu::{FactorResult, Factorization};
+pub(crate) use self::partition::{BasisProjector, Partition};
+pub use self::partition::{BasisSnapshot, NonbasicStatus, Status};
+use self::pivot::RepairCtx;
+pub(crate) use self::pivot::{
     FactorPrecision, FloorPivot, PivotFtranIo, PivotOutcome, PivotSpec, RefactorReason, RepairMode,
     RepairReport,
 };
-use self::api::{RepairCtx, build_basis_columns, repair_singular_slots};
-pub(crate) use self::crash::{CrashMode, build_crash_basis_metered};
-pub(crate) use self::lu::LuWork;
-use self::lu::{FactorResult, Factorization, factorize_basis_tiered};
-pub(crate) use self::partition::{BasisProjector, Partition};
-pub use self::partition::{BasisSnapshot, NonbasicStatus, Status};
 pub use self::solve::SolveScratch;
-use self::solve::extract_tableau_row_impl;
 use crate::engine::lp::{ScaledLp, WorkingView};
 use crate::engine::types::{
     Col, ColumnKind, Error, LpRow, Policy, Position, RunControl, Stage, charge_factor_flops,
@@ -259,13 +254,7 @@ impl Basis {
                         view,
                         mode,
                     };
-                    repair_singular_slots(
-                        &info,
-                        ctx,
-                        &mut self.partition,
-                        &mut self.singular_slots,
-                        &mut repaired_slots,
-                    )?;
+                    self.repair_singular_slots(&info, ctx, &mut repaired_slots)?;
                 }
             }
         }
@@ -286,9 +275,9 @@ impl Basis {
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
-        self::solve::ftran_sparse(factor, rhs, out, policy.zero_tol(), scratch)?;
+        factor.ftran_sparse(rhs, out, policy.zero_tol(), scratch)?;
         if self.precision == FactorPrecision::Dd {
-            self::dd_refine::refine_ftran(factor, rhs, out, policy.zero_tol(), scratch, control)?;
+            factor.refine_ftran(rhs, out, policy.zero_tol(), scratch, control)?;
         }
         Self::charge_solve(control, out.touched_count())
     }
@@ -306,9 +295,9 @@ impl Basis {
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
-        self::solve::btran_sparse(factor, rhs, out, policy.zero_tol(), scratch)?;
+        factor.btran_sparse(rhs, out, policy.zero_tol(), scratch)?;
         if self.precision == FactorPrecision::Dd {
-            self::dd_refine::refine_btran(factor, rhs, out, policy.zero_tol(), scratch, control)?;
+            factor.refine_btran(rhs, out, policy.zero_tol(), scratch, control)?;
         }
         Self::charge_solve(control, out.touched_count())
     }
@@ -331,9 +320,8 @@ impl Basis {
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
-        extract_tableau_row_impl(
+        factor.extract_tableau_row(
             self::solve::TableauRowCtx {
-                factor,
                 lp,
                 partition: &self.partition,
                 precision: self.precision,
@@ -362,7 +350,7 @@ impl Basis {
     ) -> Result<PivotOutcome, Error> {
         self.pivot_with_floor(
             lp,
-            self::api::FloorPivot {
+            self::pivot::FloorPivot {
                 spec,
                 floor: policy.pivot_tol(),
                 use_cached_spike: false,
@@ -401,12 +389,12 @@ impl Basis {
     ) -> Result<FactorResult, Error> {
         let dim = lp.row_count();
         let (cols, buf) = lu_work.build_buffers_mut();
-        build_basis_columns(lp, &self.partition, cols, buf)?;
+        self.build_basis_columns(lp, cols, buf)?;
         control.tallies_mut().refactorizations =
             control.tallies().refactorizations.saturating_add(1);
         let base_flops = usize_to_u64(lu_work.basis_nnz().max(dim));
         charge_factor_flops(base_flops, control)?;
-        let mut meta = factorize_basis_tiered(
+        let mut meta = Factorization::factorize_tiered(
             dim,
             policy,
             policy.markowitz_tol(),
@@ -429,9 +417,7 @@ impl Basis {
         if self.precision == FactorPrecision::Dd
             && let FactorResult::Factored(factor) = &mut meta.result
         {
-            factor.dd_basis = Some(self::dd_refine::DdBasis::from_raw_lines(
-                lu_work.basis_cols(),
-            )?);
+            factor.dd_basis = Some(self::dd::DdBasis::from_raw_lines(lu_work.basis_cols())?);
         }
         Ok(meta.result)
     }

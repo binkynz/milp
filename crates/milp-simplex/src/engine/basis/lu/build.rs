@@ -6,9 +6,8 @@ use milp_core::sparse::Lines;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
-use super::active::{LoadScratch, SchurLimits};
+use super::active::SchurLimits;
 use super::{LowerFactor, LuWork, PermPair, UpperCore};
-use crate::engine::basis::peer::PeerMatrix;
 use crate::engine::types::{Error, LpRow, Position, Stage};
 
 /// Reusable compressed-line scratch buffer (`milp_core::sparse::Lines` is immutable once built).
@@ -188,151 +187,153 @@ impl PivotState {
     }
 }
 
-pub(super) fn build_lower_factor(
-    dim_u32: u32,
-    row_perm_inv: &IndexVec<LpRow, Position>,
-    raw_lower: &RawLines<LpRow>,
-    mapped: &mut Vec<(Position, f64)>,
-) -> Result<LowerFactor, Error> {
-    let mut cols = Lines::with_capacity(dim_u32, u32_to_usize(dim_u32), raw_lower.nnz());
-    for step_u in 0..dim_u32 {
-        mapped.clear();
-        if let Some((rows, vals)) = raw_lower.line(step_u) {
-            mapped.reserve(rows.len());
-            for (&orig_row, &val) in rows.iter().zip(vals) {
-                let row_step = row_perm_inv
-                    .get(orig_row)
+impl LuWork {
+    pub(super) fn build_lower_factor(&mut self, dim_u32: u32) -> Result<LowerFactor, Error> {
+        let mut cols = Lines::with_capacity(dim_u32, u32_to_usize(dim_u32), self.raw_lower.nnz());
+        for step_u in 0..dim_u32 {
+            self.mapped_lower.clear();
+            if let Some((rows, vals)) = self.raw_lower.line(step_u) {
+                self.mapped_lower.reserve(rows.len());
+                for (&orig_row, &val) in rows.iter().zip(vals) {
+                    let row_step = self
+                        .pivots
+                        .row_perm
+                        .inv
+                        .get(orig_row)
+                        .copied()
+                        .ok_or(Error::DimensionMismatch)?;
+                    self.mapped_lower.push((row_step, val));
+                }
+            }
+            let _ = cols.push_line(self.mapped_lower.iter().copied())?;
+        }
+        LowerFactor::from_columns(cols).map_err(Into::into)
+    }
+
+    pub(super) fn build_upper_core(&mut self, dim: usize) -> Result<UpperCore, Error> {
+        self.load.row_counts.clear();
+        self.load.row_counts.resize(dim, 0);
+        self.load.col_counts.clear();
+        self.load.col_counts.resize(dim, 0);
+
+        for step in 0..dim {
+            let step_u = u32::try_from(step)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, step))?;
+            let (orig_cols, _) = self
+                .raw_upper
+                .line(step_u)
+                .ok_or(Error::DimensionMismatch)?;
+            if let Some(rc) = self.load.row_counts.get_mut(step) {
+                *rc = orig_cols.len();
+            }
+            for &orig_col in orig_cols {
+                let col_step = self
+                    .pivots
+                    .col_perm
+                    .inv
+                    .get(orig_col)
                     .copied()
                     .ok_or(Error::DimensionMismatch)?;
-                mapped.push((row_step, val));
+                if let Some(cc) = self.load.col_counts.get_mut(col_step.index()) {
+                    *cc = cc.saturating_add(1);
+                }
             }
         }
-        let _ = cols.push_line(mapped.iter().copied())?;
-    }
-    LowerFactor::from_columns(cols).map_err(Into::into)
-}
 
-pub(super) fn build_upper_core(
-    dim: usize,
-    pivots: &PivotState,
-    raw_upper: &RawLines<Position>,
-    load: &mut LoadScratch,
-    spare_upper: &mut Option<PeerMatrix<Position, Position>>,
-) -> Result<UpperCore, Error> {
-    load.row_counts.clear();
-    load.row_counts.resize(dim, 0);
-    load.col_counts.clear();
-    load.col_counts.resize(dim, 0);
-
-    for step in 0..dim {
-        let step_u =
-            u32::try_from(step).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, step))?;
-        let (orig_cols, _) = raw_upper.line(step_u).ok_or(Error::DimensionMismatch)?;
-        if let Some(rc) = load.row_counts.get_mut(step) {
-            *rc = orig_cols.len();
-        }
-        for &orig_col in orig_cols {
-            let col_step = pivots
-                .col_perm
-                .inv
-                .get(orig_col)
-                .copied()
+        let mut mat = self.spare_upper.take().unwrap_or_default();
+        mat.reset_with_counts(&self.load.row_counts, &self.load.col_counts)?;
+        for step in 0..dim {
+            let step_u = u32::try_from(step)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, step))?;
+            let step_pos = Position::new(step_u);
+            let (orig_cols, vals) = self
+                .raw_upper
+                .line(step_u)
                 .ok_or(Error::DimensionMismatch)?;
-            if let Some(cc) = load.col_counts.get_mut(col_step.index()) {
-                *cc = cc.saturating_add(1);
+            for (&orig_col, &val) in orig_cols.iter().zip(vals) {
+                let col_step = self
+                    .pivots
+                    .col_perm
+                    .inv
+                    .get(orig_col)
+                    .copied()
+                    .ok_or(Error::DimensionMismatch)?;
+                mat.insert_within_cap(step_pos, col_step, val)?;
             }
         }
-    }
 
-    let mut mat = spare_upper.take().unwrap_or_default();
-    mat.reset_with_counts(&load.row_counts, &load.col_counts)?;
-    for step in 0..dim {
-        let step_u =
-            u32::try_from(step).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, step))?;
-        let step_pos = Position::new(step_u);
-        let (orig_cols, vals) = raw_upper.line(step_u).ok_or(Error::DimensionMismatch)?;
-        for (&orig_col, &val) in orig_cols.iter().zip(vals) {
-            let col_step = pivots
-                .col_perm
-                .inv
-                .get(orig_col)
-                .copied()
-                .ok_or(Error::DimensionMismatch)?;
-            mat.insert_within_cap(step_pos, col_step, val)?;
+        let mut order = Vec::with_capacity(dim);
+        let mut rank = IndexVec::with_capacity(dim);
+        for idx in 0..dim {
+            let raw = u32::try_from(idx)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, idx))?;
+            order.push(Position::new(raw));
+            let _ = rank.push(idx)?;
         }
+
+        Ok(UpperCore {
+            mat,
+            diag: self.pivots.upper_diag.clone(),
+            diag_inv: self.pivots.upper_diag_inv.clone(),
+            order,
+            rank,
+        })
     }
 
-    let mut order = Vec::with_capacity(dim);
-    let mut rank = IndexVec::with_capacity(dim);
-    for idx in 0..dim {
-        let raw =
-            u32::try_from(idx).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, idx))?;
-        order.push(Position::new(raw));
-        let _ = rank.push(idx)?;
-    }
-
-    Ok(UpperCore {
-        mat,
-        diag: pivots.upper_diag.clone(),
-        diag_inv: pivots.upper_diag_inv.clone(),
-        order,
-        rank,
-    })
-}
-
-pub(super) fn run_sparse_pivot(
-    work: &mut LuWork,
-    piv_row: LpRow,
-    piv_col: Position,
-    piv_val: f64,
-    limits: SchurLimits,
-    ops: &mut u64,
-) -> Result<(), Error> {
-    work.active.take_pivot_row(
-        piv_row,
-        piv_col,
-        &mut work.row_buf,
-        &mut work.load.touched_cols,
-    )?;
-    work.active.take_pivot_col(
-        piv_row,
-        piv_col,
-        &mut work.col_buf,
-        &mut work.load.touched_rows,
-    )?;
-    let inv_piv = 1.0 / piv_val;
-    if !inv_piv.is_finite() {
-        return Err(Error::NumericalFailure {
-            stage: Stage::Factorization,
-        });
-    }
-    let row_scale = work
-        .row_buf
-        .iter()
-        .fold(1.0_f64, |acc, &(_, v)| f64_max(acc, v.abs()));
-    work.emit_lower.clear();
-    let row_len = usize_to_u64(work.row_buf.len());
-    let row_flops = row_len.saturating_mul(2);
-    for &(row, a_ik) in &work.col_buf {
-        let mult = a_ik * inv_piv;
-        if !mult.is_finite() {
+    pub(super) fn run_sparse_pivot(
+        &mut self,
+        piv_row: LpRow,
+        piv_col: Position,
+        piv_val: f64,
+        limits: SchurLimits,
+        ops: &mut u64,
+    ) -> Result<(), Error> {
+        self.active.take_pivot_row(
+            piv_row,
+            piv_col,
+            &mut self.row_buf,
+            &mut self.load.touched_cols,
+        )?;
+        self.active.take_pivot_col(
+            piv_row,
+            piv_col,
+            &mut self.col_buf,
+            &mut self.load.touched_rows,
+        )?;
+        let inv_piv = 1.0 / piv_val;
+        if !inv_piv.is_finite() {
             return Err(Error::NumericalFailure {
                 stage: Stage::Factorization,
             });
         }
-        if (mult.abs() * row_scale).total_cmp(&limits.zero_tol).is_le() {
-            continue;
+        let row_scale = self
+            .row_buf
+            .iter()
+            .fold(1.0_f64, |acc, &(_, v)| f64_max(acc, v.abs()));
+        self.emit_lower.clear();
+        let row_len = usize_to_u64(self.row_buf.len());
+        let row_flops = row_len.saturating_mul(2);
+        for &(row, a_ik) in &self.col_buf {
+            let mult = a_ik * inv_piv;
+            if !mult.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: Stage::Factorization,
+                });
+            }
+            if (mult.abs() * row_scale).total_cmp(&limits.zero_tol).is_le() {
+                continue;
+            }
+            self.emit_lower.push((row, mult));
+            if !self.row_buf.is_empty() {
+                self.active
+                    .apply_schur_update(row, mult, &self.row_buf, limits)?;
+                *ops = ops.saturating_add(row_flops);
+            }
         }
-        work.emit_lower.push((row, mult));
-        if !work.row_buf.is_empty() {
-            work.active
-                .apply_schur_update(row, mult, &work.row_buf, limits)?;
-            *ops = ops.saturating_add(row_flops);
-        }
+        self.raw_lower.push_line(&self.emit_lower)?;
+        self.raw_upper.push_line(&self.row_buf)?;
+        self.active
+            .update_degrees(&self.load.touched_rows, &self.load.touched_cols);
+        self.active.flush_dirty_col_max()
     }
-    work.raw_lower.push_line(&work.emit_lower)?;
-    work.raw_upper.push_line(&work.row_buf)?;
-    work.active
-        .update_degrees(&work.load.touched_rows, &work.load.touched_cols);
-    work.active.flush_dirty_col_max()
 }

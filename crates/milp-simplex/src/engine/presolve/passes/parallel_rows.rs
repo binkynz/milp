@@ -8,9 +8,9 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
+use milp_exact::integer::{gcd_u64, gcd_u128};
 use milp_exact::wide::Wide;
 
-use crate::engine::presolve::activity::exact_div_i128_coeff;
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
@@ -137,24 +137,6 @@ pub(super) fn run(
         start = end;
     }
     Ok(ControlFlow::Continue(tallies))
-}
-
-pub(super) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
-}
-
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
 }
 
 pub(super) fn normalize_line_sig<I: Copy + Ord>(
@@ -323,7 +305,7 @@ fn attempt_absorb(
             else {
                 return Ok(false);
             };
-            let Some(bound) = exact_div_i128_coeff(num_d, m_d_coeff) else {
+            let Some(bound) = Coeff::div_exact_i128(num_d, m_d_coeff) else {
                 return Ok(false);
             };
             next_lo = Endpoint::Finite(bound);
@@ -351,7 +333,7 @@ fn attempt_absorb(
             else {
                 return Ok(false);
             };
-            let Some(bound) = exact_div_i128_coeff(num_d, m_d_coeff) else {
+            let Some(bound) = Coeff::div_exact_i128(num_d, m_d_coeff) else {
                 return Ok(false);
             };
             next_hi = Endpoint::Finite(bound);

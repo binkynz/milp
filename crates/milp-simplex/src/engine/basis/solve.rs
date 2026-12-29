@@ -9,12 +9,9 @@ use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
 pub(super) use self::sweep::{
     Adjacency, DfsScratch, EtaElimScratch, ProbeBufs, TableauRowCtx, UpperCols, UpperRows,
-    check_probe_residual, extract_tableau_row_impl,
 };
-use self::sweep::{sweep_lower, sweep_lower_transpose, sweep_upper, sweep_upper_transpose};
-use super::dd_refine::DdRefineScratch;
-use super::eta::{EtaArena, RowEta};
-use super::eta_arena::CachedSpike;
+use super::dd::DdRefineScratch;
+use super::eta::{CachedSpike, EtaArena, RowEta};
 use super::lu::Factorization;
 use crate::engine::types::{Col, Error, LpRow, Position, Stage};
 
@@ -282,242 +279,232 @@ impl<'a, K: Key> Reach<'a, K> {
     }
 }
 
-pub(super) fn ftran_lower_and_etas(
-    factor: &Factorization,
-    rhs: &Scattered<LpRow, f64>,
-    marks: &mut Scattered<Position, f64>,
-    work: &mut IndexVec<Position, f64>,
-    dfs: &mut DfsScratch,
-) -> Result<bool, Error> {
-    let dim = factor.dim();
-    if u32_to_usize(rhs.len()) != dim || u32_to_usize(marks.len()) != dim || work.len() != dim {
-        return Err(Error::DimensionMismatch);
-    }
-    let mut reach = Reach::new(marks, work);
-    dfs.load(rhs, &factor.core.row_perm.inv)?;
-    if dfs.should_skip_dfs() || !reach.search(factor.core.lower.by_col(), dfs)? {
-        reach.densify(&dfs.seeds)?;
-        sweep_lower(factor, reach.work)?;
-        for eta in factor.etas.iter() {
-            eta.apply_forward(reach.work);
-        }
-        return Ok(false);
-    }
-    reach.eliminate(&dfs.order, factor.core.lower.by_col(), None)?;
-    for eta in factor.etas.iter() {
-        reach.eta_forward(eta)?;
-    }
-    Ok(true)
-}
-
-pub(super) fn ftran_sparse(
-    factor: &Factorization,
-    rhs: &Scattered<LpRow, f64>,
-    out: &mut Scattered<Position, f64>,
-    zero_tol: f64,
-    scratch: &mut SolveScratch,
-) -> Result<(), Error> {
-    scratch.ensure_dim(factor.dim())?;
-    ftran_core(
-        factor,
-        rhs,
-        out,
-        zero_tol,
-        &mut scratch.work,
-        FtranAux {
-            dfs: &mut scratch.dfs,
-            cache: None,
-        },
-    )
-}
-
-pub(super) fn ftran_tau_sparse(
-    factor: &Factorization,
-    rhs: &Scattered<LpRow, f64>,
-    out: &mut Scattered<Position, f64>,
-    zero_tol: f64,
-    scratch: &mut SolveScratch,
-) -> Result<(), Error> {
-    scratch.ensure_dim(factor.dim())?;
-    ftran_core(
-        factor,
-        rhs,
-        out,
-        zero_tol,
-        &mut scratch.work,
-        FtranAux {
-            dfs: &mut scratch.dfs_tau,
-            cache: None,
-        },
-    )
-}
-
-pub(super) fn ftran_for_pivot_sparse(
-    factor: &Factorization,
-    rhs: &Scattered<LpRow, f64>,
-    out: &mut Scattered<Position, f64>,
-    zero_tol: f64,
-    cache_tag: (Col, u64),
-    scratch: &mut SolveScratch,
-) -> Result<(), Error> {
-    scratch.ensure_dim(factor.dim())?;
-    ftran_core(
-        factor,
-        rhs,
-        out,
-        zero_tol,
-        &mut scratch.work,
-        FtranAux {
-            dfs: &mut scratch.dfs,
-            cache: Some((&mut scratch.cached_spike, cache_tag.0, cache_tag.1)),
-        },
-    )
-}
-
 struct FtranAux<'a> {
     dfs: &'a mut DfsScratch,
     cache: Option<(&'a mut CachedSpike, Col, u64)>,
 }
 
-fn ftran_core(
-    factor: &Factorization,
-    rhs: &Scattered<LpRow, f64>,
-    out: &mut Scattered<Position, f64>,
-    zero_tol: f64,
-    work: &mut IndexVec<Position, f64>,
-    aux: FtranAux<'_>,
-) -> Result<(), Error> {
-    let FtranAux { dfs, mut cache } = aux;
-    let dim = factor.dim();
-    if u32_to_usize(rhs.len()) != dim || u32_to_usize(out.len()) != dim || work.len() != dim {
-        return Err(Error::DimensionMismatch);
-    }
-    let res = (|| {
-        let mut reach = Reach::new(out, work);
-        dfs.load(rhs, &factor.core.row_perm.inv)?;
-        if dfs.should_skip_dfs() || !reach.search(factor.core.lower.by_col(), dfs)? {
+impl Factorization {
+    pub(crate) fn ftran_lower_and_etas(
+        &self,
+        rhs: &Scattered<LpRow, f64>,
+        marks: &mut Scattered<Position, f64>,
+        work: &mut IndexVec<Position, f64>,
+        dfs: &mut DfsScratch,
+    ) -> Result<bool, Error> {
+        let dim = self.dim();
+        if u32_to_usize(rhs.len()) != dim || u32_to_usize(marks.len()) != dim || work.len() != dim {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut reach = Reach::new(marks, work);
+        dfs.load(rhs, &self.core.row_perm.inv)?;
+        if dfs.should_skip_dfs() || !reach.search(self.core.lower.by_col(), dfs)? {
             reach.densify(&dfs.seeds)?;
-            sweep_lower(factor, reach.work)?;
-            for eta in factor.etas.iter() {
+            self.sweep_lower(reach.work)?;
+            for eta in self.etas.iter() {
                 eta.apply_forward(reach.work);
             }
-            if let Some((spike_cache, col, factor_gen)) = cache.as_mut() {
-                spike_cache.capture_from(*col, *factor_gen, false, reach.marks, reach.work)?;
-            }
-            sweep_upper(factor, reach.work)?;
-            return reach.emit(
-                factor.core.col_perm.fwd.keys(),
-                &factor.core.col_perm.fwd,
-                zero_tol,
-            );
+            return Ok(false);
         }
-        reach.eliminate(&dfs.order, factor.core.lower.by_col(), None)?;
-        for eta in factor.etas.iter() {
+        reach.eliminate(&dfs.order, self.core.lower.by_col(), None)?;
+        for eta in self.etas.iter() {
             reach.eta_forward(eta)?;
         }
-        if let Some((spike_cache, col, factor_gen)) = cache.as_mut() {
-            spike_cache.capture_from(*col, *factor_gen, true, reach.marks, reach.work)?;
-        }
-        reach.reseed(dfs)?;
-        let u_cols = UpperCols(&factor.upper.mat);
-        if !reach.search(&u_cols, dfs)? {
-            reach.densify(&dfs.seeds)?;
-            sweep_upper(factor, reach.work)?;
-            return reach.emit(
-                factor.core.col_perm.fwd.keys(),
-                &factor.core.col_perm.fwd,
-                zero_tol,
-            );
-        }
-        reach.eliminate(&dfs.order, &u_cols, Some(&factor.upper.diag_inv))?;
-        reach.emit(
-            dfs.order.iter().copied(),
-            &factor.core.col_perm.fwd,
+        Ok(true)
+    }
+
+    pub(crate) fn ftran_sparse(
+        &self,
+        rhs: &Scattered<LpRow, f64>,
+        out: &mut Scattered<Position, f64>,
+        zero_tol: f64,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        scratch.ensure_dim(self.dim())?;
+        self.ftran_core(
+            rhs,
+            out,
             zero_tol,
+            &mut scratch.work,
+            FtranAux {
+                dfs: &mut scratch.dfs,
+                cache: None,
+            },
         )
-    })();
-    if res.is_err() {
-        if let Some((spike_cache, _, _)) = cache {
-            spike_cache.invalidate();
+    }
+
+    pub(crate) fn ftran_tau_sparse(
+        &self,
+        rhs: &Scattered<LpRow, f64>,
+        out: &mut Scattered<Position, f64>,
+        zero_tol: f64,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        scratch.ensure_dim(self.dim())?;
+        self.ftran_core(
+            rhs,
+            out,
+            zero_tol,
+            &mut scratch.work,
+            FtranAux {
+                dfs: &mut scratch.dfs_tau,
+                cache: None,
+            },
+        )
+    }
+
+    pub(crate) fn ftran_for_pivot_sparse(
+        &self,
+        rhs: &Scattered<LpRow, f64>,
+        out: &mut Scattered<Position, f64>,
+        zero_tol: f64,
+        cache_tag: (Col, u64),
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        scratch.ensure_dim(self.dim())?;
+        self.ftran_core(
+            rhs,
+            out,
+            zero_tol,
+            &mut scratch.work,
+            FtranAux {
+                dfs: &mut scratch.dfs,
+                cache: Some((&mut scratch.cached_spike, cache_tag.0, cache_tag.1)),
+            },
+        )
+    }
+
+    fn ftran_core(
+        &self,
+        rhs: &Scattered<LpRow, f64>,
+        out: &mut Scattered<Position, f64>,
+        zero_tol: f64,
+        work: &mut IndexVec<Position, f64>,
+        aux: FtranAux<'_>,
+    ) -> Result<(), Error> {
+        let FtranAux { dfs, mut cache } = aux;
+        let dim = self.dim();
+        if u32_to_usize(rhs.len()) != dim || u32_to_usize(out.len()) != dim || work.len() != dim {
+            return Err(Error::DimensionMismatch);
         }
-        out.clear();
-        work.fill(dim, 0.0);
-    }
-    res
-}
-
-pub(super) fn btran_sparse(
-    factor: &Factorization,
-    rhs: &Scattered<Position, f64>,
-    out: &mut Scattered<LpRow, f64>,
-    zero_tol: f64,
-    scratch: &mut SolveScratch,
-) -> Result<(), Error> {
-    let dim = factor.dim();
-    scratch.ensure_dim(dim)?;
-    btran_core(
-        factor,
-        rhs,
-        out,
-        zero_tol,
-        &mut scratch.work,
-        &mut scratch.dfs_btran,
-    )
-}
-
-pub(super) fn btran_core(
-    factor: &Factorization,
-    rhs: &Scattered<Position, f64>,
-    out: &mut Scattered<LpRow, f64>,
-    zero_tol: f64,
-    work: &mut IndexVec<Position, f64>,
-    dfs: &mut DfsScratch,
-) -> Result<(), Error> {
-    let dim = factor.dim();
-    if u32_to_usize(rhs.len()) != dim || u32_to_usize(out.len()) != dim || work.len() != dim {
-        return Err(Error::DimensionMismatch);
-    }
-    let res = (|| {
-        let mut reach = Reach::new(out, work);
-        dfs.load(rhs, &factor.core.col_perm.inv)?;
-        let u_rows = UpperRows(&factor.upper.mat);
-        if dfs.should_skip_dfs() || !reach.search(&u_rows, dfs)? {
-            reach.densify(&dfs.seeds)?;
-            sweep_upper_transpose(factor, reach.work)?;
-            for eta in factor.etas.iter().rev() {
-                eta.apply_transpose(reach.work);
+        let res = (|| {
+            let mut reach = Reach::new(out, work);
+            dfs.load(rhs, &self.core.row_perm.inv)?;
+            if dfs.should_skip_dfs() || !reach.search(self.core.lower.by_col(), dfs)? {
+                reach.densify(&dfs.seeds)?;
+                self.sweep_lower(reach.work)?;
+                for eta in self.etas.iter() {
+                    eta.apply_forward(reach.work);
+                }
+                if let Some((spike_cache, col, factor_gen)) = cache.as_mut() {
+                    spike_cache.capture_from(*col, *factor_gen, false, reach.marks, reach.work)?;
+                }
+                self.sweep_upper(reach.work)?;
+                return reach.emit(
+                    self.core.col_perm.fwd.keys(),
+                    &self.core.col_perm.fwd,
+                    zero_tol,
+                );
             }
-            sweep_lower_transpose(factor, reach.work)?;
-            return reach.emit(
-                factor.core.row_perm.fwd.keys(),
-                &factor.core.row_perm.fwd,
-                zero_tol,
-            );
+            reach.eliminate(&dfs.order, self.core.lower.by_col(), None)?;
+            for eta in self.etas.iter() {
+                reach.eta_forward(eta)?;
+            }
+            if let Some((spike_cache, col, factor_gen)) = cache.as_mut() {
+                spike_cache.capture_from(*col, *factor_gen, true, reach.marks, reach.work)?;
+            }
+            reach.reseed(dfs)?;
+            let u_cols = UpperCols(&self.upper.mat);
+            if !reach.search(&u_cols, dfs)? {
+                reach.densify(&dfs.seeds)?;
+                self.sweep_upper(reach.work)?;
+                return reach.emit(
+                    self.core.col_perm.fwd.keys(),
+                    &self.core.col_perm.fwd,
+                    zero_tol,
+                );
+            }
+            reach.eliminate(&dfs.order, &u_cols, Some(&self.upper.diag_inv))?;
+            reach.emit(dfs.order.iter().copied(), &self.core.col_perm.fwd, zero_tol)
+        })();
+        if res.is_err() {
+            if let Some((spike_cache, _, _)) = cache {
+                spike_cache.invalidate();
+            }
+            out.clear();
+            work.fill(dim, 0.0);
         }
-        reach.eliminate(&dfs.order, &u_rows, Some(&factor.upper.diag_inv))?;
-        for eta in factor.etas.iter().rev() {
-            reach.eta_transpose(eta)?;
-        }
-        reach.reseed(dfs)?;
-        if !reach.search(factor.core.lower.by_row(), dfs)? {
-            reach.densify(&dfs.seeds)?;
-            sweep_lower_transpose(factor, reach.work)?;
-            return reach.emit(
-                factor.core.row_perm.fwd.keys(),
-                &factor.core.row_perm.fwd,
-                zero_tol,
-            );
-        }
-        reach.eliminate(&dfs.order, factor.core.lower.by_row(), None)?;
-        reach.emit(
-            dfs.order.iter().copied(),
-            &factor.core.row_perm.fwd,
-            zero_tol,
-        )
-    })();
-    if res.is_err() {
-        out.clear();
-        work.fill(dim, 0.0);
+        res
     }
-    res
+
+    pub(crate) fn btran_sparse(
+        &self,
+        rhs: &Scattered<Position, f64>,
+        out: &mut Scattered<LpRow, f64>,
+        zero_tol: f64,
+        scratch: &mut SolveScratch,
+    ) -> Result<(), Error> {
+        let dim = self.dim();
+        scratch.ensure_dim(dim)?;
+        self.btran_core(
+            rhs,
+            out,
+            zero_tol,
+            &mut scratch.work,
+            &mut scratch.dfs_btran,
+        )
+    }
+
+    pub(crate) fn btran_core(
+        &self,
+        rhs: &Scattered<Position, f64>,
+        out: &mut Scattered<LpRow, f64>,
+        zero_tol: f64,
+        work: &mut IndexVec<Position, f64>,
+        dfs: &mut DfsScratch,
+    ) -> Result<(), Error> {
+        let dim = self.dim();
+        if u32_to_usize(rhs.len()) != dim || u32_to_usize(out.len()) != dim || work.len() != dim {
+            return Err(Error::DimensionMismatch);
+        }
+        let res = (|| {
+            let mut reach = Reach::new(out, work);
+            dfs.load(rhs, &self.core.col_perm.inv)?;
+            let u_rows = UpperRows(&self.upper.mat);
+            if dfs.should_skip_dfs() || !reach.search(&u_rows, dfs)? {
+                reach.densify(&dfs.seeds)?;
+                self.sweep_upper_transpose(reach.work)?;
+                for eta in self.etas.iter().rev() {
+                    eta.apply_transpose(reach.work);
+                }
+                self.sweep_lower_transpose(reach.work)?;
+                return reach.emit(
+                    self.core.row_perm.fwd.keys(),
+                    &self.core.row_perm.fwd,
+                    zero_tol,
+                );
+            }
+            reach.eliminate(&dfs.order, &u_rows, Some(&self.upper.diag_inv))?;
+            for eta in self.etas.iter().rev() {
+                reach.eta_transpose(eta)?;
+            }
+            reach.reseed(dfs)?;
+            if !reach.search(self.core.lower.by_row(), dfs)? {
+                reach.densify(&dfs.seeds)?;
+                self.sweep_lower_transpose(reach.work)?;
+                return reach.emit(
+                    self.core.row_perm.fwd.keys(),
+                    &self.core.row_perm.fwd,
+                    zero_tol,
+                );
+            }
+            reach.eliminate(&dfs.order, self.core.lower.by_row(), None)?;
+            reach.emit(dfs.order.iter().copied(), &self.core.row_perm.fwd, zero_tol)
+        })();
+        if res.is_err() {
+            out.clear();
+            work.fill(dim, 0.0);
+        }
+        res
+    }
 }

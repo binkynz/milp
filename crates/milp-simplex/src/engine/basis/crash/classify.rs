@@ -198,60 +198,62 @@ pub(super) fn meter_crash(
     Ok(())
 }
 
-pub(super) fn seed_singletons(
-    row_count_u32: u32,
-    var_count_u32: u32,
-    row_class: &IndexVec<LpRow, LineClass>,
-    col_class: &IndexVec<LpCol, LineClass>,
-    active: &ActiveSubmatrix,
-) -> (SingletonQueues<LpRow>, SingletonQueues<LpCol>) {
-    let mut row_q = SingletonQueues::new(row_count_u32);
-    for (row, &deg) in active.row_deg.iter() {
-        if deg == 1
-            && let Some(&class) = row_class.get(row)
-            && !class.is_excluded()
-        {
-            row_q.push(class.priority(), row);
+impl ActiveSubmatrix {
+    pub(super) fn seed_singletons(
+        &self,
+        row_count_u32: u32,
+        var_count_u32: u32,
+        row_class: &IndexVec<LpRow, LineClass>,
+        col_class: &IndexVec<LpCol, LineClass>,
+    ) -> (SingletonQueues<LpRow>, SingletonQueues<LpCol>) {
+        let mut row_q = SingletonQueues::new(row_count_u32);
+        for (row, &deg) in self.row_deg.iter() {
+            if deg == 1
+                && let Some(&class) = row_class.get(row)
+                && !class.is_excluded()
+            {
+                row_q.push(class.priority(), row);
+            }
         }
-    }
-    let mut col_q = SingletonQueues::new(var_count_u32);
-    for (col, &deg) in active.col_deg.iter() {
-        if deg == 1
-            && active.cols.contains(col)
-            && let Some(&class) = col_class.get(col)
-        {
-            col_q.push(class.priority(), col);
+        let mut col_q = SingletonQueues::new(var_count_u32);
+        for (col, &deg) in self.col_deg.iter() {
+            if deg == 1
+                && self.cols.contains(col)
+                && let Some(&class) = col_class.get(col)
+            {
+                col_q.push(class.priority(), col);
+            }
         }
+        (row_q, col_q)
     }
-    (row_q, col_q)
-}
 
-pub(super) fn unique_active_row(
-    lp: &ScaledLp,
-    col: LpCol,
-    active: &ActiveSubmatrix,
-) -> Result<Option<(LpRow, f64)>, Error> {
-    let (rows, vals) = lp.col(col).ok_or(Error::DimensionMismatch)?;
-    for (&row, &val) in rows.iter().zip(vals) {
-        if is_nonzero(val) && active.rows.contains(row) {
-            return Ok(Some((row, val.abs())));
+    pub(super) fn unique_active_row(
+        &self,
+        lp: &ScaledLp,
+        col: LpCol,
+    ) -> Result<Option<(LpRow, f64)>, Error> {
+        let (rows, vals) = lp.col(col).ok_or(Error::DimensionMismatch)?;
+        for (&row, &val) in rows.iter().zip(vals) {
+            if is_nonzero(val) && self.rows.contains(row) {
+                return Ok(Some((row, val.abs())));
+            }
         }
+        Ok(None)
     }
-    Ok(None)
-}
 
-pub(super) fn unique_active_col(
-    lp: &ScaledLp,
-    row: LpRow,
-    active: &ActiveSubmatrix,
-) -> Result<Option<(LpCol, f64)>, Error> {
-    let (cols, vals) = lp.row(row).ok_or(Error::DimensionMismatch)?;
-    for (&col, &val) in cols.iter().zip(vals) {
-        if is_nonzero(val) && active.cols.contains(col) {
-            return Ok(Some((col, val.abs())));
+    pub(super) fn unique_active_col(
+        &self,
+        lp: &ScaledLp,
+        row: LpRow,
+    ) -> Result<Option<(LpCol, f64)>, Error> {
+        let (cols, vals) = lp.row(row).ok_or(Error::DimensionMismatch)?;
+        for (&col, &val) in cols.iter().zip(vals) {
+            if is_nonzero(val) && self.cols.contains(col) {
+                return Ok(Some((col, val.abs())));
+            }
         }
+        Ok(None)
     }
-    Ok(None)
 }
 
 pub(super) fn is_nonzero(val: f64) -> bool {

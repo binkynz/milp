@@ -5,7 +5,6 @@ use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
-use crate::engine::presolve::activity::exact_div_coeff;
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
@@ -60,7 +59,7 @@ fn try_tighten_from_row_bound(
             )]));
         }
     }
-    let Some(bound) = exact_div_coeff(rhs, coeff) else {
+    let Some(bound) = Coeff::div_exact_wide(rhs, coeff) else {
         return BoundTightenStep::Unchanged;
     };
     let side = match (spec.from_lower, coeff.get() > 0) {
@@ -108,8 +107,8 @@ pub(super) fn tighten_row_vars(
             next,
             TightenBound {
                 row_bound: *row_iv.lower(),
-                excl_sum: excl.hi,
-                excl_inf: excl.hi_inf,
+                excl_sum: excl.hi.sum,
+                excl_inf: excl.hi.inf,
                 extreme_ep: max_ep,
                 from_lower: true,
             },
@@ -127,8 +126,8 @@ pub(super) fn tighten_row_vars(
             next,
             TightenBound {
                 row_bound: *row_iv.upper(),
-                excl_sum: excl.lo,
-                excl_inf: excl.lo_inf,
+                excl_sum: excl.lo.sum,
+                excl_inf: excl.lo.inf,
                 extreme_ep: min_ep,
                 from_lower: false,
             },

@@ -12,7 +12,7 @@ use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
 use self::tighten::tighten_row_vars;
-use crate::engine::presolve::activity::{RowActivity, cmp_wide_coeff};
+use crate::engine::presolve::activity::RowActivity;
 use crate::engine::presolve::ops::{ForcedVar, RecoveryOp};
 use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
@@ -105,15 +105,15 @@ fn check_infeasible(
     row_iv: Interval<Coeff>,
     act: RowActivity,
 ) -> Option<PresolveTerminal> {
-    if act.lo_inf == 0
+    if act.lo.inf == 0
         && let Endpoint::Finite(hi) = *row_iv.upper()
-        && cmp_wide_coeff(act.lo, hi) == Ordering::Greater
+        && act.lo.sum.cmp(&hi.to_wide()) == Ordering::Greater
     {
         return Some(PresolveTerminal::Infeasible(vec![(row, -1)]));
     }
-    if act.hi_inf == 0
+    if act.hi.inf == 0
         && let Endpoint::Finite(lo) = *row_iv.lower()
-        && cmp_wide_coeff(act.hi, lo) == Ordering::Less
+        && act.hi.sum.cmp(&lo.to_wide()) == Ordering::Less
     {
         return Some(PresolveTerminal::Infeasible(vec![(row, 1)]));
     }
@@ -123,25 +123,27 @@ fn check_infeasible(
 fn is_redundant(row_iv: Interval<Coeff>, act: RowActivity) -> bool {
     let lo_ok = match *row_iv.lower() {
         Endpoint::Unbounded => true,
-        Endpoint::Finite(lo) => act.lo_inf == 0 && cmp_wide_coeff(act.lo, lo) != Ordering::Less,
+        Endpoint::Finite(lo) => act.lo.inf == 0 && act.lo.sum.cmp(&lo.to_wide()) != Ordering::Less,
     };
     let hi_ok = match *row_iv.upper() {
         Endpoint::Unbounded => true,
-        Endpoint::Finite(hi) => act.hi_inf == 0 && cmp_wide_coeff(act.hi, hi) != Ordering::Greater,
+        Endpoint::Finite(hi) => {
+            act.hi.inf == 0 && act.hi.sum.cmp(&hi.to_wide()) != Ordering::Greater
+        }
     };
     lo_ok && hi_ok
 }
 
 fn detect_forcing(row_iv: Interval<Coeff>, act: RowActivity) -> Option<BoundSide> {
-    if act.lo_inf == 0
+    if act.lo.inf == 0
         && let Endpoint::Finite(hi) = *row_iv.upper()
-        && cmp_wide_coeff(act.lo, hi) == Ordering::Equal
+        && act.lo.sum.cmp(&hi.to_wide()) == Ordering::Equal
     {
         return Some(BoundSide::Upper);
     }
-    if act.hi_inf == 0
+    if act.hi.inf == 0
         && let Endpoint::Finite(lo) = *row_iv.lower()
-        && cmp_wide_coeff(act.hi, lo) == Ordering::Equal
+        && act.hi.sum.cmp(&lo.to_wide()) == Ordering::Equal
     {
         return Some(BoundSide::Lower);
     }

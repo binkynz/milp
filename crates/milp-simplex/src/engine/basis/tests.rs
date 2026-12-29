@@ -10,15 +10,11 @@ use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize};
 use proptest::prelude::*;
 
-use super::api::check_refactor_trigger;
-use super::dd_refine::refine_ftran;
-use super::degree::DegreeList;
-use super::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu};
-use super::eta::{EtaArena, push_update};
+use super::eta::EtaArena;
 use super::lu::{
-    Active, FactorResult, Factorization, LoadScratch, LuWork, RawLines, factorize_basis_tiered,
+    Active, DegreeList, DenseLimits, DensePivot, DenseSink, DenseTrailingLu, FactorResult,
+    Factorization, LoadScratch, LuWork, RawLines,
 };
-use super::solve::ftran_sparse;
 
 fn factorize_basis(
     dim: usize,
@@ -28,7 +24,7 @@ fn factorize_basis(
 ) -> Result<FactorResult, Error> {
     let mut clock = make_clock();
     let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
-    Ok(factorize_basis_tiered(dim, policy, requested_tol, 0, work, &mut control)?.result)
+    Ok(Factorization::factorize_tiered(dim, policy, requested_tol, 0, work, &mut control)?.result)
 }
 use super::crash::build_crash_basis;
 use super::peer::{ABSENT, PeerMatrix};
@@ -1250,11 +1246,17 @@ fn pivot_outcomes_and_partition_mut_clears_singular() {
         .refactorize_with(&lp, &policy, &mut lu_work, &mut control)
         .expect("re-lu");
     assert_eq!(
-        check_refactor_trigger(basis.factor.as_ref(), &policy, f64::NAN),
+        basis
+            .factor
+            .as_ref()
+            .and_then(|f| f.check_refactor_trigger(&policy, f64::NAN)),
         Some(RefactorReason::ResidualDrift)
     );
     assert_eq!(
-        check_refactor_trigger(basis.factor.as_ref(), &policy, f64::INFINITY),
+        basis
+            .factor
+            .as_ref()
+            .and_then(|f| f.check_refactor_trigger(&policy, f64::INFINITY)),
         Some(RefactorReason::ResidualDrift)
     );
     let drift = basis
@@ -1812,13 +1814,12 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
     bad_sol.set(Position::new(0), f64::INFINITY).expect("inf");
     let factor = basis.factor.as_ref().expect("factor");
     assert!(matches!(
-        refine_ftran(
-            factor,
+        factor.refine_ftran(
             &rhs,
             &mut bad_sol,
             policy.zero_tol(),
             &mut scratch,
-            &mut control,
+            &mut control
         ),
         Err(Error::NumericalFailure {
             stage: Stage::Solve
@@ -1829,13 +1830,12 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
     let mut bad_rhs = Scattered::<LpRow, f64>::new(n_u32);
     bad_rhs.set(LpRow::new(0), f64::NAN).expect("nan");
     assert!(matches!(
-        refine_ftran(
-            factor,
+        factor.refine_ftran(
             &bad_rhs,
             &mut x,
             policy.zero_tol(),
             &mut scratch,
-            &mut control,
+            &mut control
         ),
         Err(Error::NumericalFailure {
             stage: Stage::Solve
@@ -1857,15 +1857,15 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
         .expect("dd")
         .replace_col(Position::new(0), &corrupt_col)
         .expect("replace");
-    refine_ftran(
-        &corrupted,
-        &rhs,
-        &mut exact_sol,
-        policy.zero_tol(),
-        &mut scratch,
-        &mut control,
-    )
-    .expect("rollback");
+    corrupted
+        .refine_ftran(
+            &rhs,
+            &mut exact_sol,
+            policy.zero_tol(),
+            &mut scratch,
+            &mut control,
+        )
+        .expect("rollback");
     assert!(
         (exact_sol.get(Position::new(0)).expect("x0") - 1.0).abs() < 1e-15,
         "worsening correction must preserve original iterate"
@@ -1976,7 +1976,9 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     rhs.set(LpRow::new(1), 1e-4).expect("r1");
     let mut sol = Scattered::new(2);
     let mut scratch = SolveScratch::new();
-    ftran_sparse(&factor, &rhs, &mut sol, policy.zero_tol(), &mut scratch).expect("ftran");
+    factor
+        .ftran_sparse(&rhs, &mut sol, policy.zero_tol(), &mut scratch)
+        .expect("ftran");
     let x0 = sol.get(Position::new(0)).unwrap_or(0.0);
     let x1 = sol.get(Position::new(1)).unwrap_or(0.0);
     assert!((x0 - 1000.0).abs() < 1e-6, "x0={x0}");
@@ -1987,7 +1989,9 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     rhs2.set(LpRow::new(0), 1.0).expect("r0");
     rhs2.set(LpRow::new(1), 2.0).expect("r1");
     let mut sol2 = Scattered::new(2);
-    ftran_sparse(&factor, &rhs2, &mut sol2, policy.zero_tol(), &mut scratch).expect("ftran2");
+    factor
+        .ftran_sparse(&rhs2, &mut sol2, policy.zero_tol(), &mut scratch)
+        .expect("ftran2");
     let y0 = sol2.get(Position::new(0)).unwrap_or(0.0);
     let y1 = sol2.get(Position::new(1)).unwrap_or(0.0);
     assert!((1e6 * y0 + 1e9 * y1 - 1.0).abs() < 1e-3);
@@ -2041,24 +2045,19 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     let mut spike = Scattered::new(2);
     spike.set(LpRow::new(0), 1e9).expect("s0");
     spike.set(LpRow::new(1), 1.0).expect("s1");
-    push_update(
-        &mut ft_factor,
-        Position::new(1),
-        &spike,
-        policy.pivot_tol(),
-        policy.zero_tol(),
-        &mut scratch,
-    )
-    .expect("ft update");
+    ft_factor
+        .push_update(
+            Position::new(1),
+            &spike,
+            policy.pivot_tol(),
+            policy.zero_tol(),
+            &mut scratch,
+        )
+        .expect("ft update");
     let mut ft_sol = Scattered::new(2);
-    ftran_sparse(
-        &ft_factor,
-        &rhs,
-        &mut ft_sol,
-        policy.zero_tol(),
-        &mut scratch,
-    )
-    .expect("ft ftran");
+    ft_factor
+        .ftran_sparse(&rhs, &mut ft_sol, policy.zero_tol(), &mut scratch)
+        .expect("ft ftran");
     let fx0 = ft_sol.get(Position::new(0)).unwrap_or(0.0);
     let fx1 = ft_sol.get(Position::new(1)).unwrap_or(0.0);
     assert!((1e6 * fx0 + 1e9 * fx1 - 1e9).abs() < 1e-3);
@@ -2083,27 +2082,22 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     let mut tiny_spike = Scattered::new(2);
     tiny_spike.set(LpRow::new(0), 2.0).expect("ts0");
     tiny_spike.set(LpRow::new(1), 1.0).expect("ts1");
-    push_update(
-        &mut ft_tiny,
-        Position::new(1),
-        &tiny_spike,
-        policy.pivot_tol(),
-        policy.zero_tol(),
-        &mut scratch,
-    )
-    .expect("tiny ft update");
+    ft_tiny
+        .push_update(
+            Position::new(1),
+            &tiny_spike,
+            policy.pivot_tol(),
+            policy.zero_tol(),
+            &mut scratch,
+        )
+        .expect("tiny ft update");
     let mut tiny_rhs = Scattered::new(2);
     tiny_rhs.set(LpRow::new(0), 1.0).expect("tr0");
     tiny_rhs.set(LpRow::new(1), 0.0).expect("tr1");
     let mut tiny_sol = Scattered::new(2);
-    ftran_sparse(
-        &ft_tiny,
-        &tiny_rhs,
-        &mut tiny_sol,
-        policy.zero_tol(),
-        &mut scratch,
-    )
-    .expect("tiny ft ftran");
+    ft_tiny
+        .ftran_sparse(&tiny_rhs, &mut tiny_sol, policy.zero_tol(), &mut scratch)
+        .expect("tiny ft ftran");
     let tx0 = tiny_sol.get(Position::new(0)).unwrap_or(0.0);
     let tx1 = tiny_sol.get(Position::new(1)).unwrap_or(0.0);
     // Updated B_new = [[2e-9, 2.0], [5e-13, 1.0]]; check both residuals and nonzero tx1.

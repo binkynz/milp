@@ -6,8 +6,8 @@
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
-use super::lu::{Active, RawLines, SingularInfo};
-use super::peer::ABSENT;
+use super::super::peer::ABSENT;
+use super::{Active, RawLines, SingularInfo};
 use crate::engine::types::{
     Error, FACTOR_CHARGE_FLUSH_FLOPS, LpRow, Position, RunControl, Stage, charge_factor_flops,
 };
@@ -82,33 +82,33 @@ struct PanelStep {
 
 /// Recorded pivot metadata emitted by [`DenseTrailingLu::factorize_and_emit`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DensePivot {
-    pub(super) step: Position,
-    pub(super) row: LpRow,
-    pub(super) col: Position,
-    pub(super) diag: f64,
+pub(crate) struct DensePivot {
+    pub(crate) step: Position,
+    pub(crate) row: LpRow,
+    pub(crate) col: Position,
+    pub(crate) diag: f64,
 }
 
 /// Output factor destinations written by [`DenseTrailingLu::factorize_and_emit`].
-pub(super) struct DenseSink<'a> {
-    pub(super) raw_lower: &'a mut RawLines<LpRow>,
-    pub(super) raw_upper: &'a mut RawLines<Position>,
-    pub(super) pivots: &'a mut Vec<DensePivot>,
+pub(crate) struct DenseSink<'a> {
+    pub(crate) raw_lower: &'a mut RawLines<LpRow>,
+    pub(crate) raw_upper: &'a mut RawLines<Position>,
+    pub(crate) pivots: &'a mut Vec<DensePivot>,
 }
 
 /// Numerical tolerances and growth bounds applied during dense trailing elimination.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DenseLimits {
-    pub(super) base_step: usize,
-    pub(super) pivot_tol: f64,
-    pub(super) zero_tol: f64,
-    pub(super) max_initial: f64,
-    pub(super) growth_limit: f64,
+pub(crate) struct DenseLimits {
+    pub(crate) base_step: usize,
+    pub(crate) pivot_tol: f64,
+    pub(crate) zero_tol: f64,
+    pub(crate) max_initial: f64,
+    pub(crate) growth_limit: f64,
 }
 
 /// Reusable contiguous row-major LU workspace for dense trailing submatrices.
 #[derive(Clone, Debug, Default)]
-pub(super) struct DenseTrailingLu {
+pub(crate) struct DenseTrailingLu {
     data: Vec<f64>,
     row_ids: Vec<LpRow>,
     col_ids: Vec<Position>,
@@ -119,7 +119,7 @@ pub(super) struct DenseTrailingLu {
 impl DenseTrailingLu {
     /// Returns `true` when the active submatrix should switch to dense row-major LU.
     #[must_use]
-    pub(super) fn should_switch(active_dim: usize, active_nnz: usize) -> bool {
+    pub(crate) fn should_switch(active_dim: usize, active_nnz: usize) -> bool {
         if active_dim < DENSE_TINY_FLOOR {
             return false;
         }
@@ -136,7 +136,7 @@ impl DenseTrailingLu {
     }
 
     /// Extracts the live submatrix from `active` into contiguous row-major storage.
-    pub(super) fn load_from_active(
+    pub(crate) fn load_from_active(
         &mut self,
         active: &Active,
         col_map: &mut IndexVec<Position, u32>,
@@ -194,7 +194,7 @@ impl DenseTrailingLu {
     /// admissible pivot) and appends the resulting factors to `sink`.
     ///
     /// Returns `Ok(Some(info))` when a trailing block is rank-deficient.
-    pub(super) fn factorize_and_emit(
+    pub(crate) fn factorize_and_emit(
         &mut self,
         limits: DenseLimits,
         max_seen: &mut f64,

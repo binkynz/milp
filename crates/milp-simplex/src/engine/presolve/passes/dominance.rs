@@ -8,8 +8,8 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::BoundSide;
 use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
+use milp_exact::integer::gcd_u128;
 
-use super::parallel_rows::gcd_u128;
 use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
 use crate::engine::presolve::{PassStats, PresolveTerminal};
