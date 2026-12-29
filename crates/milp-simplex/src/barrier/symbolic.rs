@@ -87,7 +87,7 @@ impl SymbolicFactor {
         std_lp: &StandardForm,
         control: &mut RunControl<'_>,
     ) -> Result<Self, Error> {
-        let dense = DenseSplit::detect_metered(std_lp, control)?;
+        let dense = DenseSplit::detect(std_lp, control)?;
         Self::build_with_dense(std_lp, dense, control)
     }
 

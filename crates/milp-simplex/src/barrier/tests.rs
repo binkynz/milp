@@ -114,7 +114,7 @@ fn dense_column_lp(rows: usize) -> Model {
 fn std_from_scaled(lp: &ScaledLp, tol: f64) -> StandardResult {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    StandardForm::from_scaled_metered(lp, tol, &mut ctrl).expect("std")
+    StandardForm::from_scaled(lp, tol, &mut ctrl).expect("std")
 }
 
 fn sym_l_nnz(sym: &SymbolicFactor) -> usize {
@@ -835,7 +835,7 @@ fn dense_split_detects_150_nnz_column_on_2000_row_matrix() {
     };
     let mut det_clock = make_clock();
     let mut det_ctrl = RunControl::new(&mut det_clock, RunLimits::unbounded());
-    let dense = DenseSplit::detect_metered(&std_lp, &mut det_ctrl).expect("detect");
+    let dense = DenseSplit::detect(&std_lp, &mut det_ctrl).expect("detect");
     assert_eq!(
         dense.cols(),
         &[0],
@@ -1501,7 +1501,7 @@ fn supernodal_ldlt_residual_matches_1e12_across_sparse_dense_and_branching_trees
         let mut clock = make_clock();
         let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
         let dense = if use_dense {
-            DenseSplit::detect_metered(&std_lp, &mut ctrl).expect("detect")
+            DenseSplit::detect(&std_lp, &mut ctrl).expect("detect")
         } else {
             DenseSplit::empty(u32::try_from(std_lp.col_count()).expect("u32"))
         };
@@ -1660,7 +1660,7 @@ fn fill_guided_peeling_scales_beyond_64_columns() {
     };
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    let dense = DenseSplit::detect_metered(&std_lp, &mut ctrl).expect("detect");
+    let dense = DenseSplit::detect(&std_lp, &mut ctrl).expect("detect");
     assert!(
         dense.cols().len() > 64,
         "expected fill-guided peeling > 64 dense cols, got {}",

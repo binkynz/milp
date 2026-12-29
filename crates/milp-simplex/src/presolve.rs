@@ -19,14 +19,12 @@ mod tests;
 
 use std::ops::ControlFlow;
 
-use milp_core::clock::{CounterFamily, DetClock, Ops};
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::IndexVec;
 use milp_core::util::usize_to_u64;
 
 pub use self::basis_map::BasisMap;
-#[cfg(test)]
 pub(crate) use self::dualize::select_orientation;
-pub(crate) use self::dualize::select_orientation_metered;
 pub use self::dualize::{DualizedModel, try_dualize_model};
 pub use self::ops::{ForcedVar, RecoveryOp};
 pub use self::postsolve::{Postsolve, PrimalDualPair, UnboundedPair};
@@ -37,7 +35,7 @@ pub use self::postsolve::{Postsolve, PrimalDualPair, UnboundedPair};
 pub use self::state::PresolveState;
 use crate::cert::CertValue;
 use crate::lp::Model;
-use crate::types::{Error, LpCol, LpRow, RunControl, RunLimits, StopKind};
+use crate::types::{Error, LpCol, LpRow, RunControl, StopKind};
 
 /// High safety cap on fixed-point presolve rounds; normal termination is governed by
 /// fixed-point convergence and the `DetClock` soft work budget.
@@ -253,7 +251,7 @@ pub fn presolve(
         return Ok(PresolveResult::Stopped(stop));
     }
     if matches!(orientation, Orientation::Dualized) {
-        match dualize::build_dual_model_metered(model, control)? {
+        match dualize::build_dual_model(model, control)? {
             dualize::DualBuild::Built(dualized) => {
                 return dualize::presolve_dualized(model, *dualized, control);
             }
@@ -336,13 +334,9 @@ pub(super) fn presolve_primal(
     }
 
     let (reduced_model, postsolve) = if stopped_early.is_some() {
-        let mut finish_clock = DetClock::new(control.clock().worker(), control.clock().weights());
-        let mut finish_ctrl = RunControl::new(&mut finish_clock, RunLimits::unbounded());
-        let res = state.into_reduced_model_metered(&mut finish_ctrl)?;
-        let _ = control.charge_work(CounterFamily::Scan, finish_ctrl.into_tallies().work);
-        res
+        control.with_unbounded_limits(|finish_ctrl| state.into_reduced_model(finish_ctrl))?
     } else {
-        match state.into_reduced_model_metered(control) {
+        match state.into_reduced_model(control) {
             Ok(res) => res,
             Err(Error::LimitReached(kind)) => return Ok(PresolveResult::Stopped(kind)),
             Err(err) => return Err(err),

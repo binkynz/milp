@@ -52,7 +52,7 @@ impl PresolvePass for ImpliedFree {
             if deg == 0 {
                 continue;
             }
-            if let Err(Error::LimitReached(stop)) =
+            if let Err(stop) =
                 control.charge_ops_or_stop(CounterFamily::Propagation, Ops::new(usize_to_u64(deg)))
             {
                 state.set_pass_cursor(2, idx);

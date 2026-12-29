@@ -14,6 +14,7 @@
 //! - [`DummyGuard`] isolates speculative bookkeeping onto a throwaway lane so the active
 //!   lane is restored bit-for-bit on drop.
 
+mod control;
 mod family;
 mod global;
 mod reserve;
@@ -21,6 +22,7 @@ mod stack;
 
 use std::fmt;
 
+pub use self::control::{ChildLimits, RunControl, RunLimits, StopKind, Tallies};
 pub use self::family::{
     CounterFamily, FamilyWeights, NODE_BASE_OPS, SIMPLEX_PIVOT_OPS, UnweightedStats,
 };
@@ -29,7 +31,7 @@ pub use self::global::{CancelToken, CheckOutcome, StopReason};
     clippy::module_name_repetitions,
     reason = "canonical type name required at crate::clock"
 )]
-pub use self::global::{ClockDelta, ClockSource, DetClock, GlobalClock};
+pub use self::global::{ClockDelta, DetClock, GlobalClock};
 pub use self::reserve::ReservePolicy;
 pub use self::stack::{BudgetGuard, DummyGuard, StopGuard};
 #[expect(

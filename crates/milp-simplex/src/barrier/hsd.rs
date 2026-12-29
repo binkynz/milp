@@ -36,17 +36,16 @@ pub(super) fn solve_hsd(
         return solve_empty_rows(lp, policy);
     }
 
-    let std_lp =
-        match StandardForm::from_scaled_metered(lp, f64_max(policy.primal_tol(), 1e-9), control) {
-            Ok(StandardResult::PrimalInfeasible { ray_hint }) => {
-                return Ok(BarrierOutcome::PrimalInfeasible {
-                    ray_hint: Some(RayHint::new(ray_hint)),
-                });
-            }
-            Ok(StandardResult::Ready(s)) => s,
-            Err(Error::LimitReached(kind)) => return Ok(BarrierOutcome::Stopped(kind)),
-            Err(err) => return Err(err),
-        };
+    let std_lp = match StandardForm::from_scaled(lp, f64_max(policy.primal_tol(), 1e-9), control) {
+        Ok(StandardResult::PrimalInfeasible { ray_hint }) => {
+            return Ok(BarrierOutcome::PrimalInfeasible {
+                ray_hint: Some(RayHint::new(ray_hint)),
+            });
+        }
+        Ok(StandardResult::Ready(s)) => s,
+        Err(Error::LimitReached(kind)) => return Ok(BarrierOutcome::Stopped(kind)),
+        Err(err) => return Err(err),
+    };
 
     if std_lp.col_count() == 0 {
         let point = std_lp.to_barrier_point(lp, &[], &vec![0.0; std_lp.row_count], 1.0)?;
@@ -95,7 +94,7 @@ pub(super) fn solve_hsd(
             Err(err) => return Err(err),
         }
 
-        if let Err(err) = control.record_iteration() {
+        if let Err(kind) = control.record_iteration() {
             // Allow converging right on the final iteration budget check.
             if res.evaluate(&std_lp, &pt).is_ok() {
                 match check_termination(lp, &std_lp, &pt, &res, policy, init_tau_kappa) {
@@ -104,10 +103,7 @@ pub(super) fn solve_hsd(
                     Err(e) => return Err(e),
                 }
             }
-            if let Error::LimitReached(kind) = err {
-                return Ok(BarrierOutcome::Stopped(kind));
-            }
-            return Err(err);
+            return Ok(BarrierOutcome::Stopped(kind));
         }
     }
 

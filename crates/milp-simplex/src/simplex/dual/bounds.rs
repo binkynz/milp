@@ -406,7 +406,7 @@ pub(in crate::simplex) fn try_dual_cutoff(
     else {
         return Ok(None);
     };
-    if let Err(Error::LimitReached(kind)) = control.check_min_cutoff(unscaled) {
+    if let Err(kind) = control.check_min_cutoff(unscaled) {
         Ok(Some(kind))
     } else {
         Ok(None)

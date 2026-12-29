@@ -197,11 +197,64 @@ impl ClockStack {
         cost
     }
 
-    fn push_frame(&mut self, budget: Option<BudgetCap>, stop: Option<StopCap>) -> usize {
+    /// Absorbs a [`ClockDelta`] directly onto the active lane, preserving per-family stats.
+    pub fn absorb_delta(&mut self, delta: ClockDelta) {
+        let lane = self.lane_mut();
+        lane.stats.merge(delta.stats());
+        lane.now = lane.now.saturating_add(delta.work());
+    }
+
+    /// Runs `f` under a scoped planning [`BudgetCap`] frame.
+    pub fn with_budget<R>(&mut self, cap: BudgetCap, f: impl FnOnce(&mut Self) -> R) -> R {
+        let depth = self.push_frame(Some(cap), None);
+        let out = f(self);
+        self.pop_to(depth);
+        out
+    }
+
+    /// Runs `f` under a scoped hard [`StopCap`] frame.
+    pub fn with_stop<R>(&mut self, cap: StopCap, f: impl FnOnce(&mut Self) -> R) -> R {
+        let depth = self.push_frame(None, Some(cap));
+        let out = f(self);
+        self.pop_to(depth);
+        out
+    }
+
+    /// Runs `f` inside an isolated throwaway dummy lane.
+    pub fn with_dummy<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let depth = self.enter_dummy_lane();
+        let out = f(self);
+        self.exit_dummy_to(depth);
+        out
+    }
+
+    /// Runs `f` inside an isolated dummy lane and returns its accumulated [`ClockDelta`].
+    pub fn with_dummy_tracked<R>(
+        &mut self,
+        worker: WorkerId,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, ClockDelta) {
+        let depth = self.enter_dummy_lane();
+        let out = f(self);
+        let delta = self.dummies.pop().map_or_else(
+            || ClockDelta::zero(worker),
+            |lane| {
+                ClockDelta::new(
+                    worker,
+                    lane.stats,
+                    lane.now.saturating_since(WorkMark::ZERO),
+                )
+            },
+        );
+        self.exit_dummy_to(depth);
+        (out, delta)
+    }
+
+    pub(super) fn push_frame(&mut self, budget: Option<BudgetCap>, stop: Option<StopCap>) -> usize {
         self.lane_mut().push_frame(budget, stop)
     }
 
-    fn pop_to(&mut self, depth: usize) {
+    pub(super) fn pop_to(&mut self, depth: usize) {
         self.lane_mut().pop_to(depth);
     }
 

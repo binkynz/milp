@@ -1,7 +1,6 @@
-//! Worker-local [`DetClock`], cooperative [`CancelToken`], [`ClockSource`] trait,
-//! per-worker [`ClockDelta`], and coordinator [`GlobalClock`] aggregation.
+//! Worker-local [`DetClock`], cooperative [`CancelToken`], per-worker [`ClockDelta`], and
+//! coordinator [`GlobalClock`] aggregation.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,25 +99,6 @@ impl fmt::Debug for CancelToken {
             .field("flag", &self.inner.flag.load(Ordering::Acquire))
             .field("has_hook", &self.inner.hook.is_some())
             .finish()
-    }
-}
-
-/// Minimal read-only source of deterministic progress and cooperative stop status.
-pub trait ClockSource {
-    /// Returns the current monotonic deterministic work mark.
-    fn now(&self) -> WorkMark;
-
-    /// Returns `true` when execution should halt cooperatively.
-    fn is_stopped(&self) -> bool;
-}
-
-impl ClockSource for ClockStack {
-    fn now(&self) -> WorkMark {
-        ClockStack::now(self)
-    }
-
-    fn is_stopped(&self) -> bool {
-        ClockStack::is_expired(self)
     }
 }
 
@@ -233,19 +213,71 @@ impl DetClock {
         self.cancel.as_ref()
     }
 
+    /// Absorbs a [`ClockDelta`] directly onto the active lane, preserving per-family stats.
+    pub fn absorb_delta(&mut self, delta: ClockDelta) {
+        self.stack.absorb_delta(delta);
+    }
+
+    /// Runs `f` under a scoped planning [`BudgetCap`] frame.
+    pub fn with_budget<R>(&mut self, cap: BudgetCap, f: impl FnOnce(&mut Self) -> R) -> R {
+        let depth = self.stack.push_frame(Some(cap), None);
+        let out = f(self);
+        self.stack.pop_to(depth);
+        out
+    }
+
+    /// Runs `f` under a scoped hard [`StopCap`] frame.
+    pub fn with_stop<R>(&mut self, cap: StopCap, f: impl FnOnce(&mut Self) -> R) -> R {
+        let depth = self.stack.push_frame(None, Some(cap));
+        let out = f(self);
+        self.stack.pop_to(depth);
+        out
+    }
+
+    /// Runs `f` inside an isolated throwaway dummy lane.
+    pub fn with_dummy<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut stack = std::mem::take(&mut self.stack);
+        let out = stack.with_dummy(|s| {
+            self.stack = std::mem::take(s);
+            let res = f(self);
+            *s = std::mem::take(&mut self.stack);
+            res
+        });
+        self.stack = stack;
+        out
+    }
+
+    /// Runs `f` inside an isolated dummy lane and returns its accumulated [`ClockDelta`].
+    pub fn with_dummy_tracked<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, ClockDelta) {
+        let worker = self.worker;
+        let mut stack = std::mem::take(&mut self.stack);
+        let (out, delta) = stack.with_dummy_tracked(worker, |s| {
+            self.stack = std::mem::take(s);
+            let res = f(self);
+            *s = std::mem::take(&mut self.stack);
+            res
+        });
+        self.stack = stack;
+        (out, delta)
+    }
+
+    pub(super) fn push_budget_raw(&mut self, cap: BudgetCap) -> usize {
+        self.stack.push_frame(Some(cap), None)
+    }
+
+    pub(super) fn pop_frame_raw(&mut self, depth: usize) {
+        self.stack.pop_to(depth);
+    }
+
+    /// Returns `true` if the active frame deadline has expired or cancellation was signaled.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.is_expired() || self.is_cancelled()
+    }
+
     /// Drains pending work into a [`ClockDelta`] for merging into [`GlobalClock`].
     pub fn take_delta(&mut self) -> ClockDelta {
         self.stack.take_delta(self.worker)
-    }
-}
-
-impl ClockSource for DetClock {
-    fn now(&self) -> WorkMark {
-        self.stack.now()
-    }
-
-    fn is_stopped(&self) -> bool {
-        self.is_expired() || self.is_cancelled()
     }
 }
 
@@ -309,7 +341,7 @@ struct Tally {
 #[derive(Clone, Debug)]
 pub struct GlobalClock {
     weights: FamilyWeights,
-    workers: BTreeMap<WorkerId, Tally>,
+    workers: Vec<Tally>,
     level_work: Work,
     level_stats: UnweightedStats,
     historical_work: Work,
@@ -323,7 +355,7 @@ impl GlobalClock {
     pub fn new(weights: FamilyWeights) -> GlobalClock {
         GlobalClock {
             weights,
-            workers: BTreeMap::new(),
+            workers: Vec::new(),
             level_work: Work::ZERO,
             level_stats: UnweightedStats::ZERO,
             historical_work: Work::ZERO,
@@ -341,7 +373,7 @@ impl GlobalClock {
     ) -> GlobalClock {
         GlobalClock {
             weights,
-            workers: BTreeMap::new(),
+            workers: Vec::new(),
             level_work: Work::ZERO,
             level_stats: UnweightedStats::ZERO,
             historical_work,
@@ -356,22 +388,24 @@ impl GlobalClock {
         self.weights
     }
 
-    /// Merges worker [`ClockDelta`] reports deterministically in ascending [`WorkerId`]
-    /// order and advances the epoch counter by one.
+    /// Merges worker [`ClockDelta`] reports deterministically in canonical [`WorkerId`]
+    /// order without sorting or allocating temporary buffers, advancing the epoch by one.
     pub fn merge_deltas(&mut self, deltas: impl IntoIterator<Item = ClockDelta>) {
-        let mut sorted: Vec<ClockDelta> = deltas.into_iter().collect();
-        sorted.sort_by_key(ClockDelta::worker);
-
-        for delta in sorted {
-            let tally = self.workers.entry(delta.worker).or_default();
-            tally.work = tally.work.saturating_add(delta.work);
-            tally.stats.merge(&delta.stats);
+        for delta in deltas {
+            let idx = delta.worker.index();
+            if idx >= self.workers.len() {
+                self.workers.resize(idx.saturating_add(1), Tally::default());
+            }
+            if let Some(tally) = self.workers.get_mut(idx) {
+                tally.work = tally.work.saturating_add(delta.work);
+                tally.stats.merge(&delta.stats);
+            }
             self.level_stats.merge(&delta.stats);
         }
 
         self.level_work = self
             .workers
-            .values()
+            .iter()
             .map(|tally| tally.work)
             .fold(Work::ZERO, Work::saturating_add);
         self.epoch = self.epoch.saturating_add(1);
@@ -415,7 +449,7 @@ impl GlobalClock {
     #[must_use]
     pub fn worker_work(&self, worker: WorkerId) -> Work {
         self.workers
-            .get(&worker)
+            .get(worker.index())
             .map_or(Work::ZERO, |tally| tally.work)
     }
 

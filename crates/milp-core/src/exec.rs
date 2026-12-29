@@ -11,6 +11,7 @@ mod pool;
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU64};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 #[cfg(feature = "threads")]
 pub use self::pool::ThreadPool;
@@ -207,26 +208,25 @@ pub enum Error {
     PoolShutDown,
 }
 
-/// Caller-owned deterministic epoch executor decoupling solver loops from OS threads.
-pub trait EpochExecutor: Send + Sync {
-    /// Returns the logical worker count configured for each epoch.
-    fn worker_count(&self) -> WorkerCount;
+/// Explicit worker context supplied to epoch callbacks, exposing only its [`WorkerId`] and an
+/// inline nested executor so nested pool deadlocks are structurally impossible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorkerCtx {
+    worker: WorkerId,
+}
 
-    /// Executes one synchronous epoch across `worker_count()` logical workers in canonical
-    /// [`WorkerId`] order, draining all tasks before returning.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if cancelled, a worker panics, or pool dispatch fails.
-    fn run_epoch<R, F>(
-        &self,
-        solve: SolveId,
-        cancel: Option<&CancelToken>,
-        task: F,
-    ) -> Result<Vec<R>, Error>
-    where
-        F: Fn(WorkerId) -> R + Send + Sync + 'static,
-        R: Send + 'static;
+impl WorkerCtx {
+    /// Logical identifier of the executing worker.
+    #[must_use]
+    pub const fn worker(self) -> WorkerId {
+        self.worker
+    }
+
+    /// Always-inline nested executor safe to use inside any worker task.
+    #[must_use]
+    pub const fn inline_execution(self) -> Execution {
+        Execution::Inline
+    }
 }
 
 /// Execution policy selecting how logical workers are dispatched per epoch.
@@ -322,24 +322,28 @@ impl Execution {
             Execution::Pool { pool, workers } => pool.execute_epoch(solve, *workers, cancel, task),
         }
     }
-}
 
-impl EpochExecutor for Execution {
-    fn worker_count(&self) -> WorkerCount {
-        self.workers()
-    }
-
-    fn run_epoch<R, F>(
+    /// Executes one synchronous epoch sharing a single `Arc<S>` immutable input bundle across all
+    /// workers and supplying each callback an explicit [`WorkerCtx`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if cancelled, a worker panics, or pool dispatch fails.
+    pub fn execute_epoch_with<S, R, F>(
         &self,
         solve: SolveId,
         cancel: Option<&CancelToken>,
+        shared: Arc<S>,
         task: F,
     ) -> Result<Vec<R>, Error>
     where
-        F: Fn(WorkerId) -> R + Send + Sync + 'static,
+        S: Send + Sync + 'static,
         R: Send + 'static,
+        F: Fn(WorkerCtx, &S) -> R + Send + Sync + 'static,
     {
-        self.execute_epoch(solve, cancel, task)
+        self.execute_epoch(solve, cancel, move |worker| {
+            task(WorkerCtx { worker }, &shared)
+        })
     }
 }
 

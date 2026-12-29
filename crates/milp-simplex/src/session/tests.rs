@@ -551,10 +551,7 @@ fn try_exact_dual_bound_solves_transpose_on_nonsymmetric_basis() {
 
     let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded().with_iter_limit(0));
-    assert_eq!(
-        ctrl.record_iteration(),
-        Err(Error::LimitReached(StopKind::IterLimit))
-    );
+    assert_eq!(ctrl.record_iteration(), Err(StopKind::IterLimit));
     assert_eq!(ctrl.stop_reason(), Some(StopKind::IterLimit));
 
     let bound = try_exact_dual_bound(
@@ -1497,12 +1494,12 @@ fn concurrent_respects_nonzero_parent_clock_relative_deadline_and_cancel() {
     ));
     assert!(ctrl_it.tallies().iterations <= 3);
 
-    // 4. Extra cancel token attached via RunControl::with_cancel cancels concurrent race.
+    // 4. Cancel token on DetClock cancels concurrent race.
     let mut session3 = Session::new(model.clone(), policy).expect("s3");
-    let mut clock3 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let extra_cancel = CancelToken::new();
     extra_cancel.cancel();
-    let mut ctrl3 = RunControl::new(&mut clock3, RunLimits::unbounded()).with_cancel(&extra_cancel);
+    let mut clock3 = DetClock::with_cancel(WorkerId::MAIN, FamilyWeights::default(), extra_cancel);
+    let mut ctrl3 = RunControl::new(&mut clock3, RunLimits::unbounded());
     let out3 = solve_concurrent(&mut session3, &exec, &mut ctrl3).expect("cancel");
     assert!(matches!(
         out3,
@@ -1528,7 +1525,7 @@ fn concurrent_respects_nonzero_parent_clock_relative_deadline_and_cancel() {
         }
     ));
 
-    let mut session5 = Session::new(model.clone(), policy).expect("s5");
+    let mut session5 = Session::new(model, policy).expect("s5");
     let mut clock5 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     std::mem::forget(clock5.push_stop(StopCap::new(Work::new(1))));
     let mut ctrl5 = run_control_unbounded(&mut clock5);
@@ -1537,22 +1534,6 @@ fn concurrent_respects_nonzero_parent_clock_relative_deadline_and_cancel() {
         out5,
         LpOutcome::Stopped {
             kind: StopKind::WorkStop,
-            ..
-        }
-    ));
-
-    // 6. Combined clock cancel token + RunControl::with_cancel honors either source.
-    let mut session6 = Session::new(model, policy).expect("s6");
-    let clk_tok = CancelToken::new();
-    let ctrl_tok = CancelToken::new();
-    clk_tok.cancel();
-    let mut clock6 = DetClock::with_cancel(WorkerId::MAIN, FamilyWeights::default(), clk_tok);
-    let mut ctrl6 = RunControl::new(&mut clock6, RunLimits::unbounded()).with_cancel(&ctrl_tok);
-    let out6 = solve_concurrent(&mut session6, &exec, &mut ctrl6).expect("comb");
-    assert!(matches!(
-        out6,
-        LpOutcome::Stopped {
-            kind: StopKind::Cancelled,
             ..
         }
     ));
@@ -1828,8 +1809,10 @@ fn auto_dualize_selects_and_certifies_tall_optimal_and_infeasible_lps() {
     }
     let m_opt = b_opt.build().expect("m_opt");
     let p_simp = Policy::new().with_presolve(PresolveMode::Standard);
+    let mut oc = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut oct = run_control_unbounded(&mut oc);
     assert_eq!(
-        select_orientation(&m_opt, &p_simp).unwrap(),
+        select_orientation(&m_opt, &p_simp, &mut oct).unwrap(),
         Orientation::Dualized
     );
 
@@ -1859,8 +1842,10 @@ fn auto_dualize_selects_and_certifies_tall_optimal_and_infeasible_lps() {
             .expect("rk");
     }
     let m_inf = b_inf.build().expect("m_inf");
+    let mut ic = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ict = run_control_unbounded(&mut ic);
     assert_eq!(
-        select_orientation(&m_inf, &p_simp).unwrap(),
+        select_orientation(&m_inf, &p_simp, &mut ict).unwrap(),
         Orientation::Dualized
     );
     let mut c2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
@@ -1891,12 +1876,14 @@ fn auto_dualize_selects_and_certifies_tall_optimal_and_infeasible_lps() {
     let p_bar = Policy::new()
         .with_strategy(SolveStrategy::Barrier)
         .with_presolve(PresolveMode::Standard);
+    let mut bc = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut bct = run_control_unbounded(&mut bc);
     assert_eq!(
-        select_orientation(&m_bar, &p_bar).unwrap(),
+        select_orientation(&m_bar, &p_bar, &mut bct).unwrap(),
         Orientation::Dualized
     );
     assert_eq!(
-        select_orientation(&m_bar, &p_simp).unwrap(),
+        select_orientation(&m_bar, &p_simp, &mut bct).unwrap(),
         Orientation::Primal
     );
 }

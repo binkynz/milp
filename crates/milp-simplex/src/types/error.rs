@@ -3,6 +3,7 @@
 use std::fmt;
 
 use milp_core::index::CapacityError;
+use milp_core::units::NotFiniteError;
 use milp_core::{invariant, sparse};
 
 use super::StopKind;
@@ -250,5 +251,17 @@ pub enum Error {
 impl From<invariant::Error> for Error {
     fn from(err: invariant::Error) -> Self {
         Self::Invariant(Box::new(err))
+    }
+}
+
+impl From<StopKind> for Error {
+    fn from(kind: StopKind) -> Self {
+        Self::LimitReached(kind)
+    }
+}
+
+impl From<NotFiniteError> for Error {
+    fn from(_: NotFiniteError) -> Self {
+        Self::InvalidPolicy(PolicyError::NonFiniteCutoff)
     }
 }

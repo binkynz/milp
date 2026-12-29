@@ -213,7 +213,7 @@ fn can_dualize(model: &Model, control: &mut Option<&mut RunControl<'_>>) -> Resu
 }
 
 /// Normal-equation clique cost `sum d*(d-1)/2` over an iterator of line degrees.
-fn clique_cost_metered(
+fn clique_cost(
     degrees: impl Iterator<Item = usize>,
     control: &mut Option<&mut RunControl<'_>>,
 ) -> Result<u128, Error> {
@@ -257,14 +257,14 @@ fn select_orientation_inner(
             },
         );
     }
-    let s_ata = clique_cost_metered(
+    let s_ata = clique_cost(
         model
             .all_row_bounds()
             .keys()
             .map(|r| model.row(r).map_or(0, |(cols, _)| cols.len())),
         control,
     )?;
-    let s_aat = clique_cost_metered(
+    let s_aat = clique_cost(
         model
             .all_var_bounds()
             .keys()
@@ -290,22 +290,12 @@ fn select_orientation_inner(
     clippy::redundant_pub_crate,
     reason = "re-exported as pub(crate) from crate::presolve"
 )]
-pub(crate) fn select_orientation_metered(
+pub(crate) fn select_orientation(
     model: &Model,
     policy: &Policy,
     control: &mut RunControl<'_>,
 ) -> Result<Orientation, Error> {
     select_orientation_inner(model, policy, &mut Some(control))
-}
-
-/// Selects primal or dual presolve orientation using scale-free structural cost rules.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by orientation tests"))]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported as pub(crate) from crate::presolve"
-)]
-pub(crate) fn select_orientation(model: &Model, policy: &Policy) -> Result<Orientation, Error> {
-    select_orientation_inner(model, policy, &mut None)
 }
 
 /// Attempts exact zero-slack integer dualization of `model`.
@@ -322,7 +312,7 @@ pub fn try_dualize_model(model: &Model) -> Result<Option<DualizedModel>, Error> 
     }
 }
 
-pub(super) fn build_dual_model_metered(
+pub(super) fn build_dual_model(
     model: &Model,
     control: &mut RunControl<'_>,
 ) -> Result<DualBuild, Error> {

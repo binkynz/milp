@@ -69,7 +69,9 @@ pub(super) fn flush_ops(
     } else {
         charge
     };
-    control.charge_ops_or_stop(family, Ops::new(scaled))
+    control
+        .charge_ops_or_stop(family, Ops::new(scaled))
+        .map_err(Into::into)
 }
 
 /// Permutation pair mapping between original row indices and elimination order.
@@ -210,7 +212,7 @@ impl DenseSplit {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] on overflow or [`Error::LimitReached`] on stop.
-    pub(super) fn detect_metered(
+    pub(super) fn detect(
         std_lp: &StandardForm,
         control: &mut RunControl<'_>,
     ) -> Result<Self, Error> {

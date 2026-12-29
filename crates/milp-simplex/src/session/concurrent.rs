@@ -14,21 +14,21 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use milp_core::clock::{
-    ClockDelta, CounterFamily, DetClock, FamilyWeights, GlobalClock, UnweightedStats, Work,
-};
+use milp_core::clock::{ClockDelta, DetClock, FamilyWeights, GlobalClock, UnweightedStats, Work};
 use milp_core::coord::WorkerId;
-use milp_core::exec::{self, Execution, WorkerCount};
+use milp_core::exec::{self, Execution, WorkerCount, WorkerCtx};
 
 use super::dispatch::{EngineChoice, SimplexEngine};
 use super::warm::WarmEngine;
 use super::{LpOutcome, Session};
 use crate::types::{ChildLimits, Error, RunControl, Stage, StopKind, Tallies};
 
-struct RaceConfig<'a> {
+struct SharedRace {
     weights: FamilyWeights,
-    child: &'a ChildLimits,
-    ceiling: &'a AtomicU64,
+    child: ChildLimits,
+    ceiling: AtomicU64,
+    roster: Vec<EngineChoice>,
+    template: Session,
 }
 
 pub(super) struct WorkerReport {
@@ -80,47 +80,31 @@ pub(super) fn solve_concurrent(
     let capped = WorkerCount::new(roster_u16).map_err(|_| Error::DimensionMismatch)?;
     let sub_exec = exec.sub_executor(capped);
     let solve_id = sub_exec.next_solve_id();
-    let ceiling = Arc::new(AtomicU64::new(u64::MAX));
     let weights = control.clock().weights();
     let child = control.child_limits()?;
     let cancel = child.cancel().cloned();
-    let roster = Arc::new(roster);
-    let template = Arc::new(session.fork());
+    let shared = Arc::new(SharedRace {
+        weights,
+        child,
+        ceiling: AtomicU64::new(u64::MAX),
+        roster,
+        template: session.fork(),
+    });
 
-    let reports = match sub_exec.execute_epoch(solve_id, cancel.as_ref(), {
-        let ceiling = Arc::clone(&ceiling);
-        let roster = Arc::clone(&roster);
-        let template = Arc::clone(&template);
-        let child = child.clone();
-        move |worker| {
-            let cfg = RaceConfig {
-                weights,
-                child: &child,
-                ceiling: &ceiling,
-            };
-            let Some(&engine) = roster.get(worker.index()) else {
-                return WorkerReport {
-                    worker,
-                    finish_work: 0,
-                    delta: ClockDelta::zero(worker),
-                    tallies: Tallies::default(),
-                    result: Err(Error::DimensionMismatch),
-                    warm: None,
-                };
-            };
-            run_worker(worker, engine, &template, &cfg)
-        }
-    }) {
-        Ok(reports) => reports,
-        Err(exec::Error::Cancelled { .. }) => {
-            return Ok(LpOutcome::stopped(StopKind::Cancelled, None, None));
-        }
-        Err(_) => {
-            return Err(Error::NumericalFailure {
-                stage: Stage::Solve,
-            });
-        }
-    };
+    let reports =
+        match sub_exec.execute_epoch_with(solve_id, cancel.as_ref(), shared, |ctx, race| {
+            run_worker(ctx, race)
+        }) {
+            Ok(reports) => reports,
+            Err(exec::Error::Cancelled { .. }) => {
+                return Ok(LpOutcome::stopped(StopKind::Cancelled, None, None));
+            }
+            Err(_) => {
+                return Err(Error::NumericalFailure {
+                    stage: Stage::Solve,
+                });
+            }
+        };
 
     reduce_reports(session, reports, weights, control)
 }
@@ -137,24 +121,30 @@ fn run_choice(
     }
 }
 
-fn run_worker(
-    worker: WorkerId,
-    choice: EngineChoice,
-    template: &Session,
-    cfg: &RaceConfig<'_>,
-) -> WorkerReport {
-    let mut clock = match cfg.child.cancel() {
-        Some(tok) => DetClock::with_cancel(worker, cfg.weights, tok.clone()),
-        None => DetClock::new(worker, cfg.weights),
+fn run_worker(ctx: WorkerCtx, race: &SharedRace) -> WorkerReport {
+    let worker = ctx.worker();
+    let Some(&choice) = race.roster.get(worker.index()) else {
+        return WorkerReport {
+            worker,
+            finish_work: 0,
+            delta: ClockDelta::zero(worker),
+            tallies: Tallies::default(),
+            result: Err(Error::DimensionMismatch),
+            warm: None,
+        };
     };
-    let mut control = RunControl::from_child(&mut clock, cfg.child).with_ceiling(cfg.ceiling);
-    let mut forked = template.fork();
+    let mut clock = match race.child.cancel() {
+        Some(tok) => DetClock::with_cancel(worker, race.weights, tok.clone()),
+        None => DetClock::new(worker, race.weights),
+    };
+    let mut control = RunControl::from_child(&mut clock, &race.child).with_ceiling(&race.ceiling);
+    let mut forked = race.template.fork();
     let result = run_choice(&mut forked, choice, &mut control);
     let finish_work = control.clock().now().get();
     if matches!(&result, Ok(outcome) if outcome.is_certified_terminal()) {
         // Store finish_work + 1 because RunControl stops on `now >= cap`; using `finish_work`
         // would race with a sibling worker tying at exactly `finish_work`.
-        let _ = cfg
+        let _ = race
             .ceiling
             .fetch_min(finish_work.saturating_add(1), Ordering::Release);
     }
@@ -170,10 +160,19 @@ fn run_worker(
     }
 }
 
-fn charge_merged_work(control: &mut RunControl<'_>, merged_work: Work, merged_tallies: &Tallies) {
-    let base_tallies = *control.tallies();
-    let _ = control.charge_work(CounterFamily::Engine, merged_work);
-    let mut combined = base_tallies;
+fn absorb_merged_work(
+    control: &mut RunControl<'_>,
+    global: &GlobalClock,
+    merged_tallies: &Tallies,
+) {
+    let base = *control.tallies();
+    let delta = ClockDelta::new(
+        control.clock().worker(),
+        *global.stats(),
+        global.level_work(),
+    );
+    control.absorb_delta(delta);
+    let mut combined = base;
     combined.merge(merged_tallies);
     *control.tallies_mut() = combined;
 }
@@ -245,7 +244,7 @@ pub(super) fn reduce_reports(
     if let Some(inv_idx) = inv_idx {
         let mut merged = reports.get(inv_idx).map(|r| r.tallies).unwrap_or_default();
         merged.work = global.level_work();
-        charge_merged_work(control, global.level_work(), &merged);
+        absorb_merged_work(control, &global, &merged);
         let failed = reports
             .into_iter()
             .nth(inv_idx)
@@ -264,7 +263,7 @@ pub(super) fn reduce_reports(
             })?;
         let mut merged = winner.tallies;
         merged.work = global.level_work();
-        charge_merged_work(control, global.level_work(), &merged);
+        absorb_merged_work(control, &global, &merged);
         if let Some(warm) = winner.warm {
             session.warm.replace_with(warm);
         }
@@ -276,7 +275,7 @@ pub(super) fn reduce_reports(
         merged.merge(&report.tallies);
     }
     merged.work = global.level_work();
-    charge_merged_work(control, global.level_work(), &merged);
+    absorb_merged_work(control, &global, &merged);
 
     let chosen_idx = select_fallback_index(&reports).ok_or(Error::NumericalFailure {
         stage: Stage::Solve,

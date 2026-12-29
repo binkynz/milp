@@ -248,9 +248,13 @@ fn replay_prefix(
 fn run_prefix(stop_root: u64, history: &[PrefixAction]) -> PrefixSnapshot {
     let mut stack = ClockStack::new();
     let mut snap = None;
-    stack.with_stop(StopCap::new(Work::new(stop_root)), &mut |child| {
-        let _ = replay_prefix(child, history, 0, &mut snap);
-    });
+    Scope::with_stop(
+        &mut stack,
+        StopCap::new(Work::new(stop_root)),
+        &mut |child| {
+            let _ = replay_prefix(child, history, 0, &mut snap);
+        },
+    );
     snap.unwrap_or(PrefixSnapshot {
         now: WorkMark::ZERO,
         node_ops: Ops::ZERO,

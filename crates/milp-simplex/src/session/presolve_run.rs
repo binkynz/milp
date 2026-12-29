@@ -4,7 +4,7 @@
 //! Structural and invariant errors are always propagated; only certificate rejections, exact
 //! overflow, and recoverable numerical failures fall back to solving the original model.
 
-use milp_core::clock::{CounterFamily, Deadline, DetClock, Work, WorkMark};
+use milp_core::clock::{BudgetCap, Work};
 use milp_core::exec::Execution;
 
 use super::{LpOutcome, Session};
@@ -13,7 +13,7 @@ use crate::cert::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertific
 use crate::lp::{Model, WorkingView};
 use crate::presolve::{
     Orientation, Postsolve, PresolveResult, PresolvedLp, RawFarkas, RawRay, RawSolution, presolve,
-    select_orientation_metered,
+    select_orientation,
 };
 use crate::types::{Error, Policy, RunControl, StopKind};
 
@@ -26,7 +26,7 @@ pub(super) fn solve_with_presolve(
     exec: &Execution,
     control: &mut RunControl<'_>,
 ) -> Result<Option<LpOutcome>, Error> {
-    let chosen = match select_orientation_metered(model, policy, control) {
+    let chosen = match select_orientation(model, policy, control) {
         Ok(o) => o,
         Err(Error::LimitReached(kind)) => return Ok(Some(LpOutcome::stopped(kind, None, None))),
         Err(err) => return Err(err),
@@ -45,10 +45,18 @@ fn run_presolve_sliced(
     orientation: Orientation,
     control: &mut RunControl<'_>,
 ) -> Result<Option<PresolveResult>, Error> {
-    let child = control.child_limits()?;
-    let base_limits = child.limits();
-    let rem_budget = base_limits.budget_deadline().remaining(WorkMark::ZERO);
-    let rem_stop = base_limits.stop_deadline().remaining(WorkMark::ZERO);
+    let now = control.clock().now();
+    let rem_budget = control.remaining_budget();
+    let rem_stop = control.limits().stop_deadline().remaining(now);
+    let frame_stop = control
+        .clock()
+        .stack()
+        .current_stop_deadline()
+        .map(|d| d.saturating_since(now));
+    let rem_stop = match (rem_stop, frame_stop) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let parent_rem = match (rem_budget, rem_stop) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -56,26 +64,15 @@ fn run_presolve_sliced(
     let slice_cap = parent_rem.map(|rem| {
         let frac = rem.get() / 7;
         let floor = if rem.get() >= 1_000_000 { 250_000 } else { 0 };
-        Work::new(frac.max(floor).min(rem.get()))
+        BudgetCap::new(Work::new(frac.max(floor).min(rem.get())))
     });
-    let mut sub_limits = base_limits;
-    if let Some(cap) = slice_cap {
-        sub_limits =
-            sub_limits.with_budget_deadline(Deadline::at(WorkMark::ZERO.saturating_add(cap)));
-    }
-    let weights = control.clock().weights();
-    let mut sub_clock = match child.cancel() {
-        Some(tok) => DetClock::with_cancel(control.clock().worker(), weights, tok.clone()),
-        None => DetClock::new(control.clock().worker(), weights),
+    let res = match slice_cap {
+        Some(cap) => {
+            control.with_budget_slice(cap, |sub_ctrl| presolve(model, orientation, sub_ctrl))
+        }
+        None => presolve(model, orientation, control),
     };
-    let mut sub_ctrl = match child.cancel() {
-        Some(tok) => RunControl::new(&mut sub_clock, sub_limits).with_cancel(tok),
-        None => RunControl::new(&mut sub_clock, sub_limits),
-    };
-    let res = opt_cert(presolve(model, orientation, &mut sub_ctrl));
-    let spent = sub_ctrl.into_tallies().work;
-    let _ = control.charge_work(CounterFamily::Scan, spent);
-    let Some(presolve_res) = res? else {
+    let Some(presolve_res) = opt_cert(res)? else {
         return Ok(None);
     };
     if let PresolveResult::Stopped(kind) = presolve_res {

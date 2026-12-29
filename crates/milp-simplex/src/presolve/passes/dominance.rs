@@ -58,7 +58,7 @@ impl PresolvePass for Dominance {
             let deg_d = entries_d.len();
             let sort_d =
                 deg_d.saturating_mul(usize::BITS.saturating_sub(deg_d.leading_zeros()) as usize);
-            if let Err(Error::LimitReached(stop)) = control.charge_ops_or_stop(
+            if let Err(stop) = control.charge_ops_or_stop(
                 CounterFamily::Scan,
                 Ops::new(usize_to_u64(deg_d.saturating_add(sort_d).max(1))),
             ) {
@@ -75,7 +75,7 @@ impl PresolvePass for Dominance {
                 };
                 if let Some(lock_row) = shortest_locking_row(state, &entries_d, side)? {
                     let row_deg = state.row_degree(lock_row)?;
-                    if let Err(Error::LimitReached(stop)) = control.charge_ops_or_stop(
+                    if let Err(stop) = control.charge_ops_or_stop(
                         CounterFamily::Scan,
                         Ops::new(usize_to_u64(row_deg.max(1))),
                     ) {

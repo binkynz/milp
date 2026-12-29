@@ -273,7 +273,7 @@ fn handle_empty_rows(
         )
         && let Some(unscaled) =
             pricing::unscale_safe_min_lower_bound(lb, ctx.cost_exp, ctx.view.min_obj_offset().get())
-        && let Err(Error::LimitReached(kind)) = control.check_min_cutoff(unscaled)
+        && let Err(kind) = control.check_min_cutoff(unscaled)
     {
         return Ok(PhaseOutcome::Stopped(kind));
     }

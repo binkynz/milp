@@ -64,7 +64,7 @@ impl PresolvePass for Doubleton {
             };
             let d1 = state.col_degree(c1)?;
             let d2 = state.col_degree(c2)?;
-            if let Err(Error::LimitReached(stop)) = control.charge_ops_or_stop(
+            if let Err(stop) = control.charge_ops_or_stop(
                 CounterFamily::Scan,
                 Ops::new(usize_to_u64(d1.saturating_add(d2).max(2))),
             ) {

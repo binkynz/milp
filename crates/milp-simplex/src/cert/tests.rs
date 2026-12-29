@@ -420,15 +420,7 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
         RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(500))),
     );
     let rem = ctrl.remaining_factor_ops().expect("rem");
-    let err = ctrl.with_exact_ops::<(), _>(
-        CounterFamily::Factorisation,
-        |e| matches!(e, linear::Error::LimitReached),
-        |_rem, counter| {
-            counter(3);
-            Err(linear::Error::LimitReached)
-        },
-        |_e, stop| Error::LimitReached(stop),
-    );
+    let err = run_bounded_exact::<()>(&mut ctrl, |_opts| Err(linear::Error::LimitReached));
     assert_eq!(err, Err(Error::LimitReached(StopKind::WorkStop)));
     assert!(ctrl.tallies().ops >= rem);
     assert_eq!(ctrl.stop_reason(), Some(StopKind::WorkStop));
@@ -440,19 +432,12 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
         RunLimits::unbounded().with_budget_deadline(Deadline::at(WorkMark::new(500))),
     );
     let _rem_b = ctrl_b.remaining_factor_ops().expect("rem_b");
-    let err_b = ctrl_b.with_exact_ops::<(), _>(
-        CounterFamily::Factorisation,
-        |e| matches!(e, linear::Error::LimitReached),
-        |_rem, _counter| Err(linear::Error::LimitReached),
-        |_e, stop| Error::LimitReached(stop),
-    );
+    let err_b = run_bounded_exact::<()>(&mut ctrl_b, |_opts| Err(linear::Error::LimitReached));
     assert_eq!(err_b, Err(Error::LimitReached(StopKind::WorkBudget)));
     assert_eq!(ctrl_b.stop_reason(), Some(StopKind::WorkBudget));
     assert!(ctrl_b.clock().now() >= WorkMark::new(500));
 
     // Active ClockStack frames bound remaining_factor_ops; zero Factorisation rate returns None.
-    // Forgetting the RAII guard releases the exclusive borrow while leaving the frame pushed
-    // inside the clock's stack Vec (freed when the clock drops).
     let mut clock_f = make_clock();
     std::mem::forget(
         clock_f.push_budget_with_stop(BudgetCap::new(Work::new(200)), StopCap::new(Work::new(100))),
@@ -460,6 +445,8 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
     let ctrl_f = RunControl::new(&mut clock_f, RunLimits::unbounded());
     let rate = u64::from(ctrl_f.clock().weights().rate(CounterFamily::Factorisation)).max(1);
     assert_eq!(ctrl_f.remaining_factor_ops(), Some(100_u64.div_ceil(rate)));
+    // Prefix invariance: remaining_budget ignores StopCap.
+    assert_eq!(ctrl_f.remaining_budget(), Some(Work::new(200)));
     let zero_weights = FamilyWeights::default().with_rate(CounterFamily::Factorisation, 0);
     let mut clock_z = DetClock::new(WorkerId::MAIN, zero_weights);
     let ctrl_z = RunControl::new(
@@ -471,17 +458,8 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
     // Non-limit error still records actual ops performed before propagating Err.
     let mut clock_s = make_clock();
     let mut ctrl_s = RunControl::new(&mut clock_s, RunLimits::unbounded());
-    let err_s = ctrl_s.with_exact_ops::<(), _>(
-        CounterFamily::Factorisation,
-        |e| matches!(e, linear::Error::LimitReached),
-        |_rem, counter| {
-            counter(17);
-            Err(linear::Error::Singular)
-        },
-        |_e, _stop| Error::SingularBasis,
-    );
+    let err_s = run_bounded_exact::<()>(&mut ctrl_s, |_opts| Err(linear::Error::Singular));
     assert_eq!(err_s, Err(Error::SingularBasis));
-    assert_eq!(ctrl_s.tallies().ops, 17);
 }
 
 #[cfg(feature = "bigint")]

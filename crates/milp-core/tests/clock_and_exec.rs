@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::clock::{
-    BudgetCap, CancelToken, CheckOutcome, ClockDelta, ClockSource, ClockStack, CounterFamily,
-    DetClock, FamilyWeights, GlobalClock, Ops, ReservePolicy, StopCap, StopReason, UnweightedStats,
-    Work, WorkMark,
+    BudgetCap, CancelToken, CheckOutcome, ClockDelta, ClockStack, CounterFamily, DetClock,
+    FamilyWeights, GlobalClock, Ops, ReservePolicy, RunControl, RunLimits, StopCap, StopKind,
+    StopReason, UnweightedStats, Work, WorkMark,
 };
 use milp_core::coord::WorkerId;
-use milp_core::exec::{self, EpochExecutor, Execution, SolveId, WorkerCount};
+use milp_core::exec::{self, Execution, SolveId, WorkerCount};
 use proptest::prelude::*;
 
 #[test]
@@ -128,7 +128,7 @@ fn inline_execution_runs_and_isolates_panics() {
 
     let exec = Execution::Inline;
     let out = exec
-        .run_epoch(SolveId::Caller(1), None, WorkerId::get)
+        .execute_epoch(SolveId::Caller(1), None, WorkerId::get)
         .unwrap();
     assert_eq!(out, vec![0]);
 
@@ -198,6 +198,46 @@ fn thread_pool_enforces_order_nesting_and_panic_isolation() {
             .unwrap(),
         vec![0, 1, 2]
     );
+
+    // execute_epoch_with shares one Arc<S> and provides explicit WorkerCtx.
+    let shared = Arc::new(10_u16);
+    let sums = exec
+        .execute_epoch_with(exec.next_solve_id(), None, shared, |ctx, bias| {
+            assert_eq!(ctx.inline_execution().workers(), WorkerCount::ONE);
+            ctx.worker().get() + *bias
+        })
+        .unwrap();
+    assert_eq!(sums, vec![10, 11, 12, 13]);
+}
+
+#[test]
+fn run_control_budget_slice_and_absorb_delta_preserve_stats() {
+    let weights = FamilyWeights::default();
+    let mut clock = DetClock::new(WorkerId::MAIN, weights);
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let inner_res = ctrl.with_budget_slice(BudgetCap::new(Work::new(50)), |sub| {
+        assert_eq!(sub.remaining_budget(), Some(Work::new(50)));
+        sub.charge_ops_or_stop(CounterFamily::Scan, Ops::new(2))
+    });
+    assert_eq!(inner_res, Err(StopKind::WorkBudget));
+    assert_eq!(ctrl.stop_reason(), None);
+    assert_eq!(
+        ctrl.clock().stack().stats().get(CounterFamily::Scan),
+        Ops::new(2)
+    );
+
+    let mut worker_stats = UnweightedStats::ZERO;
+    worker_stats.record(CounterFamily::Factorisation, Ops::new(3));
+    let delta = ClockDelta::new(WorkerId::new(1), worker_stats, Work::new(24));
+    ctrl.absorb_delta(delta);
+    assert_eq!(
+        ctrl.clock()
+            .stack()
+            .stats()
+            .get(CounterFamily::Factorisation),
+        Ops::new(3)
+    );
+    assert_eq!(ctrl.tallies().ops, 5);
 }
 
 proptest! {

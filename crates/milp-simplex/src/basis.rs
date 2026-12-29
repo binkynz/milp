@@ -437,10 +437,12 @@ impl Basis {
     }
 
     fn charge_solve(control: &mut RunControl<'_>, touched: usize) -> Result<(), Error> {
-        control.charge_ops_or_stop(
-            CounterFamily::Engine,
-            Ops::new(usize_to_u64(touched.max(1))),
-        )
+        control
+            .charge_ops_or_stop(
+                CounterFamily::Engine,
+                Ops::new(usize_to_u64(touched.max(1))),
+            )
+            .map_err(Into::into)
     }
 
     fn install_factor(

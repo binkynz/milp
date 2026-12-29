@@ -1,6 +1,5 @@
 //! Exact basis-solve certification fallbacks and weak-duality stopped bound verification.
 
-use milp_core::clock::{CounterFamily, DetClock};
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
@@ -320,25 +319,14 @@ pub(super) fn try_exact_dual_bound(
         Err(Error::ExactOverflow) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let weights = control.clock().weights();
-    let child = control.child_limits()?.without_iter_limit();
-    let mut sub_clock = match child.cancel() {
-        Some(tok) => DetClock::with_cancel(control.clock().worker(), weights, tok.clone()),
-        None => DetClock::new(control.clock().worker(), weights),
-    };
-    let mut sub_ctrl = RunControl::from_child(&mut sub_clock, &child);
-    let sparse_y = solve_farkas_basis(
-        view,
-        state.basis.partition().basic_cols().as_slice(),
-        &rhs.dual_rhs,
-        &mut sub_ctrl,
-    );
-    let sub_tallies = sub_ctrl.into_tallies();
-    control.tallies_mut().exact_solves = control
-        .tallies()
-        .exact_solves
-        .saturating_add(sub_tallies.exact_solves);
-    let _ = control.charge_work(CounterFamily::Factorisation, sub_tallies.work);
+    let sparse_y = control.with_unbounded_iters(|sub_ctrl| {
+        solve_farkas_basis(
+            view,
+            state.basis.partition().basic_cols().as_slice(),
+            &rhs.dual_rhs,
+            sub_ctrl,
+        )
+    });
     let sparse_y = match sparse_y {
         Ok(y) => y,
         Err(

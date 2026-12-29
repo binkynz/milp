@@ -53,7 +53,7 @@ impl PresolvePass for ParallelRows {
             if deg < 2 {
                 continue;
             }
-            if let Err(Error::LimitReached(stop)) =
+            if let Err(stop) =
                 control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(deg)))
             {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
@@ -98,7 +98,7 @@ impl PresolvePass for ParallelRows {
                     if !state.is_row_active(si.row) {
                         continue;
                     }
-                    if let Err(Error::LimitReached(stop)) = control
+                    if let Err(stop) = control
                         .charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(si.deg)))
                     {
                         return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
@@ -112,7 +112,7 @@ impl PresolvePass for ParallelRows {
                         if !state.is_row_active(sj.row) {
                             continue;
                         }
-                        if let Err(Error::LimitReached(stop)) = control.charge_ops_or_stop(
+                        if let Err(stop) = control.charge_ops_or_stop(
                             CounterFamily::Scan,
                             Ops::new(usize_to_u64(sj.deg.max(1))),
                         ) {

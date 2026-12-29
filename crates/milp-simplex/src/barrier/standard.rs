@@ -79,7 +79,7 @@ impl StandardForm {
     ///
     /// Returns [`Error::LimitReached`] on stop, or [`Error::DimensionMismatch`],
     /// [`Error::Capacity`], [`Error::Sparse`], or [`Error::NumericalFailure`].
-    pub(super) fn from_scaled_metered(
+    pub(super) fn from_scaled(
         lp: &ScaledLp,
         feas_tol: f64,
         control: &mut RunControl<'_>,

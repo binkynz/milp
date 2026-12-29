@@ -174,34 +174,33 @@ impl Drop for SolveDrainGuard {
     }
 }
 
-struct Slots<R>(Mutex<Vec<Option<R>>>);
+struct Slots<R>(Vec<Mutex<Option<R>>>);
 
 impl<R> Slots<R> {
     fn new(workers: usize) -> Slots<R> {
-        Slots(Mutex::new((0..workers).map(|_| None).collect()))
+        Slots((0..workers).map(|_| Mutex::new(None)).collect())
     }
 
     fn fill(&self, worker: WorkerId, task: &impl Fn(WorkerId) -> R) {
         let out = task(worker);
-        if let Ok(mut slots) = self.0.lock()
-            && let Some(slot) = slots.get_mut(worker.index())
+        if let Some(cell) = self.0.get(worker.index())
+            && let Ok(mut slot) = cell.lock()
         {
             *slot = Some(out);
         }
     }
 
-    fn collect(&self, solve: SolveId) -> Result<Vec<R>, Error> {
-        let Ok(mut slots) = self.0.lock() else {
-            return Err(Error::WorkerPanicked {
+    fn into_vec(self, solve: SolveId) -> Result<Vec<R>, Error> {
+        let mut out = Vec::with_capacity(self.0.len());
+        for cell in self.0 {
+            let mut guard = cell.into_inner().map_err(|_| Error::WorkerPanicked {
                 solve,
                 worker: None,
-            });
-        };
-        slots
-            .iter_mut()
-            .map(Option::take)
-            .collect::<Option<Vec<R>>>()
-            .ok_or(Error::Cancelled { solve })
+            })?;
+            let val = guard.take().ok_or(Error::Cancelled { solve })?;
+            out.push(val);
+        }
+        Ok(out)
     }
 }
 
@@ -431,7 +430,12 @@ impl ThreadPool {
         if let QueueHealth::Poisoned { worker } = health {
             return Err(Error::WorkerPanicked { solve, worker });
         }
-        results.collect(solve)
+        Arc::try_unwrap(results)
+            .map_err(|_| Error::WorkerPanicked {
+                solve,
+                worker: None,
+            })?
+            .into_vec(solve)
     }
 
     fn run_main_and_help<R, F>(
@@ -583,7 +587,7 @@ where
         });
     }
     drop(slot);
-    results.collect(solve)
+    results.into_vec(solve)
 }
 
 #[cfg(test)]

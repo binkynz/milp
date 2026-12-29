@@ -36,8 +36,10 @@ pub(crate) fn charge_factor_flops(flops: u64, control: &mut RunControl<'_>) -> R
     if flops == 0 {
         return Ok(());
     }
-    control.charge_ops_or_stop(
-        CounterFamily::Factorisation,
-        Ops::new(flops.div_ceil(FACTOR_BLOCK_FLOPS).max(1)),
-    )
+    control
+        .charge_ops_or_stop(
+            CounterFamily::Factorisation,
+            Ops::new(flops.div_ceil(FACTOR_BLOCK_FLOPS).max(1)),
+        )
+        .map_err(Into::into)
 }

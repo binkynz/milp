@@ -13,7 +13,7 @@ use crate::presolve::postsolve::Postsolve;
 use crate::types::{Error, LpCol, LpRow, RunControl};
 
 impl PresolveState {
-    pub(in crate::presolve) fn into_reduced_model_metered(
+    pub(in crate::presolve) fn into_reduced_model(
         self,
         control: &mut RunControl<'_>,
     ) -> Result<(Model, Postsolve), Error> {
