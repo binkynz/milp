@@ -2,8 +2,8 @@
 //!
 //! `milp` combines an exact-arithmetic revised simplex engine, proof-emitting
 //! presolve, domain propagation, cutting planes, symmetry breaking, primal
-//! heuristics, and deterministic branch-and-cut behind a single public [`api`]
-//! module.
+//! heuristics, and deterministic branch-and-cut over a strictly downward layered
+//! module DAG directly under `src/`.
 //!
 //! # Feature Flags
 //!
@@ -18,8 +18,15 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-pub mod api;
-mod engine;
+mod cert;
+mod cuts;
+mod domain;
+mod heur;
+mod lp;
+mod policy;
+mod presolve;
+mod search;
+mod sym;
 
 /// Returns the version string of the `milp` crate.
 #[must_use]

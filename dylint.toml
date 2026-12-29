@@ -67,11 +67,7 @@ layers = [
 ]
 
 [layer_dag.crates.milp]
-prefix = "engine"
 allow_same_rank = false
-root_layers = [
-    { rank = 5, module = "api" },
-]
 layers = [
     { rank = 0, module = "policy" },
     { rank = 1, module = "lp" },
@@ -85,19 +81,16 @@ layers = [
 ]
 
 [layer_dag.crates.milp_simplex]
-prefix = "engine"
 allow_same_rank = false
-root_layers = [
-    { rank = 6, module = "api" },
-]
 layers = [
-    { rank = 0, module = "types" },
-    { rank = 1, module = "lp" },
-    { rank = 2, module = "basis" },
-    { rank = 2, module = "cert" },
-    { rank = 2, module = "barrier" },
-    { rank = 3, module = "presolve" },
-    { rank = 3, module = "simplex" },
-    { rank = 4, module = "crossover" },
-    { rank = 5, module = "session" },
+    { rank = 0, module = "error" },
+    { rank = 1, module = "policy" },
+    { rank = 2, module = "lp" },
+    { rank = 3, module = "basis" },
+    { rank = 3, module = "cert" },
+    { rank = 3, module = "barrier" },
+    { rank = 4, module = "presolve" },
+    { rank = 4, module = "simplex" },
+    { rank = 5, module = "crossover" },
+    { rank = 6, module = "session" },
 ]
