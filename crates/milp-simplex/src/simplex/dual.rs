@@ -1,9 +1,6 @@
-//! Thin dual simplex driver (Phase-I box bounds + Phase-II) over shared simplex primitives and
-//! [`crate::basis::Basis`].
-//!
-//! Preserves caller-owned [`EdgeWeightEngine<Position>`] across warm-start calls, evaluates
-//! objective cutoffs when unshifted and dual-feasible, and verifies unperturbed iterates on a
-//! fresh factorization before declaring `Optimal` or `PrimalInfeasible`.
+//! Thin dual simplex driver (Phase-I box bounds + Phase-II) over [`Basis`](crate::basis::Basis).
+//! Preserves [`EdgeWeightEngine<Position>`] across warm starts, checks objective cutoffs when
+//! unshifted and dual-feasible, and verifies iterates on a fresh factor before certifying.
 
 pub(super) mod bounds;
 pub(super) mod restore;
@@ -14,16 +11,17 @@ use self::bounds::{
     normalize_nonbasic_statuses, place_nonbasics, try_dual_cutoff,
 };
 use self::restore::{
-    apply_dual_perturbation, is_pivot_row_consistent, is_primal_consistent, reapply_cost_shifts,
-    rebuild_dual_factor, recompute_primals, settle_dual, shift_dual_violations,
+    DualEngineMut, DualLoopMut, SelectLeavingEnv, apply_dual_perturbation, rebuild_dual_factor,
+    recompute_primals, refresh_dual_state, select_leaving_row, settle_dual,
 };
 use self::step::{
-    DualCommitReq, DualCtrlState, DualPrepReq, commit_dual_pivot, finish_dual_pivot,
-    prepare_dual_pivot, select_dual_with_retry, select_leaving_row,
+    DualCommitReq, DualCtrlState, DualPrepReq, FinishPivotIo, commit_dual_pivot, finish_dual_pivot,
+    is_pivot_row_consistent, is_primal_consistent, prepare_dual_pivot, select_dual_with_retry,
 };
 use super::overlay::PerturbOverlay;
 use super::pricing::price_row_transpose;
-use super::schedule::{LoopAction, LoopSchedule, PivotObs, ShiftState};
+use super::row_heap::InfeasibleRowHeap;
+use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs, ShiftState};
 use super::weights::{EdgeWeightEngine, WeightPivot};
 use super::{
     EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, classify_error, handle_empty_rows,
@@ -33,6 +31,7 @@ use crate::types::{Error, Position, RunControl, Stage};
 
 const DUAL_PERTURB_SEED: u64 = 0x6475_616C;
 const STALL_GAIN: f64 = 1e-12;
+const MAX_REJECTED_STREAK: u32 = 8;
 
 /// Solves `ctx` using two-phase dual simplex (Phase-I recession boxes + Phase-II exact bounds),
 /// preserving `weights` across warm calls.
@@ -53,6 +52,8 @@ pub fn solve_dual(
     }
     ws.ensure_dims(row_count, col_count)?;
     ws.row_queue.clear();
+    let mut row_heap = InfeasibleRowHeap::new();
+    row_heap.ensure_dim(row_count)?;
     let mut driver = DualDriver {
         ctx,
         state,
@@ -61,6 +62,9 @@ pub fn solve_dual(
         schedule: LoopSchedule::dual(),
         overlay: PerturbOverlay::new(DUAL_PERTURB_SEED),
         phase: DualPhase::phase_two(ctx.lp),
+        row_heap,
+        progress: DualProgress::default(),
+        rejected_streak: 0,
     };
     let outcome = driver.run(control);
     if outcome.is_ok() && driver.phase.is_phase_one() {
@@ -78,6 +82,9 @@ struct DualDriver<'a> {
     schedule: LoopSchedule,
     overlay: PerturbOverlay,
     phase: DualPhase,
+    row_heap: InfeasibleRowHeap,
+    progress: DualProgress,
+    rejected_streak: u32,
 }
 
 impl DualDriver<'_> {
@@ -125,16 +132,26 @@ impl DualDriver<'_> {
     }
 
     fn step(&mut self, control: &mut RunControl<'_>) -> Result<Option<PhaseOutcome>, Error> {
+        let iter_start = control.tallies().work.get();
         let aux_bounds = self.phase.aux_bounds();
         let Some(leaving) = select_leaving_row(
-            self.ctx,
-            self.state,
-            self.weights,
-            self.phase,
-            self.schedule.pricing_rule(),
-            self.ws,
+            SelectLeavingEnv {
+                ctx: self.ctx,
+                state: self.state,
+                weights: self.weights,
+                phase: self.phase,
+                rule: self.schedule.pricing_rule(),
+            },
+            &mut self.row_heap,
+            control,
         )?
         else {
+            if self.row_heap.has_rejected() {
+                self.row_heap.clear_rejected();
+                self.rejected_streak = 0;
+                self.refresh(control)?;
+                return Ok(None);
+            }
             return self.on_primal_feasible(control);
         };
         if !self.phase.is_phase_one()
@@ -149,6 +166,7 @@ impl DualDriver<'_> {
         control.record_iteration()?;
         self.ws.unit.clear();
         self.ws.unit.set(leaving.position, 1.0)?;
+        let btran_before = control.tallies().work.get();
         self.state.basis.btran_with(
             &self.ws.unit,
             &mut self.ws.rho,
@@ -156,6 +174,7 @@ impl DualDriver<'_> {
             &mut self.ws.solve,
             control,
         )?;
+        let btran_work = control.tallies().work.get().saturating_sub(btran_before);
         price_row_transpose(self.ctx.lp, &self.ws.rho, &mut self.ws.work_row, control)?;
         let excess = leaving.excess.abs();
         let rule = self.schedule.pricing_rule();
@@ -179,8 +198,22 @@ impl DualDriver<'_> {
             control,
         )?
         else {
-            return self.recover(control);
+            return self.on_rejected_row(leaving.position, control);
         };
+        let obj_delta = DualProgress::pivot_delta(
+            self.state,
+            leaving.excess,
+            prep.dual_step,
+            &self.ws.work_row,
+            self.ws.ratio.flips(),
+        );
+        let ent_cost = self
+            .ctx
+            .lp
+            .min_cost(sel.entering.col)
+            .ok_or(Error::DimensionMismatch)?;
+        let ent_tol = super::pricing::effective_dual_tol(self.ctx.policy.dual_tol(), ent_cost);
+        let rc_above_tol = sel.entering.rc_mag.total_cmp(&ent_tol).is_gt();
         let commit_req = DualCommitReq {
             aux_bounds,
             leaving,
@@ -199,9 +232,30 @@ impl DualDriver<'_> {
             control,
         )?
         else {
-            return self.recover(control);
+            return self.on_rejected_row(leaving.position, control);
         };
-        self.after_pivot(committed.pivot, prep.dual_step, committed.refactor, control)
+        self.rejected_streak = 0;
+        let iter_work = control.tallies().work.get().saturating_sub(iter_start);
+        self.weights
+            .record_dse_work(prep.tau_work, btran_work, iter_work);
+        let step_abs = self
+            .progress
+            .record_pivot(obj_delta, rc_above_tol, STALL_GAIN);
+        self.after_pivot(committed.pivot, step_abs, committed.refactor, control)
+    }
+
+    fn on_rejected_row(
+        &mut self,
+        pos: Position,
+        control: &mut RunControl<'_>,
+    ) -> Result<Option<PhaseOutcome>, Error> {
+        self.row_heap.reject(pos);
+        self.rejected_streak = self.rejected_streak.saturating_add(1);
+        if self.rejected_streak < MAX_REJECTED_STREAK && !self.row_heap.is_empty() {
+            return Ok(None);
+        }
+        self.rejected_streak = 0;
+        self.recover(control)
     }
 
     fn after_pivot(
@@ -214,10 +268,13 @@ impl DualDriver<'_> {
         finish_dual_pivot(
             self.ctx,
             self.state,
-            self.weights,
             self.phase.aux_bounds(),
             pivot,
-            self.ws,
+            FinishPivotIo {
+                weights: self.weights,
+                row_heap: &mut self.row_heap,
+                ws: self.ws,
+            },
         )?;
         // Basis, iterate, and dual weights are now atomically committed; check cooperative limits.
         if let Some(stop) = control.check_stop() {
@@ -229,6 +286,9 @@ impl DualDriver<'_> {
             min_gain: STALL_GAIN,
             refactor_reason,
         });
+        if self.schedule.is_stalling() {
+            self.ws.ratio.bump_entry_penalty(pivot.entering);
+        }
         if refactor_reason.is_some() {
             if matches!(action, LoopAction::Abort) {
                 return Ok(Some(PhaseOutcome::Breakdown(Stage::Solve)));
@@ -246,6 +306,7 @@ impl DualDriver<'_> {
                     &mut self.schedule,
                     self.phase.cost_norm(self.ctx.lp),
                 )?;
+                self.progress.reset();
                 self.refresh(control)?;
             }
             LoopAction::Refactor(_) => self.refresh(control)?,
@@ -299,12 +360,17 @@ impl DualDriver<'_> {
             if !placed {
                 return self.settle(control).map(|()| None);
             }
+            let mut eng = DualEngineMut {
+                state: self.state,
+                weights: self.weights,
+                ws: self.ws,
+            };
             return recompute_primals(
                 self.ctx,
-                self.state,
                 None,
+                &mut eng,
                 &mut self.schedule,
-                self.ws,
+                &mut self.row_heap,
                 control,
             )
             .map(|()| None);
@@ -365,76 +431,41 @@ impl DualDriver<'_> {
     }
 
     fn settle(&mut self, control: &mut RunControl<'_>) -> Result<(), Error> {
-        self.phase = settle_dual(
-            self.ctx,
-            self.state,
-            &mut self.overlay,
-            &mut self.schedule,
-            self.ws,
-            control,
-        )?;
+        let mut eng = DualEngineMut {
+            state: self.state,
+            weights: self.weights,
+            ws: self.ws,
+        };
+        let mut loop_mut = DualLoopMut {
+            overlay: &mut self.overlay,
+            schedule: &mut self.schedule,
+            row_heap: &mut self.row_heap,
+        };
+        self.phase = settle_dual(self.ctx, &mut eng, &mut loop_mut, control)?;
+        self.progress.reset();
+        self.progress.sync_from_state(self.state);
         Ok(())
     }
 
     fn refresh(&mut self, control: &mut RunControl<'_>) -> Result<(), Error> {
-        if !rebuild_dual_factor(self.ctx, self.state, self.weights, self.ws, control)? {
-            return self.settle(control);
+        self.rejected_streak = 0;
+        let prev_p1 = self.phase.is_phase_one();
+        let mut eng = DualEngineMut {
+            state: self.state,
+            weights: self.weights,
+            ws: self.ws,
+        };
+        let mut loop_mut = DualLoopMut {
+            overlay: &mut self.overlay,
+            schedule: &mut self.schedule,
+            row_heap: &mut self.row_heap,
+        };
+        refresh_dual_state(self.ctx, &mut self.phase, &mut eng, &mut loop_mut, control)?;
+        if self.phase.is_phase_one() != prev_p1 {
+            self.progress.reset();
         }
-        self.state.iterate.recompute_duals(
-            self.ctx.lp,
-            &self.state.basis,
-            self.ws,
-            self.ctx.policy,
-            control,
-        )?;
-        if self.phase.is_phase_one() && !self.schedule.is_shifted() {
-            if is_real_dual_feasible(self.ctx.lp, self.state, self.ctx.policy.dual_tol())? {
-                self.phase = DualPhase::phase_two(self.ctx.lp);
-            }
-            let placed = place_nonbasics(
-                self.ctx.lp,
-                self.state,
-                self.phase.aux_bounds(),
-                self.ctx.policy.dual_tol(),
-            )?;
-            if !placed {
-                return self.settle(control);
-            }
-            return recompute_primals(
-                self.ctx,
-                self.state,
-                self.phase.aux_bounds(),
-                &mut self.schedule,
-                self.ws,
-                control,
-            );
-        }
-        reapply_cost_shifts(self.ctx, self.state, &self.overlay, self.ws, control)?;
-        let placed = place_nonbasics(
-            self.ctx.lp,
-            self.state,
-            self.phase.aux_bounds(),
-            self.ctx.policy.dual_tol(),
-        )?;
-        if !placed
-            && !shift_dual_violations(
-                self.ctx,
-                self.state,
-                &mut self.overlay,
-                &mut self.schedule,
-                self.phase.cost_norm(self.ctx.lp),
-            )?
-        {
-            return self.settle(control);
-        }
-        recompute_primals(
-            self.ctx,
-            self.state,
-            self.phase.aux_bounds(),
-            &mut self.schedule,
-            self.ws,
-            control,
-        )
+        self.progress.sync_from_state(self.state);
+        Ok(())
     }
 
     fn recover(&mut self, control: &mut RunControl<'_>) -> Result<Option<PhaseOutcome>, Error> {

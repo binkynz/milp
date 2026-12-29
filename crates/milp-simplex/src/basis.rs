@@ -23,18 +23,19 @@ use milp_core::index::{BitSet, CapacityError, TableKind};
 use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 
-pub(crate) use self::api::FloorPivot;
 pub use self::api::{
     FactorPrecision, PivotOutcome, PivotSpec, RefactorReason, RepairMode, RepairReport,
 };
+pub(crate) use self::api::{FloorPivot, PivotFtranIo};
 use self::api::{RepairCtx, build_basis_columns, repair_singular_slots};
+pub(crate) use self::crash::build_crash_basis_metered;
 #[expect(
     clippy::module_name_repetitions,
     reason = "canonical public function name at module root"
 )]
 pub use self::crash::{CrashMode, build_crash_basis};
 pub use self::lu::LuWork;
-use self::lu::{FactorResult, Factorization, factorize_basis};
+use self::lu::{FactorResult, Factorization, factorize_basis_tiered};
 #[expect(
     clippy::module_name_repetitions,
     reason = "canonical public snapshot type name at module root"
@@ -48,6 +49,7 @@ use crate::types::{
 };
 
 const MAX_REPAIR_ROUNDS: usize = 4;
+const CLEAN_REFACTOR_DECAY: u32 = 8;
 
 /// Single-owner basis pairing a [`Partition`] with its sparse LU factor, Forrest-Tomlin etas,
 /// and refactor diagnostics. Heavy refactorization scratch lives in [`LuWork`].
@@ -58,6 +60,9 @@ pub struct Basis {
     singular_slots: BitSet<Position>,
     need_refactor: Option<RefactorReason>,
     precision: FactorPrecision,
+    markowitz_tier: usize,
+    clean_refactors: u32,
+    factor_gen: u64,
 }
 
 impl Basis {
@@ -101,6 +106,9 @@ impl Basis {
             singular_slots: BitSet::new(row_u32),
             need_refactor: Some(RefactorReason::Initial),
             precision: FactorPrecision::default(),
+            markowitz_tier: 0,
+            clean_refactors: 0,
+            factor_gen: 0,
         }
     }
 
@@ -344,6 +352,7 @@ impl Basis {
             self::api::FloorPivot {
                 spec,
                 floor: policy.pivot_tol(),
+                use_cached_spike: false,
             },
             policy,
             scratch,
@@ -364,12 +373,14 @@ impl Basis {
         self.partition = Partition::logical(lp.var_count(), lp.row_count())?;
         self.singular_slots.resize(lp.row_count_u32());
         self.singular_slots.clear();
+        self.markowitz_tier = 0;
+        self.clean_refactors = 0;
         self.clear_factor(RefactorReason::BasisReset);
         self.refactorize_with(lp, policy, lu_work, control)
     }
 
     fn run_factor_attempt(
-        &self,
+        &mut self,
         lp: &ScaledLp,
         policy: &Policy,
         lu_work: &mut LuWork,
@@ -380,22 +391,42 @@ impl Basis {
         build_basis_columns(lp, &self.partition, cols, buf)?;
         control.tallies_mut().refactorizations =
             control.tallies().refactorizations.saturating_add(1);
-        let ops = Ops::new(usize_to_u64(lu_work.basis_nnz().max(dim)));
-        control.charge_ops_or_stop(CounterFamily::Factorisation, ops)?;
-        let mut res = factorize_basis(dim, policy, policy.markowitz_tol(), lu_work)?;
+        let base_flops = usize_to_u64(lu_work.basis_nnz().max(dim));
+        crate::types::charge_factor_flops(base_flops, control)?;
+        let mut meta = factorize_basis_tiered(
+            dim,
+            policy,
+            policy.markowitz_tol(),
+            self.markowitz_tier,
+            lu_work,
+            control,
+        )?;
+        if matches!(meta.result, FactorResult::Factored(_)) {
+            if meta.tier_used > self.markowitz_tier {
+                self.markowitz_tier = meta.tier_used;
+                self.clean_refactors = 0;
+            } else if self.markowitz_tier > 0 {
+                self.clean_refactors = self.clean_refactors.saturating_add(1);
+                if self.clean_refactors >= CLEAN_REFACTOR_DECAY {
+                    self.markowitz_tier = self.markowitz_tier.saturating_sub(1);
+                    self.clean_refactors = 0;
+                }
+            }
+        }
         if self.precision == FactorPrecision::Dd
-            && let FactorResult::Factored(factor) = &mut res
+            && let FactorResult::Factored(factor) = &mut meta.result
         {
             factor.dd_basis = Some(self::dd_refine::DdBasis::from_raw_lines(
                 lu_work.basis_cols(),
             )?);
         }
-        Ok(res)
+        Ok(meta.result)
     }
 
     fn clear_factor(&mut self, reason: RefactorReason) {
         self.factor = None;
         self.need_refactor = Some(reason);
+        self.factor_gen = self.factor_gen.wrapping_add(1);
     }
 
     fn require_factor(&self) -> Result<&Factorization, Error> {
@@ -420,6 +451,7 @@ impl Basis {
             .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, factor.dim()))?;
         self.factor = Some(factor);
         self.need_refactor = None;
+        self.factor_gen = self.factor_gen.wrapping_add(1);
         self.singular_slots.resize(dim_u32);
         if !keep_singular_marks {
             self.singular_slots.clear();

@@ -245,28 +245,81 @@ fn unscale_solution(
     clippy::wildcard_enum_match_arm,
     reason = "milp_exact::linear::Error is #[non_exhaustive]"
 )]
-fn map_linear_err(err: milp_exact::linear::Error, stop: StopKind) -> Error {
+fn map_linear_err_with_budget(
+    err: milp_exact::linear::Error,
+    stop: StopKind,
+    budget_tripped: bool,
+) -> Error {
     match err {
         milp_exact::linear::Error::Singular => Error::SingularBasis,
         milp_exact::linear::Error::LimitReached => Error::LimitReached(stop),
+        milp_exact::linear::Error::Cancelled if budget_tripped => {
+            Error::LimitReached(StopKind::WorkStop)
+        }
         milp_exact::linear::Error::Cancelled => Error::LimitReached(StopKind::Cancelled),
         _ => Error::DimensionMismatch,
     }
 }
 
 #[cfg(feature = "bigint")]
-fn make_linear_options(
-    counter: &mut dyn FnMut(u64),
+fn make_linear_options<'a>(
+    counter: &'a mut dyn FnMut(u64),
+    cancel: &'a std::sync::atomic::AtomicBool,
     rem_ops: Option<u64>,
-) -> milp_exact::linear::Options<'_> {
+) -> milp_exact::linear::Options<'a> {
     use milp_exact::linear::{DixonPolicy, Limit, Options};
 
-    let opts = Options::new().with_work_counter(counter);
+    let opts = Options::new()
+        .with_work_counter(counter)
+        .with_cancel(cancel);
     match rem_ops {
         Some(steps) => opts
             .with_dixon(DixonPolicy::AlwaysFirst)
             .with_limit(Limit::Steps(steps)),
         None => opts,
+    }
+}
+
+#[cfg(feature = "bigint")]
+pub(super) fn run_bounded_exact<T>(
+    control: &mut RunControl<'_>,
+    run: impl FnOnce(milp_exact::linear::Options<'_>) -> Result<T, milp_exact::linear::Error>,
+) -> Result<T, Error> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if let Some(stop) = control.check_stop() {
+        return Err(Error::LimitReached(stop));
+    }
+    let rem_ops = control.remaining_ops(CounterFamily::Factorisation);
+    let cancel = AtomicBool::new(false);
+    let mut ops = 0_u64;
+    let mut counter = |delta: u64| {
+        ops = ops.saturating_add(delta);
+        if let Some(limit) = rem_ops
+            && ops >= limit
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let res = run(make_linear_options(&mut counter, &cancel, rem_ops));
+    let budget_tripped = cancel.load(Ordering::Relaxed);
+    let hit_limit = budget_tripped || matches!(res, Err(milp_exact::linear::Error::LimitReached));
+    let charged = match (hit_limit, rem_ops) {
+        (true, Some(limit)) => ops.max(limit),
+        _ => ops,
+    };
+    let _ = control.record(CounterFamily::Factorisation, Ops::new(charged));
+    let stop = control.check_stop();
+    match res {
+        Ok(val) => match stop {
+            Some(kind) => Err(Error::LimitReached(kind)),
+            None => Ok(val),
+        },
+        Err(err) => Err(map_linear_err_with_budget(
+            err,
+            stop.unwrap_or(StopKind::WorkStop),
+            budget_tripped,
+        )),
     }
 }
 
@@ -278,22 +331,14 @@ fn solve_single_bigint(
 ) -> Result<Vec<CertValue>, Error> {
     use milp_exact::linear::SquareSystem;
 
-    if let Some(stop) = control.check_stop() {
-        return Err(Error::LimitReached(stop));
-    }
     let rhs_denom = common_denom_bigint(rhs)?;
     let int_rhs: Vec<_> = rhs
         .iter()
         .map(|v| (v.to_rational() * &rhs_denom).numerator().into_owned())
         .collect();
     let system = SquareSystem::<i64>::new(rows.len(), rows, &int_rhs)
-        .map_err(|err| map_linear_err(err, StopKind::WorkStop))?;
-    let solved = control.with_exact_ops(
-        CounterFamily::Factorisation,
-        |err| matches!(err, milp_exact::linear::Error::LimitReached),
-        |rem_ops, counter| system.solve_scaled(make_linear_options(counter, rem_ops)),
-        map_linear_err,
-    )?;
+        .map_err(|err| map_linear_err_with_budget(err, StopKind::WorkStop, false))?;
+    let solved = run_bounded_exact(control, |opts| system.solve_scaled(opts))?;
     unscale_solution(&solved.solution, &rhs_denom)
 }
 
@@ -306,9 +351,6 @@ fn solve_pair_bigint(
 ) -> Result<(Vec<CertValue>, Vec<CertValue>), Error> {
     use milp_exact::linear::SquareSystem;
 
-    if let Some(stop) = control.check_stop() {
-        return Err(Error::LimitReached(stop));
-    }
     let (p_denom, d_denom) = (
         common_denom_bigint(primal_rhs)?,
         common_denom_bigint(dual_rhs)?,
@@ -322,13 +364,8 @@ fn solve_pair_bigint(
         .map(|v| (v.to_rational() * &d_denom).numerator().into_owned())
         .collect();
     let system = SquareSystem::<i64>::new(rows.len(), rows, &p_int)
-        .map_err(|err| map_linear_err(err, StopKind::WorkStop))?;
-    let solved = control.with_exact_ops(
-        CounterFamily::Factorisation,
-        |err| matches!(err, milp_exact::linear::Error::LimitReached),
-        |rem_ops, counter| system.solve_pair(&d_int, make_linear_options(counter, rem_ops)),
-        map_linear_err,
-    )?;
+        .map_err(|err| map_linear_err_with_budget(err, StopKind::WorkStop, false))?;
+    let solved = run_bounded_exact(control, |opts| system.solve_pair(&d_int, opts))?;
     Ok((
         unscale_solution(&solved.solution.primal, &p_denom)?,
         unscale_solution(&solved.solution.dual, &d_denom)?,

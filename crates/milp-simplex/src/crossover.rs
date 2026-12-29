@@ -7,7 +7,8 @@ mod push;
 #[cfg(test)]
 mod tests;
 
-use milp_core::util::f64_max;
+use milp_core::clock::{CounterFamily, Ops};
+use milp_core::util::{f64_max, usize_to_u64};
 
 use self::dual::{dual_push, swap_fixed_logicals};
 use self::push::primal_push;
@@ -19,6 +20,8 @@ use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Col, Error, RunControl, Stage, StopKind};
 
 const BOUND_PUSH_REL: f64 = 1e-5;
+const COMP_NEAR_CAP: f64 = 1e-2;
+const COMP_RATIO_TOL: f64 = 1e-2;
 
 /// Maps recoverable crossover errors to terminal [`CrossoverOutcome`] variants.
 fn classify_error_stop(err: Error) -> Result<CrossoverOutcome, Error> {
@@ -111,7 +114,9 @@ pub fn crossover(
         return Err(Error::DimensionMismatch);
     }
 
-    init_partition_and_iterate(ctx, point, state)?;
+    if let Err(err) = init_partition_and_iterate(ctx, point, state, control) {
+        return classify_error_stop(err);
+    }
     if row_count == 0 {
         return Ok(CrossoverOutcome::Ready(CrossoverCleanup::Primal));
     }
@@ -150,7 +155,9 @@ pub fn crossover(
         Err(err) => return classify_error_stop(err),
     }
 
-    snap_remaining_superbasics(ctx, state)?;
+    if let Err(err) = snap_remaining_superbasics(ctx, state, control) {
+        return classify_error_stop(err);
+    }
     if let Err(err) = refresh_state(ctx, state, ws, RepairMode::RestingBound, control) {
         return classify_error_stop(err);
     }
@@ -165,7 +172,7 @@ pub fn crossover(
         return Ok(CrossoverOutcome::Breakdown(Stage::Solve));
     }
 
-    let cleanup = if is_primal_nearly_feasible(ctx, state) {
+    let cleanup = if is_primal_nearly_feasible(ctx, state, control) {
         CrossoverCleanup::Primal
     } else {
         CrossoverCleanup::Dual
@@ -177,11 +184,15 @@ fn init_partition_and_iterate(
     ctx: SolveContext<'_>,
     point: &BarrierPoint,
     state: &mut EngineState,
+    control: &mut RunControl<'_>,
 ) -> Result<(), Error> {
     let lp = ctx.lp;
     let var_count = lp.var_count();
     let row_count = lp.row_count();
     let base_tol = f64_max(ctx.policy.primal_tol() * 10.0, BOUND_PUSH_REL);
+    let dual_tol = f64_max(ctx.policy.dual_tol(), 1e-9);
+    let scan_ops = usize_to_u64(var_count.saturating_add(row_count)).div_ceil(16);
+    control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(scan_ops.max(1)))?;
 
     let mut statuses = Vec::with_capacity(var_count);
     for idx in 0..var_count {
@@ -191,7 +202,12 @@ fn init_partition_and_iterate(
         )?);
         let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
         let x = *point.primal().get(col).ok_or(Error::DimensionMismatch)?;
-        statuses.push(classify_initial_status(range, x, base_tol));
+        let rc = *point
+            .reduced_costs()
+            .get(col)
+            .ok_or(Error::DimensionMismatch)?;
+        let c = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
+        statuses.push(classify_initial_status(range, x, rc, c, base_tol, dual_tol));
     }
     let partition = Partition::from_nonbasic(statuses.into_iter(), var_count, row_count)?;
     state.basis = Basis::from_partition(partition, ctx.policy);
@@ -231,48 +247,69 @@ fn init_partition_and_iterate(
     Ok(())
 }
 
-fn classify_initial_status(range: ScaledRange, x: f64, base_tol: f64) -> Status {
+/// Dimensionless scale-invariant complementarity variable-fixing pre-pass:
+/// snaps a variable to an active bound when primal distance is within `base_tol` or when
+/// `d = dist / (1 + |x|)` and `r = |rc| / (1 + |c|)` satisfy `d <= COMP_NEAR_CAP` and
+/// `d / (d + r) <= COMP_RATIO_TOL` with dual-consistent sign.
+fn classify_initial_status(
+    range: ScaledRange,
+    x: f64,
+    rc: f64,
+    c: f64,
+    base_tol: f64,
+    dual_tol: f64,
+) -> Status {
     if range.is_fixed() {
         return Status::Fixed;
     }
     if range.is_free() {
         return Status::SuperBasic;
     }
+    let x_scale = 1.0 + x.abs();
+    let r = rc.abs() / (1.0 + c.abs());
+    let snap_lower = |lo: f64| {
+        let dist = f64_max(x - lo, 0.0);
+        let tol = base_tol * (1.0 + lo.abs());
+        let d = dist / x_scale;
+        let comp_hit = rc.total_cmp(&dual_tol).is_gt()
+            && d.total_cmp(&COMP_NEAR_CAP).is_le()
+            && (d / (d + r)).total_cmp(&COMP_RATIO_TOL).is_le();
+        (dist.total_cmp(&tol).is_le() || comp_hit, dist)
+    };
+    let snap_upper = |hi: f64| {
+        let dist = f64_max(hi - x, 0.0);
+        let tol = base_tol * (1.0 + hi.abs());
+        let d = dist / x_scale;
+        let comp_hit = rc.total_cmp(&(-dual_tol)).is_lt()
+            && d.total_cmp(&COMP_NEAR_CAP).is_le()
+            && (d / (d + r)).total_cmp(&COMP_RATIO_TOL).is_le();
+        (dist.total_cmp(&tol).is_le() || comp_hit, dist)
+    };
     match (range.is_lower_finite(), range.is_upper_finite()) {
         (true, true) => {
-            let dl = f64_max(x - range.lower(), 0.0);
-            let du = f64_max(range.upper() - x, 0.0);
-            let tol = base_tol * (1.0 + f64_max(range.lower().abs(), range.upper().abs()));
-            if dl.total_cmp(&du).is_le() && dl.total_cmp(&tol).is_le() {
-                Status::AtLower
-            } else if du.total_cmp(&dl).is_lt() && du.total_cmp(&tol).is_le() {
-                Status::AtUpper
-            } else {
-                Status::SuperBasic
+            let (sl, dl) = snap_lower(range.lower());
+            let (su, du) = snap_upper(range.upper());
+            match (sl, su) {
+                (true, true) if dl.total_cmp(&du).is_le() => Status::AtLower,
+                (true | false, true) => Status::AtUpper,
+                (true, false) => Status::AtLower,
+                (false, false) => Status::SuperBasic,
             }
         }
-        (true, false) => {
-            let tol = base_tol * (1.0 + range.lower().abs());
-            if f64_max(x - range.lower(), 0.0).total_cmp(&tol).is_le() {
-                Status::AtLower
-            } else {
-                Status::SuperBasic
-            }
-        }
-        (false, true) => {
-            let tol = base_tol * (1.0 + range.upper().abs());
-            if f64_max(range.upper() - x, 0.0).total_cmp(&tol).is_le() {
-                Status::AtUpper
-            } else {
-                Status::SuperBasic
-            }
-        }
-        (false, false) => Status::SuperBasic,
+        (true, false) if snap_lower(range.lower()).0 => Status::AtLower,
+        (false, true) if snap_upper(range.upper()).0 => Status::AtUpper,
+        (true | false, false) | (false, true) => Status::SuperBasic,
     }
 }
 
-fn snap_remaining_superbasics(ctx: SolveContext<'_>, state: &mut EngineState) -> Result<(), Error> {
+fn snap_remaining_superbasics(
+    ctx: SolveContext<'_>,
+    state: &mut EngineState,
+    control: &mut RunControl<'_>,
+) -> Result<(), Error> {
     let lp = ctx.lp;
+    let scan_ops = usize_to_u64(state.basis.partition().col_status().len()).div_ceil(16);
+    control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(scan_ops.max(1)))?;
     let updates: Vec<(Col, Status, f64)> = state
         .basis
         .partition()
@@ -351,7 +388,13 @@ pub(super) fn refresh_state(
     Ok(())
 }
 
-fn is_primal_nearly_feasible(ctx: SolveContext<'_>, state: &EngineState) -> bool {
+fn is_primal_nearly_feasible(
+    ctx: SolveContext<'_>,
+    state: &EngineState,
+    control: &mut RunControl<'_>,
+) -> bool {
+    let scan_ops = usize_to_u64(ctx.lp.bounds().len()).div_ceil(16);
+    let _ = control.charge_ops(CounterFamily::Scan, Ops::new(scan_ops.max(1)));
     let tol = ctx.policy.primal_tol() * 10.0;
     for (col, &range) in ctx.lp.bounds().iter() {
         let Some(&x) = state.iterate.primal.get(col) else {

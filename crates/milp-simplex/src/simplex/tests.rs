@@ -504,7 +504,7 @@ fn perturb_overlay_lazy_decay_and_ratio_bfrt_bland() {
     ov.add_cost_shift(lp.bounds().len(), structural_col(x0), -0.25)
         .expect("unshift");
     assert!(!ov.is_shifted());
-    ov.escalate(1e6);
+    ov.escalate(3.0);
     ov.widen_bound(&lp, structural_col(x0), 0.5, 0.5)
         .expect("widen");
     assert!(ov.is_shifted());
@@ -1264,6 +1264,7 @@ fn masked_pivot_rc_and_nan_guard() {
             flip_count: 0,
             expected_pivot: 1.0,
             pivot_floor: policy.pivot_tol(),
+            use_cached_spike: false,
         },
         &policy,
         &mut c_mk,
@@ -2568,4 +2569,138 @@ fn primal_reset_after_stopped_pivot_invalidates_weights() {
         ))
     );
     assert!(pw.needs_init(model.col_count(), col_u32));
+}
+
+#[test]
+fn dual_progress_rejects_subtol_and_flip_cycle() {
+    let mut progress = super::schedule::DualProgress::default();
+    let mut sched = LoopSchedule::dual();
+    let rel_tol = 1e-12_f64;
+
+    // Seed an oscillating dual objective near 1e9 with 4-cycle deltas matching a BFRT flip
+    // cycle: sub-tolerance reduced-cost steps and non-improving oscillations must stall.
+    assert!(
+        progress
+            .record_pivot(1.0e9, true, rel_tol)
+            .total_cmp(&0.0)
+            .is_gt()
+    );
+    let mut saw_perturb = false;
+    let mut saw_bland = false;
+    for step in 0..700_u32 {
+        let (delta, rc_above_tol) = match step % 4 {
+            0 => (4.0e-3, true),
+            1 => (1.7e-2, false),
+            2 => (-6.3e-2, true),
+            _ => (4.2e-2, true),
+        };
+        let step_abs = progress.record_pivot(delta, rc_above_tol, rel_tol);
+        match sched.on_pivot(PivotObs {
+            step_abs,
+            min_gain: rel_tol,
+            refactor_reason: None,
+        }) {
+            LoopAction::Perturb => {
+                saw_perturb = true;
+                progress.reset();
+                // Re-anchor at the same plateau after perturbation.
+                let _ = progress.record_pivot(1.0e9, true, rel_tol);
+            }
+            LoopAction::SwitchToBland => {
+                saw_bland = true;
+                break;
+            }
+            LoopAction::Continue
+            | LoopAction::Refactor(_)
+            | LoopAction::UnperturbAndVerify
+            | LoopAction::RepairOrReset
+            | LoopAction::Abort => {}
+        }
+    }
+    assert!(saw_perturb, "oscillating dual cycle must trigger Perturb");
+    assert!(saw_bland, "persistent dual cycle must escalate to Bland");
+
+    // Verify sub-tolerance reduced-cost noise alone stalls even on a tiny positive delta.
+    let mut quiet = super::schedule::DualProgress::default();
+    assert!(
+        quiet
+            .record_pivot(0.0, false, rel_tol)
+            .total_cmp(&0.0)
+            .is_eq()
+    );
+    assert!(
+        quiet
+            .record_pivot(1.0e-8, false, rel_tol)
+            .total_cmp(&0.0)
+            .is_eq()
+    );
+}
+
+#[test]
+fn dual_unweighted_fallback_preserves_seed_in_heap() {
+    let mut b = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(10)).expect("iv");
+    let x0 = b.add_var(iv, 1).expect("x0");
+    let x1 = b.add_var(iv, 1).expect("x1");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(1)).expect("r0"),
+            &[(x0, 1)],
+        )
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Unbounded, Endpoint::Finite(1)).expect("r1"),
+            &[(x1, 1)],
+        )
+        .expect("r1");
+    let model = b.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let lp = scaled_lp(view, &policy);
+    let mut state = EngineState::logical(view, &policy).expect("state");
+    let s0 = crate::types::logical_col(2, LpRow::new(0)).expect("s0");
+    let s1 = crate::types::logical_col(2, LpRow::new(1)).expect("s1");
+    *state.iterate.primal.get_mut(s0).expect("p0") = 1.0 + 1e-6;
+    *state.iterate.primal.get_mut(s1).expect("p1") = 1.0 + 1e-5;
+
+    let mut weights = EdgeWeightEngine::new(
+        PricingMode::SteepestEdge,
+        2,
+        4,
+        policy.min_edge_weight_checked(),
+    )
+    .expect("w");
+    if let super::WeightState::SteepestEdge { ref mut weights } = weights.state {
+        // Huge weights push both rows below score <= 1.0 so select_unweighted_fallback runs.
+        *weights.get_mut(Position::new(0)).expect("w0") = 1e6;
+        *weights.get_mut(Position::new(1)).expect("w1") = 1e9;
+    }
+
+    let ctx = SolveContext::new(&lp, view, &policy);
+    let mut heap = super::row_heap::InfeasibleRowHeap::new();
+    super::dual::restore::enqueue_all_infeasible(ctx, &state, &weights, None, &mut heap)
+        .expect("enqueue");
+    assert_eq!(heap.entries().len(), 2);
+
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let picked = super::dual::restore::select_leaving_row(
+        super::dual::restore::SelectLeavingEnv {
+            ctx,
+            state: &state,
+            weights: &weights,
+            phase: super::dual::bounds::DualPhase::phase_two(&lp),
+            rule: super::schedule::PricingRule::Weighted,
+        },
+        &mut heap,
+        &mut ctrl,
+    )
+    .expect("select");
+    assert!(picked.is_some());
+    assert_eq!(
+        heap.entries().len(),
+        2,
+        "fallback scan must reinsert seed row instead of dropping it"
+    );
 }

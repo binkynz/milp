@@ -1,17 +1,30 @@
 //! Compaction of active [`PresolveState`] arrays into a reduced immutable [`Model`] and
 //! matching [`Postsolve`] stack.
 
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
+use milp_core::util::usize_to_u64;
 
 use super::{PresolveState, orient_cost};
 use crate::lp::Model;
 use crate::presolve::activity::wide_to_coeff;
 use crate::presolve::basis_map::BasisMap;
 use crate::presolve::postsolve::Postsolve;
-use crate::types::{Error, LpCol, LpRow};
+use crate::types::{Error, LpCol, LpRow, RunControl};
 
 impl PresolveState {
-    pub(in crate::presolve) fn into_reduced_model(self) -> Result<(Model, Postsolve), Error> {
+    pub(in crate::presolve) fn into_reduced_model_metered(
+        self,
+        control: &mut RunControl<'_>,
+    ) -> Result<(Model, Postsolve), Error> {
+        let ops = usize_to_u64(
+            self.active_col_count
+                .saturating_add(self.active_row_count)
+                .saturating_add(self.active_nnz),
+        )
+        .max(1);
+        control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(ops))?;
+
         let mut orig_to_red_col = IndexVec::try_constant(self.orig_var_count, None)?;
         let mut red_to_orig_col = IndexVec::with_capacity(self.active_col_count);
         let mut builder = Model::builder().with_sense(self.sense);
@@ -34,6 +47,7 @@ impl PresolveState {
         }
         let mut orig_to_red_row = IndexVec::try_constant(self.orig_row_count, None)?;
         let mut red_to_orig_row = IndexVec::with_capacity(self.active_row_count);
+        let mut entries = Vec::new();
         for idx in 0..self.orig_row_count {
             let raw = u32::try_from(idx)
                 .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, idx))?;
@@ -43,18 +57,17 @@ impl PresolveState {
             }
             let bounds = *self.row_bounds.get(orig).ok_or(Error::DimensionMismatch)?;
             let row_raw = self.by_row.get(orig).ok_or(Error::DimensionMismatch)?;
-            let mut entries = Vec::with_capacity(row_raw.len());
-            for &(orig_c, coeff) in row_raw {
-                if !self.active_cols.contains(orig_c) || coeff.is_zero() {
-                    continue;
-                }
+            entries.clear();
+            entries.reserve(row_raw.len());
+            for e in row_raw {
                 let red_c = orig_to_red_col
-                    .get(orig_c)
+                    .get(e.col)
                     .copied()
                     .flatten()
                     .ok_or(Error::DimensionMismatch)?;
-                entries.push((red_c, coeff));
+                entries.push((red_c, e.coeff));
             }
+            entries.sort_unstable_by_key(|&(c, _)| c);
             let red = builder.add_row_entries_coeff(bounds, &entries)?;
             *orig_to_red_row
                 .get_mut(orig)

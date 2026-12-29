@@ -11,7 +11,7 @@ use crate::basis::{Partition, Status};
 use crate::lp::{ScaledLp, ScaledRange};
 use crate::simplex::Iterate;
 use crate::types::{
-    Col, ColumnKind, Error, LpRow, RunControl, Stage, classify_col, logical_col, structural_col,
+    Col, ColumnKind, Error, LpRow, RunControl, Stage, classify_col, structural_col,
 };
 
 /// Dirty-index threshold numerator (`3 * changed >= row_count` triggers a full rescan).
@@ -58,7 +58,8 @@ pub(super) fn pivots_agree(a: f64, b: f64) -> bool {
         .is_le()
 }
 
-/// Computes `out = rho^T [A, -I]`, charging scan operations.
+/// Computes `out = rho^T [A, -I]` using a flat 4-way unrolled accumulation loop with slice
+/// lengths validated once upfront, charging scan operations.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "shared within crate with rank-4 crossover"
@@ -71,20 +72,46 @@ pub(crate) fn price_row_transpose(
 ) -> Result<(), Error> {
     out.clear();
     let var_count = lp.var_count();
+    let row_count = lp.row_count();
+    let total_cols = var_count
+        .checked_add(row_count)
+        .ok_or(Error::DimensionMismatch)?;
+    let var_u32 = u32::try_from(var_count).map_err(|_| Error::DimensionMismatch)?;
+    if milp_core::util::u32_to_usize(rho.len()) != row_count
+        || milp_core::util::u32_to_usize(out.len()) < total_cols
+    {
+        return Err(Error::DimensionMismatch);
+    }
     let mut visited = rho.touched_count();
     for &row in rho.touched() {
-        let mult = rho.get(row).ok_or(Error::DimensionMismatch)?;
+        let Some(mult) = rho.get(row) else {
+            return Err(Error::DimensionMismatch);
+        };
         if mult == 0.0 {
             continue;
         }
-        let (cols, vals) = lp.row(row).ok_or(Error::DimensionMismatch)?;
-        visited = visited.saturating_add(cols.len());
-        for (&lp_col, &entry) in cols.iter().zip(vals) {
-            let col = structural_col(lp_col);
-            out.accumulate(col, mult * entry, |acc, delta| acc + delta)?;
+        let Some((cols, vals)) = lp.row(row) else {
+            return Err(Error::DimensionMismatch);
+        };
+        let len = cols.len();
+        if vals.len() != len {
+            return Err(Error::DimensionMismatch);
         }
-        let logical = logical_col(var_count, row)?;
-        out.set(logical, -mult)?;
+        visited = visited.saturating_add(len);
+        let mut c_chunks = cols.chunks_exact(4);
+        let mut v_chunks = vals.chunks_exact(4);
+        for (cc, vc) in c_chunks.by_ref().zip(v_chunks.by_ref()) {
+            if let ([c0, c1, c2, c3], [v0, v1, v2, v3]) = (cc, vc) {
+                out.accumulate(structural_col(*c0), mult * *v0, |a, d| a + d)?;
+                out.accumulate(structural_col(*c1), mult * *v1, |a, d| a + d)?;
+                out.accumulate(structural_col(*c2), mult * *v2, |a, d| a + d)?;
+                out.accumulate(structural_col(*c3), mult * *v3, |a, d| a + d)?;
+            }
+        }
+        for (&lp_col, &entry) in c_chunks.remainder().iter().zip(v_chunks.remainder()) {
+            out.accumulate(structural_col(lp_col), mult * entry, |a, d| a + d)?;
+        }
+        out.set(Col::new(var_u32.saturating_add(row.get())), -mult)?;
     }
     let _ = control.record(CounterFamily::Scan, Ops::new(usize_to_u64(visited.max(1))));
     Ok(())

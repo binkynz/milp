@@ -2,71 +2,72 @@
 //! post-pivot queue/weight updates.
 
 use milp_core::domain::BoundSide;
-use milp_core::util::f64_max;
+use milp_core::util::{f64_max, f64_min};
 
-use super::bounds::{BoxBounds, DualPhase, LeavingRow, active_range, inspect_leaving_row};
+use super::bounds::{BoxBounds, LeavingRow, active_range, inspect_leaving_row};
 use super::restore::enqueue_all_infeasible;
-use crate::basis::{Basis, RefactorReason, Status};
+use crate::basis::{RefactorReason, Status};
 use crate::simplex::overlay::PerturbOverlay;
 use crate::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use crate::simplex::pricing::{
     effective_dual_tol, is_genuine_row_entry, pivots_agree, range_width, should_full_rescan,
 };
 use crate::simplex::ratio::DualCandidate;
+use crate::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
 use crate::simplex::schedule::{LoopSchedule, PricingRule};
 use crate::simplex::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Error, Position, RunControl, Stage};
 
+const ACTIVITY_ROUNDOFF: f64 = 1e-11;
+
+/// Checks whether scaled row activities `A x - s` remain within tolerance of zero.
+pub(in crate::simplex) fn is_primal_consistent(ctx: SolveContext<'_>, state: &EngineState) -> bool {
+    let largest = state.iterate.primal.norm_inf();
+    let limit = f64_max(1e-7, 100.0 * ctx.policy.zero_tol()) + ACTIVITY_ROUNDOFF * largest;
+    let residual = state.iterate.max_primal_residual(ctx.lp);
+    residual.is_finite() && residual.total_cmp(&limit).is_le()
+}
+
+/// Checks whether `ws.rho^T B = e_{leaving.position}^T` within relative tolerance `1e-7`.
+pub(in crate::simplex) fn is_pivot_row_consistent(
+    ctx: SolveContext<'_>,
+    state: &EngineState,
+    leaving: LeavingRow,
+    ws: &mut SimplexWorkspace,
+) -> Result<bool, Error> {
+    let basic_count = state.basis.partition().row_count();
+    for pos_idx in 0..basic_count {
+        let pos = Position::new(crate::types::checked_u32(
+            pos_idx,
+            milp_core::index::TableKind::IndexTable,
+        )?);
+        let col = state
+            .basis
+            .partition()
+            .basic_col(pos)
+            .ok_or(Error::DimensionMismatch)?;
+        crate::basis::Basis::extract_col_scaled(ctx.lp, col, &mut ws.work_col)?;
+        let mut error = if pos == leaving.position { -1.0 } else { 0.0 };
+        let mut magnitude = 1.0;
+        for &row in ws.work_col.touched() {
+            let entry = ws.work_col.get(row).ok_or(Error::DimensionMismatch)?;
+            let mult = ws.rho.get(row).ok_or(Error::DimensionMismatch)?;
+            let term = entry * mult;
+            error += term;
+            magnitude += term.abs();
+        }
+        if !error.is_finite() || error.abs().total_cmp(&(1e-7 * magnitude)).is_gt() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Multiplier on `zero_tol` defining the minimum relaxed pivot floor during dual retry.
 const RELAXED_ZERO_FACTOR: f64 = 10.0;
 /// Fraction of `pivot_tol` used as the candidate relaxed floor during dual retry.
 const RELAXED_PIVOT_FACTOR: f64 = 1e-3;
-
-/// Selects the leaving primal-infeasible row using steepest-edge/Devex/Dantzig scoring (or
-/// smallest basic column index under Bland's rule).
-pub(in crate::simplex) fn select_leaving_row(
-    ctx: SolveContext<'_>,
-    state: &EngineState,
-    weights: &EdgeWeightEngine<Position>,
-    phase: DualPhase,
-    rule: PricingRule,
-    ws: &mut SimplexWorkspace,
-) -> Result<Option<LeavingRow>, Error> {
-    let aux_bounds = phase.aux_bounds();
-    let is_bland = rule == PricingRule::Bland;
-    let pending = ws.row_queue.len();
-    let mut best: Option<(LeavingRow, f64)> = None;
-    for _ in 0..pending {
-        let Some(pos) = ws.row_queue.pop() else {
-            break;
-        };
-        let Some(row) =
-            inspect_leaving_row(ctx.lp, state, aux_bounds, pos, ctx.policy.primal_tol())?
-        else {
-            continue;
-        };
-        let _ = ws.row_queue.push(pos);
-        let score = if is_bland {
-            0.0
-        } else {
-            let ratio = row.excess.abs() / f64_max(row.tol, 1e-12);
-            (ratio * ratio) / f64_max(weights.weight_checked(pos)?, weights.floor())
-        };
-        let better = best.is_none_or(|(cur, cur_score)| {
-            if is_bland {
-                row.col < cur.col
-            } else {
-                score.total_cmp(&cur_score).is_gt()
-                    || (score.total_cmp(&cur_score).is_eq() && row.col < cur.col)
-            }
-        });
-        if better {
-            best = Some((row, score));
-        }
-    }
-    Ok(best.map(|(row, _)| row))
-}
 
 /// Dual ratio-test winner paired with the pivot magnitude floor that admitted it.
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +149,7 @@ pub(in crate::simplex) fn collect_dual_candidates_with_floor(
         rho_norm = f64_max(rho_norm, mult.abs());
     }
     let speck_zero = zero_tol * rho_norm;
+    let mut t_max_unbounded = f64::INFINITY;
     for &col in ws.work_row.touched() {
         let status = state
             .basis
@@ -200,13 +202,19 @@ pub(in crate::simplex) fn collect_dual_candidates_with_floor(
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         let cost = ctx.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
-        ws.ratio.push_dual(DualCandidate::new(
+        let cand = DualCandidate::new(
             col,
             f64_max(rc * oriented.signum(), 0.0),
             oriented,
             effective_dual_tol(ctx.policy.dual_tol(), cost),
             width,
-        ));
+        );
+        if width.is_none() {
+            t_max_unbounded = f64_min(t_max_unbounded, cand.relaxed_floor);
+        } else if cand.ratio.total_cmp(&t_max_unbounded).is_gt() {
+            continue;
+        }
+        ws.ratio.push_dual(cand);
     }
     Ok(())
 }
@@ -223,6 +231,8 @@ pub(in crate::simplex) struct PreparedDualPivot {
     pub(in crate::simplex) expected: f64,
     /// Optional entering cost shift to apply to the overlay once `apply_pivot_tx` succeeds.
     pub(in crate::simplex) entering_rc_shift: Option<f64>,
+    /// `DetClock` work delta consumed by dual steepest-edge `tau` FTRAN (0 in approx mode).
+    pub(in crate::simplex) tau_work: u64,
 }
 
 /// Bundled inputs for [`prepare_dual_pivot`].
@@ -249,12 +259,14 @@ pub(in crate::simplex) fn prepare_dual_pivot(
         selection,
     } = req;
     let entering = selection.entering;
-    Basis::extract_col_scaled(ctx.lp, entering.col, &mut ws.work_col)?;
-    state.basis.ftran_with(
-        &ws.work_col,
-        &mut ws.alpha,
+    state.basis.ftran_for_pivot(
+        ctx.lp,
+        entering.col,
         ctx.policy,
-        &mut ws.solve,
+        crate::basis::PivotFtranIo {
+            out: &mut ws.alpha,
+            scratch: &mut ws.solve,
+        },
         control,
     )?;
     let pivot = ws
@@ -266,6 +278,7 @@ pub(in crate::simplex) fn prepare_dual_pivot(
         .get(entering.col)
         .ok_or(Error::DimensionMismatch)?;
     if !pivots_agree(pivot, expected) || pivot.abs().total_cmp(&selection.pivot_floor).is_le() {
+        ws.solve.invalidate_spike();
         return Ok(None);
     }
     ws.flip_rhs.clear();
@@ -276,24 +289,39 @@ pub(in crate::simplex) fn prepare_dual_pivot(
                 BoundSide::Upper => width,
                 BoundSide::Lower => -width,
             };
-            Basis::extract_col_scaled(ctx.lp, col, &mut ws.work_col)?;
+            if let Err(err) = crate::basis::Basis::extract_col_scaled(ctx.lp, col, &mut ws.work_col)
+            {
+                ws.solve.invalidate_spike();
+                return Err(err);
+            }
             for &row in ws.work_col.touched() {
                 let val = ws.work_col.get(row).ok_or(Error::DimensionMismatch)?;
                 ws.flip_rhs.accumulate(row, val * delta, |acc, d| acc + d)?;
             }
         }
-        state.basis.ftran_with(
+        if let Err(err) = state.basis.ftran_with(
             &ws.flip_rhs,
             &mut ws.flip_sol,
             ctx.policy,
             &mut ws.solve,
             control,
-        )?;
+        ) {
+            ws.solve.invalidate_spike();
+            return Err(err);
+        }
     }
-    if matches!(weights.state(), WeightState::SteepestEdge { .. }) {
-        state
-            .basis
-            .ftran_with(&ws.rho, &mut ws.tau, ctx.policy, &mut ws.solve, control)?;
+    let mut tau_work = 0_u64;
+    if matches!(weights.state(), WeightState::SteepestEdge { .. }) && !weights.is_approx_dse() {
+        let before = control.tallies().work.get();
+        if let Err(err) =
+            state
+                .basis
+                .ftran_tau(&ws.rho, &mut ws.tau, ctx.policy, &mut ws.solve, control)
+        {
+            ws.solve.invalidate_spike();
+            return Err(err);
+        }
+        tau_work = control.tallies().work.get().saturating_sub(before);
     }
     let flipped = ws
         .flip_sol
@@ -323,6 +351,7 @@ pub(in crate::simplex) fn prepare_dual_pivot(
         dual_step,
         expected,
         entering_rc_shift,
+        tau_work,
     }))
 }
 
@@ -375,6 +404,7 @@ pub(in crate::simplex) fn commit_dual_pivot(
         flip_count: ws.ratio.flips().len(),
         expected_pivot: prep.expected,
         pivot_floor: sel.pivot_floor,
+        use_cached_spike: true,
     };
     match apply_pivot_tx(ctx.lp, state, ws, req, ctx.policy, control)? {
         PivotOutcome::SingularSlot(_) => Ok(None),
@@ -397,32 +427,61 @@ pub(in crate::simplex) fn commit_dual_pivot(
     }
 }
 
-/// Updates the infeasible-row queue (incremental vs full rescan) and dual edge weights after an
-/// accepted pivot.
+/// Target heap/weight/workspace references passed into [`finish_dual_pivot`].
+pub(in crate::simplex) struct FinishPivotIo<'a> {
+    pub(in crate::simplex) weights: &'a mut EdgeWeightEngine<Position>,
+    pub(in crate::simplex) row_heap: &'a mut InfeasibleRowHeap,
+    pub(in crate::simplex) ws: &'a mut SimplexWorkspace,
+}
+
+/// Updates the indexed infeasible-row max-heap (incremental vs full rescan) and dual edge
+/// weights after an accepted pivot.
 pub(in crate::simplex) fn finish_dual_pivot(
     ctx: SolveContext<'_>,
     state: &EngineState,
-    weights: &mut EdgeWeightEngine<crate::types::Position>,
     aux_bounds: Option<BoxBounds>,
-    pivot: WeightPivot<crate::types::Position>,
-    ws: &mut SimplexWorkspace,
+    pivot: WeightPivot<Position>,
+    io: FinishPivotIo<'_>,
 ) -> Result<(), Error> {
-    let row_count = state.basis.partition().row_count();
-    if should_full_rescan(ws.ratio.changed_rows().len(), row_count) {
-        enqueue_all_infeasible(ctx, state, aux_bounds, ws)?;
-    } else {
-        for &pos in ws.ratio.changed_rows() {
-            if inspect_leaving_row(ctx.lp, state, aux_bounds, pos, ctx.policy.primal_tol())?
-                .is_some()
-            {
-                let _ = ws.row_queue.push(pos);
-            }
-        }
-    }
+    let FinishPivotIo {
+        weights,
+        row_heap,
+        ws,
+    } = io;
     let outcome = weights.update_dual(pivot, &ws.alpha, &ws.rho, &ws.tau)?;
     weights.note_devex_entering(pivot.entering);
-    if matches!(outcome, WeightOutcome::ResetRequired) {
+    let weights_reset = matches!(outcome, WeightOutcome::ResetRequired);
+    if weights_reset {
         weights.reset_dual(ctx.lp, state.basis.partition())?;
+    }
+    let row_count = state.basis.partition().row_count();
+    let floor = weights.floor();
+    let dirty_est = ws
+        .ratio
+        .changed_rows()
+        .len()
+        .saturating_add(ws.alpha.touched_count());
+    if weights_reset || should_full_rescan(dirty_est, row_count) {
+        enqueue_all_infeasible(ctx, state, weights, aux_bounds, row_heap)?;
+    } else {
+        let primal_tol = ctx.policy.primal_tol();
+        let mut refresh = |pos: Position| -> Result<(), Error> {
+            if let Some(row) = inspect_leaving_row(ctx.lp, state, aux_bounds, pos, primal_tol)? {
+                let (_, score) =
+                    dual_row_score(row.excess, row.tol, weights.weight_checked(pos)?, floor);
+                row_heap.update(pos, row.col, score)?;
+            } else {
+                row_heap.remove(pos);
+            }
+            Ok(())
+        };
+        for &pos in ws.ratio.changed_rows() {
+            refresh(pos)?;
+        }
+        for &pos in ws.alpha.touched() {
+            refresh(pos)?;
+        }
+        refresh(pivot.leaving)?;
     }
     Ok(())
 }

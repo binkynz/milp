@@ -13,6 +13,7 @@ pub(super) struct DegreeList<K> {
     prev: IndexVec<K, u32>,
     next: IndexVec<K, u32>,
     cur_deg: IndexVec<K, u32>,
+    min_deg: usize,
 }
 
 impl<K: Key> Default for DegreeList<K> {
@@ -22,6 +23,7 @@ impl<K: Key> Default for DegreeList<K> {
             prev: IndexVec::new(),
             next: IndexVec::new(),
             cur_deg: IndexVec::new(),
+            min_deg: 1,
         }
     }
 }
@@ -37,6 +39,7 @@ impl<K: Key> DegreeList<K> {
         self.next.try_fill(dim, ABSENT)?;
         self.cur_deg.clear();
         self.cur_deg.try_fill(dim, 0)?;
+        self.min_deg = self.head.len();
         Ok(())
     }
 
@@ -105,6 +108,9 @@ impl<K: Key> DegreeList<K> {
         if let Some(slot) = self.cur_deg.get_mut(key) {
             *slot = deg_u32;
         }
+        if deg < self.min_deg {
+            self.min_deg = deg;
+        }
     }
 
     /// Head key of degree bucket `deg`, if non-empty.
@@ -123,12 +129,16 @@ impl<K: Key> DegreeList<K> {
 
     /// Smallest non-empty degree `>= 1`, or `key_cap` when all buckets are empty.
     #[must_use]
-    pub(super) fn min_live_deg(&self) -> usize {
-        for (deg, &head_raw) in self.head.iter().enumerate().skip(1) {
+    pub(super) fn min_live_deg(&mut self) -> usize {
+        let mut deg = self.min_deg.max(1);
+        while let Some(&head_raw) = self.head.get(deg) {
             if head_raw != ABSENT {
+                self.min_deg = deg;
                 return deg;
             }
+            deg = deg.saturating_add(1);
         }
+        self.min_deg = self.head.len();
         self.next.len()
     }
 

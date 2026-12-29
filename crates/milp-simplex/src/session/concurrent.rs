@@ -1,8 +1,8 @@
 //! Deterministic multi-worker LP race over [`milp_core::exec::Execution`] and
 //! [`Session::fork`], sharing immutable `Arc<SharedLpCore>` with zero matrix cloning.
 //!
-//! Roster: `W >= 3` executes `(Dual, Primal, Barrier)`; `W == 2` executes `(Dual, Barrier)` on
-//! large/wide or large/dense structural profiles and `(Dual, Primal)` otherwise.
+//! Roster: `W >= 3` executes `(Dual, Primal, Barrier)`; `W == 2` always executes
+//! `(Dual, Barrier)` so both simplex and interior-point methods race deterministically.
 //! Workers share an `Arc<AtomicU64>` ceiling lowered by every certified terminal outcome. After
 //! the synchronous epoch drains, terminal events (`Certified | Invariant`) are ordered strictly by
 //! `(finish_work, kind_rank, WorkerId)` (with `Error::Invariant` ranking ahead of certified
@@ -20,7 +20,7 @@ use milp_core::clock::{
 use milp_core::coord::WorkerId;
 use milp_core::exec::{Execution, WorkerCount};
 
-use super::dispatch::{EngineChoice, LpProfile, SimplexEngine};
+use super::dispatch::{EngineChoice, SimplexEngine};
 use super::warm::WarmEngine;
 use super::{LpOutcome, Session};
 use crate::types::{ChildLimits, Error, RunControl, Stage, StopKind, Tallies};
@@ -40,9 +40,9 @@ pub(super) struct WorkerReport {
     pub(super) warm: Option<WarmEngine>,
 }
 
-/// Returns the deterministic, profile-aware concurrent engine roster for `workers`.
+/// Returns the deterministic concurrent engine roster for `workers`.
 #[must_use]
-pub(super) fn worker_roster(workers: WorkerCount, profile: LpProfile) -> Vec<EngineChoice> {
+pub(super) fn worker_roster(workers: WorkerCount) -> Vec<EngineChoice> {
     if workers.get() >= 3 {
         vec![
             EngineChoice::Dual,
@@ -50,11 +50,7 @@ pub(super) fn worker_roster(workers: WorkerCount, profile: LpProfile) -> Vec<Eng
             EngineChoice::Barrier,
         ]
     } else if workers.get() >= 2 {
-        if profile.prefers_barrier_pair() {
-            vec![EngineChoice::Dual, EngineChoice::Barrier]
-        } else {
-            vec![EngineChoice::Dual, EngineChoice::Primal]
-        }
+        vec![EngineChoice::Dual, EngineChoice::Barrier]
     } else {
         vec![EngineChoice::Dual]
     }
@@ -72,7 +68,7 @@ pub(super) fn solve_concurrent(
     if let Some(stop) = control.check_stop() {
         return Ok(LpOutcome::stopped(stop, None, None));
     }
-    let roster = worker_roster(exec.workers(), session.profile());
+    let roster = worker_roster(exec.workers());
     if roster.len() <= 1 {
         let Some(&choice) = roster.first() else {
             return Err(Error::DimensionMismatch);

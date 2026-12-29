@@ -4,10 +4,9 @@ use milp_core::exec::WorkerCount;
 
 use crate::types::{EngineKind, Policy, SolveStrategy};
 
-/// Problem-size threshold enabling automatic concurrent dispatch (`W == 2` races
-/// `(Dual, Barrier)` when [`LpProfile::prefers_barrier_pair`] holds and `(Dual, Primal)`
-/// otherwise; `W >= 3` races `(Dual, Primal, Barrier)`).
-pub(super) const AUTO_CONCURRENT_DIM: usize = 3_000;
+/// Continuous matrix-work threshold (`nnz + rows + cols`) enabling automatic concurrent dispatch:
+/// `W == 2` always pairs `(Dual, Barrier)` and `W >= 3` runs `(Dual, Primal, Barrier)`.
+pub(super) const AUTO_CONCURRENT_WORK: usize = 16_384;
 
 /// Simplex engine variant scheduled by the session dispatcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,12 +66,10 @@ pub(super) struct LpProfile {
 }
 
 impl LpProfile {
-    /// Returns `true` when a two-worker concurrent race should pair `(Dual, Barrier)` rather than
-    /// `(Dual, Primal)` based purely on structural matrix dimensions and density.
+    /// Combined matrix work measure (`nnz + rows + cols`) avoiding single-axis dimension cliffs.
     #[must_use]
-    pub(super) const fn prefers_barrier_pair(self) -> bool {
-        (self.cols >= self.rows.saturating_mul(4) && self.nnz >= 100_000)
-            || (self.nnz >= 250_000 && self.rows >= 2_000)
+    pub(super) const fn matrix_work(self) -> usize {
+        self.nnz.saturating_add(self.rows).saturating_add(self.cols)
     }
 }
 
@@ -97,15 +94,10 @@ pub(super) const fn plan(profile: LpProfile, policy: &Policy, workers: WorkerCou
         return SolvePlan::Barrier;
     }
 
-    let max_dim = if profile.rows >= profile.cols {
-        profile.rows
-    } else {
-        profile.cols
-    };
     if workers.get() >= 2
         && !profile.has_cuts
         && matches!(policy.strategy(), SolveStrategy::Auto)
-        && max_dim >= AUTO_CONCURRENT_DIM
+        && profile.matrix_work() >= AUTO_CONCURRENT_WORK
     {
         return SolvePlan::Concurrent;
     }

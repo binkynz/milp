@@ -36,7 +36,10 @@ impl PresolvePass for DualFix {
             if !state.is_col_active(col) || state.col_degree(col)? == 0 {
                 continue;
             }
-            let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
+            let _ = control.record(
+                CounterFamily::Propagation,
+                Ops::new(usize_to_u64(state.col_degree(col)?.max(1))),
+            );
             let c = state.min_obj(col)?.get();
             let iv = state.var_bounds(col)?;
             let entries = state.active_col_entries(col)?;

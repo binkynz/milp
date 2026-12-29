@@ -6,6 +6,7 @@ use milp_core::sparse::Scattered;
 use milp_core::units::{Peak, PositiveFiniteF64};
 use milp_core::util::f64_max;
 
+use super::weights_init::DseSwitch;
 use crate::types::{Col, Error, LpRow, Position, PricingMode, Stage};
 
 /// Devex peak growth ratio triggering a reference-framework reset.
@@ -61,6 +62,7 @@ pub struct EdgeWeightEngine<K: Key> {
     pub(super) floor: f64,
     pub(super) initialized: bool,
     pub(super) col_cap: u32,
+    pub(super) dse_switch: DseSwitch,
 }
 
 /// Pivot parameters supplied to [`EdgeWeightEngine`] update kernels.
@@ -102,12 +104,27 @@ impl<K: Key> EdgeWeightEngine<K> {
             floor: floor.get(),
             initialized: false,
             col_cap: col_count,
+            dse_switch: DseSwitch::default(),
         })
     }
 
     /// Marks weights uninitialized so the next simplex call recomputes them for a fresh basis.
     pub(crate) const fn invalidate(&mut self) {
         self.initialized = false;
+        self.dse_switch.reset();
+    }
+
+    /// Returns `true` when dual steepest-edge has switched into approx mode for this window.
+    #[must_use]
+    pub(super) const fn is_approx_dse(&self) -> bool {
+        self.dse_switch.is_approx()
+    }
+
+    /// Records `DetClock` work deltas for one dual iteration's 3-window DSE <-> approx switch.
+    pub(super) fn record_dse_work(&mut self, tau_work: u64, btran_work: u64, iter_work: u64) {
+        if matches!(self.state, WeightState::SteepestEdge { .. }) {
+            self.dse_switch.record_iter(tau_work, btran_work, iter_work);
+        }
     }
 
     /// Returns `true` when weights have never been initialized or dimensions changed.
@@ -305,7 +322,8 @@ impl<K: Key> EdgeWeightEngine<K> {
 }
 
 impl EdgeWeightEngine<Position> {
-    /// Updates dual weights after a pivot at `pivot.leaving` using `alpha` and `tau = B^{-1} rho`.
+    /// Updates dual weights after a pivot at `pivot.leaving` using `alpha` and `tau = B^{-1} rho`
+    /// (or exact `||rho||^2` Devex-style off-diagonal update when in approx DSE mode).
     pub(super) fn update_dual(
         &mut self,
         pivot: WeightPivot<Position>,
@@ -313,6 +331,7 @@ impl EdgeWeightEngine<Position> {
         rho: &Scattered<LpRow, f64>,
         tau: &Scattered<Position, f64>,
     ) -> Result<WeightOutcome, Error> {
+        let is_approx = self.dse_switch.is_approx();
         match &self.state {
             WeightState::Dantzig => Ok(WeightOutcome::Ok),
             WeightState::SteepestEdge { .. } => {
@@ -320,6 +339,14 @@ impl EdgeWeightEngine<Position> {
                 for &row in rho.touched() {
                     let val = rho.get(row).ok_or(Error::DimensionMismatch)?;
                     pivot_norm_sq += val * val;
+                }
+                if is_approx {
+                    return self.update_approx_dse(
+                        pivot.leaving,
+                        pivot.pivot_alpha,
+                        pivot_norm_sq,
+                        alpha,
+                    );
                 }
                 let floor = self.floor;
                 self.update_steepest_on(
@@ -338,6 +365,66 @@ impl EdgeWeightEngine<Position> {
                 self.update_devex_on(pivot.leaving, pivot.pivot_alpha, ref_norm_sq, alpha, |p| p)
             }
         }
+    }
+
+    fn update_approx_dse(
+        &mut self,
+        leaving: Position,
+        alpha_p: f64,
+        pivot_norm_sq: f64,
+        alpha: &Scattered<Position, f64>,
+    ) -> Result<WeightOutcome, Error> {
+        let WeightState::SteepestEdge { weights } = &mut self.state else {
+            return Ok(WeightOutcome::Ok);
+        };
+        if !alpha_p.is_finite() || alpha_p == 0.0 {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Solve,
+            });
+        }
+        if !pivot_norm_sq.is_finite() || pivot_norm_sq.total_cmp(&0.0).is_le() {
+            return Ok(WeightOutcome::ResetRequired);
+        }
+        let inv_alpha = 1.0 / alpha_p;
+        let next_leaving = pivot_norm_sq * inv_alpha * inv_alpha;
+        if !inv_alpha.is_finite() || !next_leaving.is_finite() {
+            return Ok(WeightOutcome::ResetRequired);
+        }
+        let mut outcome = WeightOutcome::Ok;
+        let mut largest = Peak::ZERO;
+        for &pos in alpha.touched() {
+            if pos == leaving {
+                continue;
+            }
+            let alpha_i = alpha.get(pos).ok_or(Error::DimensionMismatch)?;
+            if alpha_i == 0.0 {
+                continue;
+            }
+            let ratio = alpha_i * inv_alpha;
+            let estimate = ratio * ratio * pivot_norm_sq;
+            if !estimate.is_finite() {
+                outcome = WeightOutcome::ResetRequired;
+                continue;
+            }
+            let slot = weights.get_mut(pos).ok_or(Error::DimensionMismatch)?;
+            if estimate.total_cmp(slot).is_gt() {
+                let next = clamp_weight(estimate, self.floor);
+                *slot = next;
+                largest.raise(next);
+            }
+        }
+        let next_w = clamp_weight(next_leaving, self.floor);
+        *weights.get_mut(leaving).ok_or(Error::DimensionMismatch)? = next_w;
+        largest.raise(next_w);
+        if self
+            .dse_switch
+            .note_approx_update(DEFAULT_DEVEX_RESET_PERIOD)
+            || largest.get().total_cmp(&DEVEX_GROWTH_LIMIT).is_gt()
+        {
+            self.dse_switch.clear_approx_updates();
+            outcome = WeightOutcome::ResetRequired;
+        }
+        Ok(outcome)
     }
 }
 

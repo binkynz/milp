@@ -8,7 +8,7 @@ use milp_core::index::{BitSet, Key};
 
 use super::partition::Status;
 use crate::lp::ScaledRange;
-use crate::types::LpCol;
+use crate::types::{LpCol, LpRow};
 
 pub(super) const DIAG_RATIO: f64 = 1e-3;
 pub(super) const MIN_PIVOT_ABS: f64 = 1e-12;
@@ -173,6 +173,83 @@ pub(super) fn nonbasic_status(range: ScaledRange, min_cost: f64, mode: CrashMode
             }
         },
     }
+}
+
+/// Active row/column mask and remaining nonzero degree counts during crash construction.
+pub(super) struct ActiveSubmatrix {
+    pub(super) rows: BitSet<LpRow>,
+    pub(super) cols: BitSet<LpCol>,
+    pub(super) row_deg: milp_core::index::IndexVec<LpRow, u32>,
+    pub(super) col_deg: milp_core::index::IndexVec<LpCol, u32>,
+}
+
+pub(super) fn meter_crash(
+    control: &mut Option<&mut crate::types::RunControl<'_>>,
+    ops: u64,
+) -> Result<(), crate::types::Error> {
+    if let Some(ctrl) = control.as_deref_mut() {
+        ctrl.charge_ops_or_stop(
+            milp_core::clock::CounterFamily::Setup,
+            milp_core::clock::Ops::new(ops.div_ceil(32).max(1)),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn seed_singletons(
+    row_count_u32: u32,
+    var_count_u32: u32,
+    row_class: &milp_core::index::IndexVec<LpRow, LineClass>,
+    col_class: &milp_core::index::IndexVec<LpCol, LineClass>,
+    active: &ActiveSubmatrix,
+) -> (SingletonQueues<LpRow>, SingletonQueues<LpCol>) {
+    let mut row_q = SingletonQueues::new(row_count_u32);
+    for (row, &deg) in active.row_deg.iter() {
+        if deg == 1
+            && let Some(&class) = row_class.get(row)
+            && !class.is_excluded()
+        {
+            row_q.push(class.priority(), row);
+        }
+    }
+    let mut col_q = SingletonQueues::new(var_count_u32);
+    for (col, &deg) in active.col_deg.iter() {
+        if deg == 1
+            && active.cols.contains(col)
+            && let Some(&class) = col_class.get(col)
+        {
+            col_q.push(class.priority(), col);
+        }
+    }
+    (row_q, col_q)
+}
+
+pub(super) fn unique_active_row(
+    lp: &crate::lp::ScaledLp,
+    col: LpCol,
+    active: &ActiveSubmatrix,
+) -> Result<Option<(LpRow, f64)>, crate::types::Error> {
+    let (rows, vals) = lp.col(col).ok_or(crate::types::Error::DimensionMismatch)?;
+    for (&row, &val) in rows.iter().zip(vals) {
+        if is_nonzero(val) && active.rows.contains(row) {
+            return Ok(Some((row, val.abs())));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn unique_active_col(
+    lp: &crate::lp::ScaledLp,
+    row: LpRow,
+    active: &ActiveSubmatrix,
+) -> Result<Option<(LpCol, f64)>, crate::types::Error> {
+    let (cols, vals) = lp.row(row).ok_or(crate::types::Error::DimensionMismatch)?;
+    for (&col, &val) in cols.iter().zip(vals) {
+        if is_nonzero(val) && active.cols.contains(col) {
+            return Ok(Some((col, val.abs())));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn is_nonzero(val: f64) -> bool {

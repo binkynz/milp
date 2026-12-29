@@ -4,10 +4,10 @@
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::sparse::Lines;
 use milp_core::units::Peak;
-use milp_core::util::{f64_min, u32_to_usize};
+use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
-use super::active::LoadScratch;
-use super::{LowerFactor, PermPair, UpperCore};
+use super::active::{LoadScratch, SchurLimits};
+use super::{LowerFactor, LuWork, PermPair, UpperCore};
 use crate::basis::peer::PeerMatrix;
 use crate::types::{Error, LpRow, Position, Stage};
 
@@ -279,4 +279,61 @@ pub(in crate::basis) fn build_upper_core(
         order,
         rank,
     })
+}
+
+pub(super) fn run_sparse_pivot(
+    work: &mut LuWork,
+    piv_row: LpRow,
+    piv_col: Position,
+    piv_val: f64,
+    limits: SchurLimits,
+    ops: &mut u64,
+) -> Result<(), Error> {
+    work.active.take_pivot_row(
+        piv_row,
+        piv_col,
+        &mut work.row_buf,
+        &mut work.load.touched_cols,
+    )?;
+    work.active.take_pivot_col(
+        piv_row,
+        piv_col,
+        &mut work.col_buf,
+        &mut work.load.touched_rows,
+    )?;
+    let inv_piv = 1.0 / piv_val;
+    if !inv_piv.is_finite() {
+        return Err(Error::NumericalFailure {
+            stage: Stage::Factorization,
+        });
+    }
+    let row_scale = work
+        .row_buf
+        .iter()
+        .fold(1.0_f64, |acc, &(_, v)| f64_max(acc, v.abs()));
+    work.emit_lower.clear();
+    let row_len = usize_to_u64(work.row_buf.len());
+    let row_flops = row_len.saturating_mul(2);
+    for &(row, a_ik) in &work.col_buf {
+        let mult = a_ik * inv_piv;
+        if !mult.is_finite() {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Factorization,
+            });
+        }
+        if (mult.abs() * row_scale).total_cmp(&limits.zero_tol).is_le() {
+            continue;
+        }
+        work.emit_lower.push((row, mult));
+        if !work.row_buf.is_empty() {
+            work.active
+                .apply_schur_update(row, mult, &work.row_buf, limits)?;
+            *ops = ops.saturating_add(row_flops);
+        }
+    }
+    work.raw_lower.push_line(&work.emit_lower)?;
+    work.raw_upper.push_line(&work.row_buf)?;
+    work.active
+        .update_degrees(&work.load.touched_rows, &work.load.touched_cols);
+    work.active.flush_dirty_col_max()
 }

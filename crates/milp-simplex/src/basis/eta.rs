@@ -5,39 +5,71 @@ use milp_core::index::IndexVec;
 use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize};
 
-pub(super) use super::eta_arena::{EtaArena, RowEta};
+pub(super) use super::eta_arena::{CachedSpike, EtaArena, RowEta};
 use super::lu::{Factorization, ORDER_TOMBSTONE};
 use super::solve::{self, SolveScratch};
 use super::solve_sweep::EtaElimScratch;
 use crate::types::{Error, LpRow, Position, Stage};
 
-struct SpikeView<'a> {
-    marks: &'a Scattered<Position, f64>,
-    work: &'a IndexVec<Position, f64>,
-    is_sparse: bool,
+enum SpikeSrc<'a> {
+    Live {
+        marks: &'a Scattered<Position, f64>,
+        work: &'a IndexVec<Position, f64>,
+        is_sparse: bool,
+    },
+    Cached(&'a CachedSpike),
 }
 
+struct SpikeView<'a>(SpikeSrc<'a>);
+
 impl SpikeView<'_> {
+    fn is_sparse(&self) -> bool {
+        match self.0 {
+            SpikeSrc::Live { is_sparse, .. } => is_sparse,
+            SpikeSrc::Cached(c) => c.is_sparse(),
+        }
+    }
+
+    fn work(&self) -> &IndexVec<Position, f64> {
+        match self.0 {
+            SpikeSrc::Live { work, .. } => work,
+            SpikeSrc::Cached(c) => c.work(),
+        }
+    }
+
+    fn touched(&self) -> &[Position] {
+        match self.0 {
+            SpikeSrc::Live { marks, .. } => marks.touched(),
+            SpikeSrc::Cached(c) => c.touched(),
+        }
+    }
+
     fn get(&self, slot: Position) -> Result<f64, Error> {
-        if !self.is_sparse || self.marks.is_marked(slot) {
-            self.work.get(slot).copied().ok_or(Error::DimensionMismatch)
-        } else {
-            Ok(0.0)
+        match self.0 {
+            SpikeSrc::Live {
+                marks,
+                work,
+                is_sparse,
+            } => {
+                if !is_sparse || marks.is_marked(slot) {
+                    work.get(slot).copied().ok_or(Error::DimensionMismatch)
+                } else {
+                    Ok(0.0)
+                }
+            }
+            SpikeSrc::Cached(c) => c.get(slot),
         }
     }
 
     fn validate_off_diag(&self, skip: Position) -> Result<f64, Error> {
         let mut max_mag = 0.0_f64;
-        if self.is_sparse {
-            for &slot in self.marks.touched() {
+        if self.is_sparse() {
+            let work = self.work();
+            for &slot in self.touched() {
                 if slot == skip {
                     continue;
                 }
-                let val = self
-                    .work
-                    .get(slot)
-                    .copied()
-                    .ok_or(Error::DimensionMismatch)?;
+                let val = work.get(slot).copied().ok_or(Error::DimensionMismatch)?;
                 if !val.is_finite() {
                     return Err(Error::NumericalFailure {
                         stage: Stage::Factorization,
@@ -46,7 +78,7 @@ impl SpikeView<'_> {
                 max_mag = f64_max(max_mag, val.abs());
             }
         } else {
-            for (slot, &val) in self.work.iter() {
+            for (slot, &val) in self.work().iter() {
                 if slot == skip {
                     continue;
                 }
@@ -67,22 +99,19 @@ impl SpikeView<'_> {
         zero_tol: f64,
         mut f: impl FnMut(Position, f64) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        if self.is_sparse {
-            for &slot in self.marks.touched() {
+        if self.is_sparse() {
+            let work = self.work();
+            for &slot in self.touched() {
                 if slot == skip {
                     continue;
                 }
-                let val = self
-                    .work
-                    .get(slot)
-                    .copied()
-                    .ok_or(Error::DimensionMismatch)?;
+                let val = work.get(slot).copied().ok_or(Error::DimensionMismatch)?;
                 if val.abs().total_cmp(&zero_tol).is_gt() {
                     f(slot, val)?;
                 }
             }
         } else {
-            for (slot, &val) in self.work.iter() {
+            for (slot, &val) in self.work().iter() {
                 if slot != skip && val.abs().total_cmp(&zero_tol).is_gt() {
                     f(slot, val)?;
                 }
@@ -90,6 +119,24 @@ impl SpikeView<'_> {
         }
         Ok(())
     }
+}
+
+/// Performs an O(1) monotonic-rank Forrest-Tomlin update using a cached post-`L`/eta spike
+/// vector captured during `ftran_for_pivot`, skipping duplicate extraction and solves.
+pub(super) fn push_update_cached(
+    factor: &mut Factorization,
+    leaving: Position,
+    cached: &CachedSpike,
+    pivot_tol: f64,
+    zero_tol: f64,
+    eta_elim: &mut EtaElimScratch,
+) -> Result<(), Error> {
+    let dim = factor.dim();
+    if leaving.index() >= dim || cached.work().len() != dim {
+        return Err(Error::DimensionMismatch);
+    }
+    let view = SpikeView(SpikeSrc::Cached(cached));
+    apply_transformed_update(factor, leaving, &view, pivot_tol, zero_tol, eta_elim)
 }
 
 /// Performs an O(1) monotonic-rank Forrest-Tomlin update replacing basis column `leaving` with
@@ -114,11 +161,11 @@ pub(super) fn push_update(
         &mut scratch.work,
         &mut scratch.dfs,
     )?;
-    let view = SpikeView {
+    let view = SpikeView(SpikeSrc::Live {
         marks: &scratch.marks_pos,
         work: &scratch.work,
         is_sparse,
-    };
+    });
     let res = apply_transformed_update(
         factor,
         leaving,

@@ -1,9 +1,10 @@
 //! Primal simplex pricing scan, reduced-cost refinement, Phase-I violation cost helpers, and
 //! sparse unbounded recession-ray hint extraction.
 
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::BoundSide;
 use milp_core::index::{BitSet, IndexVec};
-use milp_core::util::{f64_max, f64_min};
+use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use super::phase::PrimalPhase;
 use crate::lp::ScaledLp;
@@ -13,9 +14,15 @@ use crate::simplex::ratio::PrimalBreakpoint;
 use crate::simplex::schedule::PricingRule;
 use crate::simplex::weights::EdgeWeightEngine;
 use crate::simplex::{EngineState, SimplexWorkspace};
-use crate::types::{Col, ColumnKind, Error, LpCol, Policy, Position, Stage, classify_col};
+use crate::types::{
+    Col, ColumnKind, Error, LpCol, Policy, Position, RunControl, Stage, classify_col,
+};
 
 const HARRIS_SLACK_FRACTION: f64 = 0.5;
+/// Minimum extended column count activating deterministic partial-pricing blocks.
+const PARTIAL_PRICING_MIN_COLS: usize = 1024;
+/// Minimum number of improving candidates collected in one partial-pricing block before stopping.
+const PARTIAL_SHORTLIST_MIN: usize = 8;
 
 /// Selected entering nonbasic column for primal simplex.
 #[derive(Clone, Copy, Debug)]
@@ -50,12 +57,15 @@ pub(in crate::simplex) struct PrimalPricingCtx<'a> {
     pub(in crate::simplex) rule: PricingRule,
 }
 
-/// Scans nonbasic columns (skipping `rejected`) for the best entering column under
-/// `weights` (or smallest-index Bland rule when `rule` is [`PricingRule::Bland`]).
+/// Selects an entering nonbasic column using deterministic partial-pricing blocks for large
+/// column counts (falling back across all remaining blocks before declaring optimality) and
+/// metering scanned columns through `control`.
 pub(in crate::simplex) fn select_entering(
     ctx: PrimalPricingCtx<'_>,
     state: &EngineState,
     weights: &EdgeWeightEngine<Col>,
+    cursor: &mut usize,
+    control: &mut RunControl<'_>,
 ) -> Result<Option<EnteringCol>, Error> {
     let PrimalPricingCtx {
         lp,
@@ -66,11 +76,42 @@ pub(in crate::simplex) fn select_entering(
     } = ctx;
     let is_phase1 = phase.is_phase_one();
     let is_bland = rule == PricingRule::Bland;
+    let col_statuses = state.basis.partition().col_status().as_slice();
+    let col_count = col_statuses.len();
+    if col_count == 0 {
+        return Ok(None);
+    }
+    let use_partial = !is_bland && col_count > PARTIAL_PRICING_MIN_COLS;
+    let start = if use_partial { *cursor % col_count } else { 0 };
+    let block_len = if use_partial {
+        512_usize.max(col_count / 8)
+    } else {
+        col_count
+    };
     let mut best: Option<(EnteringCol, f64)> = None;
-    for (col, &status) in state.basis.partition().col_status().iter() {
-        if status.is_basic() || rejected.contains(col) {
+    let mut found_in_block = 0_usize;
+    let mut scanned = 0_usize;
+    let mut next_cursor = start;
+    for step in 0..col_count {
+        let idx = (start + step) % col_count;
+        if use_partial && step >= block_len && found_in_block >= PARTIAL_SHORTLIST_MIN {
+            break;
+        }
+        next_cursor = (idx + 1) % col_count;
+        let Some(&status) = col_statuses.get(idx) else {
+            continue;
+        };
+        if status.is_basic() {
             continue;
         }
+        let col = Col::new(crate::types::checked_u32(
+            idx,
+            milp_core::index::TableKind::Columns,
+        )?);
+        if rejected.contains(col) {
+            continue;
+        }
+        scanned = scanned.saturating_add(1);
         let rc = state
             .iterate
             .reduced_costs
@@ -91,6 +132,7 @@ pub(in crate::simplex) fn select_entering(
         let Some(sign) = status.entering_sign(rc, tol) else {
             continue;
         };
+        found_in_block = found_in_block.saturating_add(1);
         let score = if is_bland {
             0.0
         } else {
@@ -108,8 +150,15 @@ pub(in crate::simplex) fn select_entering(
         });
         if better {
             best = Some((cand, score));
+            if is_bland {
+                break;
+            }
         }
     }
+    if use_partial {
+        *cursor = next_cursor;
+    }
+    let _ = control.record(CounterFamily::Scan, Ops::new(usize_to_u64(scanned.max(1))));
     Ok(best.map(|(cand, _)| cand))
 }
 

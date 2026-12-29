@@ -1,22 +1,37 @@
-//! Mutable presolve workspace with soft-deleted CSC/CSR incidence lists, bounds, costs, and
-//! the reversible [`RecoveryOp`] log.
+//! Mutable presolve workspace with back-indexed CSC/CSR incidence lists (O(1) swap-remove),
+//! dirty worklists, bounds, costs, and the reversible [`RecoveryOp`] log.
 
 mod compact;
+mod mutate;
 
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
-use milp_core::index::{BitSet, IndexVec};
+use milp_core::index::{BitSet, IndexVec, Worklist};
+use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
-use super::PresolveTerminal;
 use super::activity::{RowActivity, RowBoundsCache, term_pair, wide_to_coeff};
-use super::basis_map::BasisMap;
 use super::ops::RecoveryOp;
-use super::postsolve::Postsolve;
 use crate::lp::Model;
-use crate::types::{BoundError, Coeff, Error, LpCol, LpRow};
+use crate::types::{Coeff, Error, LpCol, LpRow, RunControl};
 
-/// Mutable presolve state owning active masks, bounds, minimization-oriented costs, dynamic
-/// CSC/CSR incidence lists, incremental `RowBoundsCache`, and the reversible [`RecoveryOp`] log.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowEntry {
+    pub(super) col: LpCol,
+    pub(super) coeff: Coeff,
+    pub(super) col_pos: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ColEntry {
+    pub(super) row: LpRow,
+    pub(super) coeff: Coeff,
+    pub(super) row_pos: u32,
+}
+
+/// Mutable presolve state owning active masks, bounds, minimization-oriented costs, O(1)
+/// cross-linked CSC/CSR incidence lists, dirty worklists, incremental `RowBoundsCache`, and the
+/// reversible [`RecoveryOp`] log.
 #[derive(Clone, Debug)]
 pub struct PresolveState {
     sense: ObjSense,
@@ -26,16 +41,18 @@ pub struct PresolveState {
     active_cols: BitSet<LpCol>,
     active_row_count: usize,
     active_col_count: usize,
-    row_deg: IndexVec<LpRow, u32>,
-    col_deg: IndexVec<LpCol, u32>,
+    active_nnz: usize,
     min_obj: IndexVec<LpCol, Coeff>,
     obj_offset: Wide,
     var_bounds: IndexVec<LpCol, Interval<Coeff>>,
     row_bounds: IndexVec<LpRow, Interval<Coeff>>,
-    by_row: IndexVec<LpRow, Vec<(LpCol, Coeff)>>,
-    by_col: IndexVec<LpCol, Vec<(LpRow, Coeff)>>,
+    by_row: IndexVec<LpRow, Vec<RowEntry>>,
+    by_col: IndexVec<LpCol, Vec<ColEntry>>,
+    dirty_rows: Worklist<LpRow>,
     cache: RowBoundsCache,
     ops: Vec<RecoveryOp>,
+    scratch_col: Vec<(LpRow, Coeff)>,
+    cursors: [usize; 3],
 }
 
 impl PresolveState {
@@ -43,43 +60,86 @@ impl PresolveState {
     /// # Errors
     /// Returns [`Error::Capacity`] or [`Error::DimensionMismatch`] on invalid model sizes.
     pub fn from_model(model: &Model) -> Result<Self, Error> {
+        Self::from_model_inner(model, None)
+    }
+
+    /// Metered variant of [`Self::from_model`] charging setup scans to `control`.
+    pub(super) fn from_model_metered(
+        model: &Model,
+        control: &mut RunControl<'_>,
+    ) -> Result<Self, Error> {
+        Self::from_model_inner(model, Some(control))
+    }
+
+    fn from_model_inner(
+        model: &Model,
+        control: Option<&mut RunControl<'_>>,
+    ) -> Result<Self, Error> {
         let (var_count, row_count) = (model.var_count(), model.row_count());
         let var_u32 = crate::types::checked_u32(var_count, milp_core::index::TableKind::Columns)?;
         let row_u32 = crate::types::checked_u32(row_count, milp_core::index::TableKind::Rows)?;
+        if let Some(ctrl) = control {
+            let init_ops = usize_to_u64(
+                var_count
+                    .saturating_add(row_count)
+                    .saturating_add(model.nnz()),
+            )
+            .max(1);
+            ctrl.charge_ops_or_stop(CounterFamily::Scan, Ops::new(init_ops))?;
+        }
         let mut active_cols = BitSet::new(var_u32);
         let mut active_rows = BitSet::new(row_u32);
         let mut min_obj = IndexVec::with_capacity(var_count);
         let mut var_bounds = IndexVec::with_capacity(var_count);
-        let mut by_col = IndexVec::with_capacity(var_count);
-        let mut col_deg = IndexVec::with_capacity(var_count);
+        let mut by_col: IndexVec<LpCol, Vec<ColEntry>> = IndexVec::with_capacity(var_count);
         for col in model.all_var_bounds().keys() {
             let _ = active_cols.insert(col);
             let obj = model.obj_coeff(col).ok_or(Error::DimensionMismatch)?;
             let _ = min_obj.push(orient_cost(model.sense(), obj))?;
             let _ = var_bounds.push(model.var_bounds(col).ok_or(Error::DimensionMismatch)?)?;
-            let (rows, coeffs) = model.col(col).ok_or(Error::DimensionMismatch)?;
-            let entries: Vec<_> = rows.iter().zip(coeffs).map(|(&r, &c)| (r, c)).collect();
-            let _ = col_deg.push(crate::types::checked_u32(
-                entries.len(),
-                milp_core::index::TableKind::Nonzeros,
-            )?)?;
-            let _ = by_col.push(entries)?;
+            let _ = by_col.push(Vec::new())?;
         }
+
         let mut row_bounds = IndexVec::with_capacity(row_count);
-        let mut by_row = IndexVec::with_capacity(row_count);
-        let mut row_deg = IndexVec::with_capacity(row_count);
+        let mut by_row: IndexVec<LpRow, Vec<RowEntry>> = IndexVec::with_capacity(row_count);
+        let mut dirty_rows = Worklist::new(row_u32);
         let mut cache = RowBoundsCache::new(row_count, row_u32)?;
+        let mut active_nnz = 0_usize;
         for row in model.all_row_bounds().keys() {
             let _ = active_rows.insert(row);
+            dirty_rows.push(row);
             let _ = row_bounds.push(model.row_bounds(row).ok_or(Error::DimensionMismatch)?)?;
+            let _ = by_row.push(Vec::new())?;
             let (cols, coeffs) = model.row(row).ok_or(Error::DimensionMismatch)?;
-            let entries: Vec<_> = cols.iter().zip(coeffs).map(|(&c, &v)| (c, v)).collect();
-            let _ = row_deg.push(crate::types::checked_u32(
-                entries.len(),
-                milp_core::index::TableKind::Nonzeros,
-            )?)?;
-            cache.reset_row(row, &entries, &active_cols, &var_bounds)?;
-            let _ = by_row.push(entries)?;
+            for (&col, &coeff) in cols.iter().zip(coeffs) {
+                if coeff.is_zero() {
+                    continue;
+                }
+                let row_vec = by_row.get_mut(row).ok_or(Error::DimensionMismatch)?;
+                let col_vec = by_col.get_mut(col).ok_or(Error::DimensionMismatch)?;
+                let row_pos = crate::types::checked_u32(
+                    row_vec.len(),
+                    milp_core::index::TableKind::Nonzeros,
+                )?;
+                let col_pos = crate::types::checked_u32(
+                    col_vec.len(),
+                    milp_core::index::TableKind::Nonzeros,
+                )?;
+                row_vec.push(RowEntry {
+                    col,
+                    coeff,
+                    col_pos,
+                });
+                col_vec.push(ColEntry {
+                    row,
+                    coeff,
+                    row_pos,
+                });
+                let bounds = *var_bounds.get(col).ok_or(Error::DimensionMismatch)?;
+                let (lo, hi) = term_pair(coeff, bounds);
+                cache.apply_term(row, lo, hi, true)?;
+                active_nnz = active_nnz.saturating_add(1);
+            }
         }
         Ok(Self {
             sense: model.sense(),
@@ -89,17 +149,28 @@ impl PresolveState {
             active_cols,
             active_row_count: row_count,
             active_col_count: var_count,
-            row_deg,
-            col_deg,
+            active_nnz,
             min_obj,
             obj_offset: Wide::from_i64(model.min_obj_offset().get()),
             var_bounds,
             row_bounds,
             by_row,
             by_col,
+            dirty_rows,
             cache,
             ops: Vec::new(),
+            scratch_col: Vec::new(),
+            cursors: [0; 3],
         })
+    }
+
+    pub(super) fn pass_cursor(&self, slot: usize) -> usize {
+        self.cursors.get(slot).copied().unwrap_or(0)
+    }
+    pub(super) fn set_pass_cursor(&mut self, slot: usize, next: usize) {
+        if let Some(c) = self.cursors.get_mut(slot) {
+            *c = next;
+        }
     }
 
     pub(super) const fn orig_var_count(&self) -> usize {
@@ -111,6 +182,12 @@ impl PresolveState {
     pub(super) const fn active_row_count(&self) -> usize {
         self.active_row_count
     }
+    pub(super) const fn active_col_count(&self) -> usize {
+        self.active_col_count
+    }
+    pub(super) const fn active_nnz(&self) -> usize {
+        self.active_nnz
+    }
     pub(super) fn is_row_active(&self, row: LpRow) -> bool {
         self.active_rows.contains(row)
     }
@@ -118,15 +195,15 @@ impl PresolveState {
         self.active_cols.contains(col)
     }
     pub(super) fn row_degree(&self, row: LpRow) -> Result<usize, Error> {
-        self.row_deg
+        self.by_row
             .get(row)
-            .map(|&d| milp_core::util::u32_to_usize(d))
+            .map(Vec::len)
             .ok_or(Error::DimensionMismatch)
     }
     pub(super) fn col_degree(&self, col: LpCol) -> Result<usize, Error> {
-        self.col_deg
+        self.by_col
             .get(col)
-            .map(|&d| milp_core::util::u32_to_usize(d))
+            .map(Vec::len)
             .ok_or(Error::DimensionMismatch)
     }
     pub(super) fn var_bounds(&self, col: LpCol) -> Result<Interval<Coeff>, Error> {
@@ -161,8 +238,33 @@ impl PresolveState {
     pub(super) fn record_op(&mut self, op: RecoveryOp) {
         self.ops.push(op);
     }
+    pub(super) fn mark_row_dirty(&mut self, row: LpRow) {
+        if self.active_rows.contains(row) {
+            self.dirty_rows.push(row);
+        }
+    }
+    pub(super) fn drain_dirty_rows(&mut self, out: &mut Vec<LpRow>) {
+        out.clear();
+        while let Some(row) = self.dirty_rows.pop() {
+            if self.active_rows.contains(row) {
+                out.push(row);
+            }
+        }
+    }
     pub(super) fn set_min_obj(&mut self, col: LpCol, next: Coeff) -> Result<(), Error> {
         *self.min_obj.get_mut(col).ok_or(Error::DimensionMismatch)? = next;
+        Ok(())
+    }
+    pub(super) fn set_row_bounds(
+        &mut self,
+        row: LpRow,
+        next: Interval<Coeff>,
+    ) -> Result<(), Error> {
+        *self
+            .row_bounds
+            .get_mut(row)
+            .ok_or(Error::DimensionMismatch)? = next;
+        self.mark_row_dirty(row);
         Ok(())
     }
     pub(super) fn add_obj_offset(&mut self, delta: Wide) -> bool {
@@ -179,26 +281,44 @@ impl PresolveState {
         }
     }
 
+    pub(super) fn fill_row_entries(
+        &self,
+        row: LpRow,
+        out: &mut Vec<(LpCol, Coeff)>,
+    ) -> Result<(), Error> {
+        out.clear();
+        let entries = self.by_row.get(row).ok_or(Error::DimensionMismatch)?;
+        out.reserve(entries.len());
+        for e in entries {
+            out.push((e.col, e.coeff));
+        }
+        Ok(())
+    }
+
+    pub(super) fn fill_col_entries(
+        &self,
+        col: LpCol,
+        out: &mut Vec<(LpRow, Coeff)>,
+    ) -> Result<(), Error> {
+        out.clear();
+        let entries = self.by_col.get(col).ok_or(Error::DimensionMismatch)?;
+        out.reserve(entries.len());
+        for e in entries {
+            out.push((e.row, e.coeff));
+        }
+        Ok(())
+    }
+
     pub(super) fn active_row_entries(&self, row: LpRow) -> Result<Vec<(LpCol, Coeff)>, Error> {
-        Ok(self
-            .by_row
-            .get(row)
-            .ok_or(Error::DimensionMismatch)?
-            .iter()
-            .copied()
-            .filter(|&(c, v)| self.active_cols.contains(c) && !v.is_zero())
-            .collect())
+        let mut out = Vec::new();
+        self.fill_row_entries(row, &mut out)?;
+        Ok(out)
     }
 
     pub(super) fn active_col_entries(&self, col: LpCol) -> Result<Vec<(LpRow, Coeff)>, Error> {
-        Ok(self
-            .by_col
-            .get(col)
-            .ok_or(Error::DimensionMismatch)?
-            .iter()
-            .copied()
-            .filter(|&(r, v)| self.active_rows.contains(r) && !v.is_zero())
-            .collect())
+        let mut out = Vec::new();
+        self.fill_col_entries(col, &mut out)?;
+        Ok(out)
     }
 
     pub(super) fn set_var_bounds(
@@ -211,12 +331,21 @@ impl PresolveState {
             return Ok(());
         }
         if self.active_cols.contains(col) {
-            for (row, coeff) in self.active_col_entries(col)? {
+            let mut rows = std::mem::take(&mut self.scratch_col);
+            rows.clear();
+            if let Some(entries) = self.by_col.get(col) {
+                for e in entries {
+                    rows.push((e.row, e.coeff));
+                }
+            }
+            for &(row, coeff) in &rows {
                 let (old_lo, old_hi) = term_pair(coeff, old);
                 let (new_lo, new_hi) = term_pair(coeff, next);
                 self.cache.apply_term(row, old_lo, old_hi, false)?;
                 self.cache.apply_term(row, new_lo, new_hi, true)?;
+                self.mark_row_dirty(row);
             }
+            self.scratch_col = rows;
         }
         *self
             .var_bounds
@@ -254,209 +383,6 @@ impl PresolveState {
                 ))
             }
         }
-    }
-
-    pub(super) fn deactivate_row(&mut self, row: LpRow) -> Result<(), Error> {
-        if !self.active_rows.remove(row) {
-            return Ok(());
-        }
-        self.active_row_count = self.active_row_count.saturating_sub(1);
-        let cols: Vec<LpCol> = self
-            .by_row
-            .get(row)
-            .ok_or(Error::DimensionMismatch)?
-            .iter()
-            .filter(|&&(c, v)| self.active_cols.contains(c) && !v.is_zero())
-            .map(|&(c, _)| c)
-            .collect();
-        for col in cols {
-            let deg = self.col_deg.get_mut(col).ok_or(Error::DimensionMismatch)?;
-            *deg = deg.saturating_sub(1);
-        }
-        *self.row_deg.get_mut(row).ok_or(Error::DimensionMismatch)? = 0;
-        Ok(())
-    }
-
-    pub(super) fn deactivate_col(&mut self, col: LpCol) -> Result<(), Error> {
-        if !self.active_cols.remove(col) {
-            return Ok(());
-        }
-        self.active_col_count = self.active_col_count.saturating_sub(1);
-        let bounds = self.var_bounds(col)?;
-        let rows: Vec<_> = self
-            .by_col
-            .get(col)
-            .ok_or(Error::DimensionMismatch)?
-            .iter()
-            .copied()
-            .filter(|&(r, v)| self.active_rows.contains(r) && !v.is_zero())
-            .collect();
-        for (row, coeff) in rows {
-            let (lo, hi) = term_pair(coeff, bounds);
-            self.cache.apply_term(row, lo, hi, false)?;
-            let deg = self.row_deg.get_mut(row).ok_or(Error::DimensionMismatch)?;
-            *deg = deg.saturating_sub(1);
-        }
-        *self.col_deg.get_mut(col).ok_or(Error::DimensionMismatch)? = 0;
-        Ok(())
-    }
-
-    pub(super) fn can_shift_row(
-        &self,
-        row: LpRow,
-        shift: i128,
-    ) -> Result<Option<Interval<Coeff>>, Error> {
-        let iv = self.row_bounds(row)?;
-        let shift_end = |ep: Endpoint<Coeff>| match ep {
-            Endpoint::Unbounded => Some(Endpoint::Unbounded),
-            Endpoint::Finite(v) => i128::from(v.get())
-                .checked_sub(shift)
-                .and_then(|n| i64::try_from(n).ok())
-                .and_then(Coeff::from_non_min)
-                .map(Endpoint::Finite),
-        };
-        let (Some(lo), Some(hi)) = (shift_end(*iv.lower()), shift_end(*iv.upper())) else {
-            return Ok(None);
-        };
-        Ok(Interval::new(lo, hi).ok())
-    }
-
-    pub(super) fn try_fix_col(&mut self, col: LpCol, value: Coeff) -> Result<bool, Error> {
-        if !self.active_cols.contains(col) {
-            return Ok(false);
-        }
-        let entries = self.active_col_entries(col)?;
-        let mut new_bounds = Vec::with_capacity(entries.len());
-        for &(row, coeff) in &entries {
-            let shift = i128::from(coeff.get()) * i128::from(value.get());
-            let Some(shifted) = self.can_shift_row(row, shift)? else {
-                return Ok(false);
-            };
-            new_bounds.push((row, shifted));
-        }
-        let min_obj_val = self.min_obj(col)?;
-        let obj_shift = Wide::from_i128(i128::from(min_obj_val.get()) * i128::from(value.get()));
-        if !self.add_obj_offset(obj_shift) {
-            return Ok(false);
-        }
-        for (row, shifted) in new_bounds {
-            *self
-                .row_bounds
-                .get_mut(row)
-                .ok_or(Error::DimensionMismatch)? = shifted;
-        }
-        self.deactivate_col(col)?;
-        let fixed = Interval::new(Endpoint::Finite(value), Endpoint::Finite(value))
-            .map_err(|_| Error::InvalidBound(BoundError::Inverted))?;
-        *self
-            .var_bounds
-            .get_mut(col)
-            .ok_or(Error::DimensionMismatch)? = fixed;
-        self.ops.push(RecoveryOp::FixCol {
-            col,
-            value,
-            min_obj: min_obj_val,
-            col_entries: entries,
-        });
-        Ok(true)
-    }
-
-    pub(super) fn replace_row(
-        &mut self,
-        row: LpRow,
-        new_bounds: Interval<Coeff>,
-        mut new_entries: Vec<(LpCol, Coeff)>,
-    ) -> Result<(), Error> {
-        new_entries.retain(|&(c, v)| self.active_cols.contains(c) && !v.is_zero());
-        new_entries.sort_unstable_by_key(|&(c, _)| c);
-        for (col, _) in self.active_row_entries(row)? {
-            self.by_col
-                .get_mut(col)
-                .ok_or(Error::DimensionMismatch)?
-                .retain(|&(r, _)| r != row);
-            let deg = self.col_deg.get_mut(col).ok_or(Error::DimensionMismatch)?;
-            *deg = deg.saturating_sub(1);
-        }
-        for &(col, coeff) in &new_entries {
-            self.by_col
-                .get_mut(col)
-                .ok_or(Error::DimensionMismatch)?
-                .push((row, coeff));
-            let deg = self.col_deg.get_mut(col).ok_or(Error::DimensionMismatch)?;
-            *deg = deg.saturating_add(1);
-        }
-        *self.row_deg.get_mut(row).ok_or(Error::DimensionMismatch)? =
-            crate::types::checked_u32(new_entries.len(), milp_core::index::TableKind::Nonzeros)?;
-        *self
-            .row_bounds
-            .get_mut(row)
-            .ok_or(Error::DimensionMismatch)? = new_bounds;
-        self.cache
-            .reset_row(row, &new_entries, &self.active_cols, &self.var_bounds)?;
-        *self.by_row.get_mut(row).ok_or(Error::DimensionMismatch)? = new_entries;
-        Ok(())
-    }
-
-    pub(super) fn finalize_empty_rows(&mut self) -> Result<PresolveTerminal, Error> {
-        let mut unbounded: Option<(LpCol, i64)> = None;
-        let mut active_cols = Vec::with_capacity(self.active_col_count);
-        for idx in 0..self.orig_var_count {
-            let col = LpCol::new(crate::types::checked_u32(
-                idx,
-                milp_core::index::TableKind::IndexTable,
-            )?);
-            if !self.active_cols.contains(col) {
-                continue;
-            }
-            active_cols.push(col);
-            let c = self.min_obj(col)?.get();
-            let iv = self.var_bounds(col)?;
-            if c > 0 && iv.lower().is_unbounded() {
-                unbounded = Some((col, -1));
-            } else if c < 0 && iv.upper().is_unbounded() {
-                unbounded = Some((col, 1));
-            }
-        }
-        if let Some((ucol, dir)) = unbounded {
-            let mut base = IndexVec::try_constant(self.orig_var_count, 0_i64)?;
-            for col in active_cols {
-                let iv = self.var_bounds(col)?;
-                *base.get_mut(col).ok_or(Error::DimensionMismatch)? = iv
-                    .lower()
-                    .as_finite()
-                    .or_else(|| iv.upper().as_finite())
-                    .map_or(0_i64, |v| v.get());
-            }
-            return Ok(PresolveTerminal::Unbounded {
-                base,
-                col: ucol,
-                dir,
-            });
-        }
-        for col in active_cols {
-            let c = self.min_obj(col)?.get();
-            let iv = self.var_bounds(col)?;
-            let val = match c.cmp(&0) {
-                std::cmp::Ordering::Greater => iv.lower().as_finite(),
-                std::cmp::Ordering::Less => iv.upper().as_finite(),
-                std::cmp::Ordering::Equal => {
-                    iv.lower().as_finite().or_else(|| iv.upper().as_finite())
-                }
-            }
-            .copied()
-            .unwrap_or(Coeff::ZERO);
-            if !self.try_fix_col(col, val)? {
-                return Err(Error::ExactOverflow);
-            }
-        }
-        Ok(PresolveTerminal::Solved)
-    }
-
-    pub(super) fn into_postsolve_for_terminal(self) -> Result<Postsolve, Error> {
-        Ok(Postsolve::new(
-            BasisMap::empty(self.orig_var_count, self.orig_row_count)?,
-            self.ops,
-        ))
     }
 }
 

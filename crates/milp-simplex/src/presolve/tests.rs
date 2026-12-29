@@ -6,7 +6,7 @@ use milp_core::index::IndexVec;
 use milp_exact::value::Value;
 use proptest::prelude::*;
 
-use super::{Orientation, PresolveResult, presolve};
+use super::{Orientation, PresolvePass, PresolveResult, PresolveState, presolve};
 use crate::basis::Partition;
 use crate::lp::Model;
 use crate::session::{LpOutcome, solve};
@@ -596,10 +596,13 @@ fn farkas_and_unbounded_postsolve_reject_duplicates_and_certify() {
     let c1 = b_dup.add_var(ge(0), 2).unwrap();
     let c2 = b_dup.add_var(ge(0), 3).unwrap();
     let _ = b_dup
-        .add_row_with_entries(le(10), &[(c0, 1), (c1, 1), (c2, 1)])
+        .add_row_with_entries(fin(5, 10), &[(c0, 2), (c1, 1), (c2, -1)])
         .unwrap();
     let _ = b_dup
-        .add_row_with_entries(ge(1), &[(c0, 1), (c1, -1), (c2, 1)])
+        .add_row_with_entries(fin(1, 8), &[(c0, -1), (c1, 3), (c2, 1)])
+        .unwrap();
+    let _ = b_dup
+        .add_row_with_entries(fin(2, 9), &[(c0, 1), (c1, -1), (c2, 2)])
         .unwrap();
     let m_dup = b_dup.build().unwrap();
     let mut clk = clock();
@@ -716,15 +719,14 @@ fn forcing_row_skips_non_fixing_implied_bounds() {
 
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let PresolveResult::Reduced(red) = presolve(&model, Orientation::Primal, &mut ctrl).unwrap()
-    else {
-        panic!("expected reduced LP");
+    let mut ps = PresolveState::from_model(&model).unwrap();
+    let pass_stats = match super::passes::ForcingRow.run(&mut ps, &mut ctrl).unwrap() {
+        std::ops::ControlFlow::Continue(s) => s,
+        std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
-    assert_eq!(red.stats.bounds_tightened, 0);
-    let red_x = red.postsolve.basis_map().red_col(vx).unwrap();
-    let red_x_bounds = red.model.var_bounds(red_x).unwrap();
+    assert_eq!(pass_stats.bounds_tightened, 0);
     assert!(
-        red_x_bounds.upper().is_unbounded(),
+        ps.var_bounds(vx).unwrap().upper().is_unbounded(),
         "redundant implied upper bound must not box semi-infinite variable"
     );
     assert_presolve_matches_off(&model);
@@ -1418,4 +1420,175 @@ fn postsolve_f64_primal_rejects_non_finite_overflow() {
             stage: Stage::Presolve
         })
     );
+}
+
+#[test]
+fn doubleton_substitutes_and_preserves_unboxed_endpoints() {
+    // Semi-infinite pair x >= 0, y >= 0 in x + y == 1 must stay unboxed under Doubleton.
+    let mut b_unb = Model::builder();
+    let ux = b_unb.add_var(ge(0), 1).unwrap();
+    let uy = b_unb.add_var(ge(0), 2).unwrap();
+    let uz = b_unb.add_var(ge(0), 3).unwrap();
+    let _ = b_unb
+        .add_row_with_entries(fin(1, 1), &[(ux, 1), (uy, 1)])
+        .unwrap();
+    let _ = b_unb
+        .add_row_with_entries(ge(2), &[(ux, 1), (uz, 1)])
+        .unwrap();
+    let _ = b_unb
+        .add_row_with_entries(le(4), &[(uy, 1), (uz, 1)])
+        .unwrap();
+    let m_unb = b_unb.build().unwrap();
+    let mut ps = PresolveState::from_model(&m_unb).unwrap();
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    let pass_stats = match super::passes::Doubleton.run(&mut ps, &mut ctrl).unwrap() {
+        std::ops::ControlFlow::Continue(res) => res,
+        std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
+    };
+    assert_eq!(pass_stats.cols_removed, 0, "must not box semi-infinite var");
+    assert!(ps.var_bounds(ux).unwrap().upper().is_unbounded());
+    assert!(ps.var_bounds(uy).unwrap().upper().is_unbounded());
+    assert_presolve_matches_off(&m_unb);
+
+    // Boxed doubleton equality substitutes cleanly and certifies exact primal/dual.
+    let mut b_box = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b_box.add_var(fin(0, 5), 4).unwrap();
+    let y = b_box.add_var(fin(0, 5), 1).unwrap();
+    let z = b_box.add_var(fin(0, 6), 2).unwrap();
+    let _ = b_box
+        .add_row_with_entries(fin(4, 4), &[(x, 1), (y, 1)])
+        .unwrap();
+    let _ = b_box
+        .add_row_with_entries(ge(3), &[(x, 1), (z, 1)])
+        .unwrap();
+    let _ = b_box
+        .add_row_with_entries(le(7), &[(y, 1), (z, 1)])
+        .unwrap();
+    let m_box = b_box.build().unwrap();
+    assert_presolve_matches_off(&m_box);
+
+    // Free variable doubleton with semi-infinite partner preserves unboxed partner.
+    let mut b_free = Model::builder().with_sense(ObjSense::Maximize);
+    let fx = b_free.add_var(Interval::unbounded(), 2).unwrap();
+    let fy = b_free.add_var(ge(0), 1).unwrap();
+    let fz = b_free.add_var(fin(0, 5), 3).unwrap();
+    let _ = b_free
+        .add_row_with_entries(fin(3, 3), &[(fx, 1), (fy, -2)])
+        .unwrap();
+    let _ = b_free
+        .add_row_with_entries(le(10), &[(fx, 1), (fz, 1)])
+        .unwrap();
+    let m_free = b_free.build().unwrap();
+    assert_presolve_matches_off(&m_free);
+}
+
+#[test]
+fn parallel_rows_merges_tightens_and_certifies_farkas() {
+    // Proportional rows with exact tighter bound merge and certify identically.
+    let mut b_opt = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b_opt.add_var(ge(0), 2).unwrap();
+    let y = b_opt.add_var(ge(0), 3).unwrap();
+    let _ = b_opt
+        .add_row_with_entries(ge(2), &[(x, 1), (y, 2)])
+        .unwrap();
+    let _ = b_opt
+        .add_row_with_entries(ge(8), &[(x, 2), (y, 4)])
+        .unwrap();
+    let _ = b_opt
+        .add_row_with_entries(le(10), &[(x, -1), (y, 1)])
+        .unwrap();
+    let m_opt = b_opt.build().unwrap();
+    let mut ps = PresolveState::from_model(&m_opt).unwrap();
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    let pass_stats = match super::passes::ParallelRows.run(&mut ps, &mut ctrl).unwrap() {
+        std::ops::ControlFlow::Continue(res) => res,
+        std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
+    };
+    assert_eq!(pass_stats.rows_removed, 1);
+    assert_presolve_matches_off(&m_opt);
+
+    // Conflicting proportional rows yield exact Farkas certificate.
+    let mut b_inf = Model::builder();
+    let ix = b_inf.add_var(ge(0), 1).unwrap();
+    let iy = b_inf.add_var(ge(0), 1).unwrap();
+    let _ = b_inf
+        .add_row_with_entries(ge(5), &[(ix, 1), (iy, 2)])
+        .unwrap();
+    let _ = b_inf
+        .add_row_with_entries(le(8), &[(ix, 2), (iy, 4)])
+        .unwrap();
+    let m_inf = b_inf.build().unwrap();
+    let mut c2 = clock();
+    let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
+    assert!(matches!(
+        presolve(&m_inf, Orientation::Primal, &mut ct2).unwrap(),
+        PresolveResult::Infeasible(_)
+    ));
+    assert_presolve_matches_off(&m_inf);
+}
+
+#[test]
+fn parallel_cols_merges_sums_bounds_and_splits_solution_and_ray() {
+    let mut b_opt = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = b_opt.add_var(fin(0, 3), 2).unwrap();
+    let x1 = b_opt.add_var(fin(1, 4), 4).unwrap();
+    let x2 = b_opt.add_var(ge(0), 1).unwrap();
+    let _ = b_opt
+        .add_row_with_entries(ge(5), &[(x0, 1), (x1, 2), (x2, 1)])
+        .unwrap();
+    let _ = b_opt
+        .add_row_with_entries(le(12), &[(x0, 2), (x1, 4), (x2, -1)])
+        .unwrap();
+    let m_opt = b_opt.build().unwrap();
+    let mut ps = PresolveState::from_model(&m_opt).unwrap();
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    let pass_stats = match super::passes::ParallelCols.run(&mut ps, &mut ctrl).unwrap() {
+        std::ops::ControlFlow::Continue(res) => res,
+        std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
+    };
+    assert_eq!(pass_stats.cols_removed, 1);
+    assert_presolve_matches_off(&m_opt);
+
+    // Unbounded parallel columns preserve unbounded ray postsolve.
+    let mut b_unb = Model::builder().with_sense(ObjSense::Minimize);
+    let u0 = b_unb.add_var(ge(0), -1).unwrap();
+    let u1 = b_unb.add_var(ge(0), -2).unwrap();
+    let _ = b_unb
+        .add_row_with_entries(ge(1), &[(u0, 1), (u1, 2)])
+        .unwrap();
+    let _ = b_unb
+        .add_row_with_entries(ge(2), &[(u0, 2), (u1, 4)])
+        .unwrap();
+    let m_unb = b_unb.build().unwrap();
+    assert_presolve_matches_off(&m_unb);
+}
+
+#[test]
+fn dominance_fixes_dominated_column_with_exact_dual_and_farkas() {
+    let mut builder = Model::builder().with_sense(ObjSense::Minimize);
+    let dom = builder.add_var(ge(0), 1).unwrap();
+    let dominated = builder.add_var(ge(0), 5).unwrap();
+    let other = builder.add_var(ge(0), 2).unwrap();
+    let _ = builder
+        .add_row_with_entries(ge(3), &[(dom, 2), (dominated, 2), (other, 1)])
+        .unwrap();
+    let _ = builder
+        .add_row_with_entries(ge(4), &[(dom, 3), (dominated, 1), (other, 1)])
+        .unwrap();
+    let _ = builder
+        .add_row_with_entries(le(10), &[(dom, 1), (dominated, 1), (other, 2)])
+        .unwrap();
+    let model = builder.build().unwrap();
+    let mut ps = PresolveState::from_model(&model).unwrap();
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    let pass_stats = match super::passes::Dominance.run(&mut ps, &mut ctrl).unwrap() {
+        std::ops::ControlFlow::Continue(res) => res,
+        std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
+    };
+    assert!(pass_stats.cols_removed >= 1, "expected dominated col fixed");
+    assert_presolve_matches_off(&model);
 }

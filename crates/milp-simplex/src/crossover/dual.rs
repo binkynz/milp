@@ -1,6 +1,7 @@
 //! Fixed-logical displacement and batched dual push phase for crossover, reusing live
 //! [`Basis`] and [`apply_pivot_tx`].
 
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::f64_max;
 
 use super::{BOUND_PUSH_REL, CrossoverOutcome};
@@ -138,10 +139,12 @@ pub(super) fn swap_fixed_logicals(
                 flip_count: 0,
                 expected_pivot,
                 pivot_floor: piv_tol,
+                use_cached_spike: false,
             },
             ctx.policy,
             control,
         )?;
+        let _ = control.charge_ops(CounterFamily::Engine, Ops::new(1));
         if matches!(
             outcome,
             PivotOutcome::Applied {
@@ -292,6 +295,7 @@ pub(super) fn dual_push(
                     flip_count: 0,
                     expected_pivot,
                     pivot_floor: ctx.policy.pivot_tol(),
+                    use_cached_spike: false,
                 },
                 ctx.policy,
                 control,
@@ -299,6 +303,7 @@ pub(super) fn dual_push(
             match outcome {
                 PivotOutcome::Applied { refactor, .. } => {
                     pivoted_any = true;
+                    let _ = control.charge_ops(CounterFamily::Engine, Ops::new(1));
                     if refactor.is_some() {
                         state.basis.refactorize_or_repair(
                             lp,

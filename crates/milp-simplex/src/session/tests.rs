@@ -5,7 +5,7 @@ use milp_core::coord::WorkerId;
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::exec::{Execution, WorkerCount};
 
-use super::dispatch::{AUTO_CONCURRENT_DIM, LpProfile, SimplexEngine, SolvePlan, plan};
+use super::dispatch::{AUTO_CONCURRENT_WORK, LpProfile, SimplexEngine, SolvePlan, plan};
 use super::recovery::{RecoveryRung, RecoveryTracker, RecoveryTrigger};
 use super::{LpOutcome, Session, solve};
 use crate::cert::CertValue;
@@ -89,9 +89,9 @@ fn dispatch_selects_expected_plans() {
     );
 
     let large_cold = LpProfile {
-        rows: AUTO_CONCURRENT_DIM,
-        cols: AUTO_CONCURRENT_DIM,
-        nnz: 10_000,
+        rows: 1_500,
+        cols: 3_500,
+        nnz: AUTO_CONCURRENT_WORK,
         warm_primal_feasible: None,
         has_cuts: false,
     };
@@ -737,14 +737,7 @@ fn three_worker_concurrent_race_includes_barrier_and_is_deterministic() {
     let model = small_lp();
     let w3 = WorkerCount::new(3).expect("w3");
     let exec3 = Execution::Dedicated(w3);
-    let normal = LpProfile {
-        rows: AUTO_CONCURRENT_DIM,
-        cols: AUTO_CONCURRENT_DIM,
-        nnz: 10_000,
-        warm_primal_feasible: None,
-        has_cuts: false,
-    };
-    assert_eq!(super::concurrent::worker_roster(w3, normal).len(), 3);
+    assert_eq!(super::concurrent::worker_roster(w3).len(), 3);
     let auto_pol = Policy::new()
         .with_strategy(SolveStrategy::Auto)
         .with_engine(EngineKind::Auto);
@@ -763,72 +756,23 @@ fn three_worker_concurrent_race_includes_barrier_and_is_deterministic() {
 }
 
 #[test]
-fn worker_roster_selects_barrier_pair_for_wide_or_dense_profiles() {
+fn worker_roster_always_pairs_dual_and_barrier_for_two_workers() {
     use super::dispatch::EngineChoice;
 
     let w1 = WorkerCount::ONE;
     let w2 = WorkerCount::new(2).expect("w2");
     let w3 = WorkerCount::new(3).expect("w3");
 
-    let normal = LpProfile {
-        rows: 5_000,
-        cols: 8_000,
-        nnz: 40_000,
-        warm_primal_feasible: None,
-        has_cuts: false,
-    };
-    let wide_large = LpProfile {
-        rows: 10_000,
-        cols: 200_000,
-        nnz: 1_000_000,
-        warm_primal_feasible: None,
-        has_cuts: false,
-    };
-    let wide_threshold = LpProfile {
-        rows: 1_000,
-        cols: 4_000,
-        nnz: 100_000,
-        warm_primal_feasible: None,
-        has_cuts: false,
-    };
-    let dense_large = LpProfile {
-        rows: 2_500,
-        cols: 5_000,
-        nnz: 260_000,
-        warm_primal_feasible: None,
-        has_cuts: false,
-    };
-
     assert_eq!(
-        super::concurrent::worker_roster(w1, wide_large),
+        super::concurrent::worker_roster(w1),
         vec![EngineChoice::Dual]
     );
     assert_eq!(
-        super::concurrent::worker_roster(w2, normal),
-        vec![EngineChoice::Dual, EngineChoice::Primal]
-    );
-    assert_eq!(
-        super::concurrent::worker_roster(w2, wide_large),
+        super::concurrent::worker_roster(w2),
         vec![EngineChoice::Dual, EngineChoice::Barrier]
     );
     assert_eq!(
-        super::concurrent::worker_roster(w2, wide_threshold),
-        vec![EngineChoice::Dual, EngineChoice::Barrier]
-    );
-    assert_eq!(
-        super::concurrent::worker_roster(w2, dense_large),
-        vec![EngineChoice::Dual, EngineChoice::Barrier]
-    );
-    assert_eq!(
-        super::concurrent::worker_roster(w3, normal),
-        vec![
-            EngineChoice::Dual,
-            EngineChoice::Primal,
-            EngineChoice::Barrier,
-        ]
-    );
-    assert_eq!(
-        super::concurrent::worker_roster(w3, wide_large),
+        super::concurrent::worker_roster(w3),
         vec![
             EngineChoice::Dual,
             EngineChoice::Primal,
@@ -838,7 +782,11 @@ fn worker_roster_selects_barrier_pair_for_wide_or_dense_profiles() {
 }
 
 #[test]
-fn prefers_barrier_pair_boundary_values() {
+fn concurrent_dispatch_uses_continuous_matrix_work_trigger() {
+    let w2 = WorkerCount::new(2).expect("w2");
+    let auto_pol = Policy::new()
+        .with_strategy(SolveStrategy::Auto)
+        .with_engine(EngineKind::Auto);
     let make = |rows, cols, nnz| LpProfile {
         rows,
         cols,
@@ -846,14 +794,29 @@ fn prefers_barrier_pair_boundary_values() {
         warm_primal_feasible: None,
         has_cuts: false,
     };
-    // Just below each threshold -> false.
-    assert!(!make(1_000, 3_999, 100_000).prefers_barrier_pair());
-    assert!(!make(1_000, 4_000, 99_999).prefers_barrier_pair());
-    assert!(!make(2_000, 2_000, 249_999).prefers_barrier_pair());
-    assert!(!make(1_999, 2_000, 250_000).prefers_barrier_pair());
-    // Exact boundary hits -> true.
-    assert!(make(1_000, 4_000, 100_000).prefers_barrier_pair());
-    assert!(make(2_000, 2_000, 250_000).prefers_barrier_pair());
+    // Just below threshold -> single-threaded.
+    assert_eq!(
+        plan(
+            make(1_000, 2_000, AUTO_CONCURRENT_WORK - 3_001),
+            &auto_pol,
+            w2
+        ),
+        SolvePlan::Single(SimplexEngine::Dual)
+    );
+    // Dense smaller LP below old 3000-dim cliff -> concurrent.
+    assert_eq!(
+        plan(make(1_441, 3_652, 43_167), &auto_pol, w2),
+        SolvePlan::Concurrent
+    );
+    // Exact boundary -> concurrent.
+    assert_eq!(
+        plan(
+            make(1_000, 2_000, AUTO_CONCURRENT_WORK - 3_000),
+            &auto_pol,
+            w2
+        ),
+        SolvePlan::Concurrent
+    );
 }
 
 #[test]
@@ -1834,4 +1797,155 @@ fn solve_basis_unbounded_probes_logical_entering_columns() {
     cert3
         .verify_against(WorkingView::from_model(&m3))
         .expect("verify3");
+}
+
+#[test]
+fn cold_start_runs_crash_basis_and_warm_start_skips_it() {
+    let mut b = Model::builder();
+    let x0 = b.add_var(iv(Some(0), None), 1).expect("x0");
+    let x1 = b.add_var(iv(Some(0), None), 2).expect("x1");
+    let _ = b
+        .add_row_with_entries(iv(Some(3), Some(3)), &[(x0, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(7), Some(7)), &[(x0, 1), (x1, 1)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let policy = Policy::new();
+    let mut session = Session::new(model.clone(), policy).expect("session");
+
+    // Before first solve, basis is all-logical.
+    let before = session
+        .basis_snapshot()
+        .basic_cols()
+        .iter()
+        .filter(|(_, c)| c.index() < model.var_count())
+        .count();
+    assert_eq!(before, 0);
+
+    let mut clk = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clk);
+    let out = session.solve(&Execution::Inline, &mut ctrl).expect("solve");
+    assert!(matches!(out, LpOutcome::Optimal(_)));
+    let after = session
+        .basis_snapshot()
+        .basic_cols()
+        .iter()
+        .filter(|(_, c)| c.index() < model.var_count())
+        .count();
+    assert_eq!(after, 2);
+
+    // Warm start with restored all-logical basis must preserve that partition (no crash).
+    let mut warm_session = Session::new(model.clone(), policy).expect("warm");
+    let logical_snap = crate::basis::Partition::logical(2, 2)
+        .expect("log")
+        .snapshot();
+    warm_session.restore_basis(&logical_snap).expect("restore");
+    assert!(
+        warm_session
+            .warm
+            .maybe_apply_crash(
+                crate::session::dispatch::SimplexEngine::Dual,
+                warm_session.problem.active_lp(),
+                &policy,
+                &mut ctrl,
+            )
+            .is_ok()
+    );
+    let still_logical = warm_session
+        .basis_snapshot()
+        .basic_cols()
+        .iter()
+        .filter(|(_, c)| c.index() < model.var_count())
+        .count();
+    assert_eq!(still_logical, 0, "warm start must skip crash basis");
+}
+
+#[test]
+fn auto_dualize_selects_and_certifies_tall_optimal_and_infeasible_lps() {
+    use crate::presolve::{Orientation, select_orientation};
+    use crate::types::{PresolveMode, SolveStrategy};
+
+    // Tall canonical LP: 12 rows, 2 cols (rows >= 4 * cols) -> dualized for simplex.
+    let mut b_opt = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = b_opt.add_var(iv(Some(0), None), 3).expect("x0");
+    let x1 = b_opt.add_var(iv(Some(0), None), 2).expect("x1");
+    for k in 0..12_i64 {
+        let _ = b_opt
+            .add_row_with_entries(iv(Some(k + 1), None), &[(x0, 1), (x1, 1)])
+            .expect("r");
+    }
+    let m_opt = b_opt.build().expect("m_opt");
+    let p_simp = Policy::new().with_presolve(PresolveMode::Standard);
+    assert_eq!(
+        select_orientation(&m_opt, &p_simp).unwrap(),
+        Orientation::Dualized
+    );
+
+    let mut c1 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct1 = run_control_unbounded(&mut c1);
+    let out_opt = super::solve(&m_opt, &p_simp, &Execution::Inline, &mut ct1).expect("opt");
+    let LpOutcome::Optimal(cert) = out_opt else {
+        panic!("expected optimal, got {out_opt:?}");
+    };
+    cert.verify_against(WorkingView::from_model(&m_opt))
+        .expect("cert verify");
+    assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(24));
+
+    // Tall infeasible canonical LP: x0 + x1 >= 10 and x0 + x1 <= 2 plus extra >= 0 rows.
+    let mut b_inf = Model::builder().with_sense(ObjSense::Minimize);
+    let y0 = b_inf.add_var(iv(Some(0), None), 1).expect("y0");
+    let y1 = b_inf.add_var(iv(Some(0), None), 1).expect("y1");
+    let _ = b_inf
+        .add_row_with_entries(iv(Some(10), None), &[(y0, 1), (y1, 1)])
+        .expect("r0");
+    let _ = b_inf
+        .add_row_with_entries(iv(None, Some(2)), &[(y0, 1), (y1, 1)])
+        .expect("r1");
+    for k in 0..10_i64 {
+        let _ = b_inf
+            .add_row_with_entries(iv(Some(0), None), &[(y0, 1), (y1, k + 1)])
+            .expect("rk");
+    }
+    let m_inf = b_inf.build().expect("m_inf");
+    assert_eq!(
+        select_orientation(&m_inf, &p_simp).unwrap(),
+        Orientation::Dualized
+    );
+    let mut c2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct2 = run_control_unbounded(&mut c2);
+    let out_inf = super::solve(&m_inf, &p_simp, &Execution::Inline, &mut ct2).expect("inf");
+    let LpOutcome::Infeasible(farkas) = out_inf else {
+        panic!("expected infeasible, got {out_inf:?}");
+    };
+    farkas
+        .verify_against(WorkingView::from_model(&m_inf))
+        .expect("farkas verify");
+
+    // Barrier strategy uses normal-equation clique cost S(A^T A) < S(A A^T).
+    let mut b_bar = Model::builder().with_sense(ObjSense::Minimize);
+    let mut cols = Vec::new();
+    for _ in 0..5 {
+        cols.push(b_bar.add_var(iv(Some(0), None), 1).expect("col"));
+    }
+    // Each row has degree 2, while column 0 has degree 5 (dense linking column):
+    // S(A^T A) = 5 * 1 = 5 < S(A A^T) = 5*4/2 + ... = 10.
+    let hub = *cols.first().expect("hub");
+    for &c in cols.iter().skip(1) {
+        let _ = b_bar
+            .add_row_with_entries(iv(Some(1), None), &[(hub, 1), (c, 1)])
+            .expect("r");
+    }
+    let m_bar = b_bar.build().expect("m_bar");
+    let p_bar = Policy::new()
+        .with_strategy(SolveStrategy::Barrier)
+        .with_presolve(PresolveMode::Standard);
+    assert_eq!(
+        select_orientation(&m_bar, &p_bar).unwrap(),
+        Orientation::Dualized
+    );
+    assert_eq!(
+        select_orientation(&m_bar, &p_simp).unwrap(),
+        Orientation::Primal
+    );
 }

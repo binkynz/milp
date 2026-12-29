@@ -89,8 +89,7 @@ pub(in crate::basis) struct LoadScratch {
 #[derive(Clone, Copy)]
 pub(in crate::basis) struct SchurLimits {
     pub(in crate::basis) zero_tol: f64,
-    pub(in crate::basis) max_initial: f64,
-    pub(in crate::basis) growth_limit: f64,
+    pub(in crate::basis) growth_abs_cap: f64,
 }
 
 /// Reusable peer-indexed active submatrix for Markowitz LU elimination.
@@ -319,6 +318,7 @@ impl Active {
                 .get_mut(col)
                 .ok_or(Error::DimensionMismatch)? = off_u32;
         }
+        let mut row_max = self.growth.max_seen;
         for &(col, u_kj) in row_entries {
             let lookup_raw = self
                 .row_lookup
@@ -334,23 +334,15 @@ impl Active {
                     .1
             };
             let next = prev - mult * u_kj;
-            if !next.is_finite() {
-                return Err(Error::NumericalFailure {
-                    stage: Stage::Factorization,
-                });
-            }
             let mag = next.abs();
-            if limits.max_initial.total_cmp(&0.0).is_gt()
-                && mag.total_cmp(&limits.max_initial).is_gt()
-                && (mag / limits.max_initial)
-                    .total_cmp(&limits.growth_limit)
-                    .is_gt()
-            {
+            if !mag.is_finite() || mag.total_cmp(&limits.growth_abs_cap).is_gt() {
                 return Err(Error::NumericalFailure {
                     stage: Stage::Factorization,
                 });
             }
-            self.growth.observe(mag);
+            if mag.total_cmp(&row_max).is_gt() {
+                row_max = mag;
+            }
             if mag.total_cmp(&limits.zero_tol).is_le() {
                 if lookup_raw != ABSENT {
                     let _ = self.matrix.remove_in_row_sync(
@@ -382,6 +374,7 @@ impl Active {
                 self.col_max.raise(col, mag)?;
             }
         }
+        self.growth.observe(row_max);
         let (r_cols, _) = self
             .matrix
             .row_entries(row)

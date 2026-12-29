@@ -56,7 +56,7 @@ impl PresolvePass for SingletonCol {
                 let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
                 handle_empty_col(state, col, &mut tallies)?;
             } else if deg == 1 {
-                let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
+                let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(deg)));
                 try_eliminate_free_singleton_col(state, col, &mut tallies)?;
             }
         }

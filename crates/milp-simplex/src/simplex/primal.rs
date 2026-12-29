@@ -28,7 +28,7 @@ use super::{
     EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, build_dual_ray_hint, classify_error,
     handle_empty_rows,
 };
-use crate::basis::{Basis, RefactorReason};
+use crate::basis::RefactorReason;
 use crate::types::{Col, Error, Position, RunControl, Stage};
 
 const PRIMAL_PERTURB_SEED: u64 = 0x7072_696D;
@@ -64,6 +64,7 @@ pub fn solve_primal(
         phase: PrimalPhase::PhaseTwo,
         phase_costs: IndexVec::try_constant(row_count, 0.0)?,
         rejected,
+        price_cursor: 0,
     };
     driver.run(control)
 }
@@ -79,6 +80,7 @@ struct PrimalDriver<'a> {
     phase: PrimalPhase,
     phase_costs: IndexVec<Position, f64>,
     rejected: BitSet<Col>,
+    price_cursor: usize,
 }
 
 impl PrimalDriver<'_> {
@@ -139,16 +141,25 @@ impl PrimalDriver<'_> {
             phase: self.phase,
             rule: self.schedule.pricing_rule(),
         };
-        let Some(cand) = select_entering(pricing_ctx, self.state, self.weights)? else {
+        let Some(cand) = select_entering(
+            pricing_ctx,
+            self.state,
+            self.weights,
+            &mut self.price_cursor,
+            control,
+        )?
+        else {
             return self.on_dual_optimal(control);
         };
         control.record_iteration()?;
-        Basis::extract_col_scaled(self.ctx.lp, cand.col, &mut self.ws.work_col)?;
-        self.state.basis.ftran_with(
-            &self.ws.work_col,
-            &mut self.ws.alpha,
+        self.state.basis.ftran_for_pivot(
+            self.ctx.lp,
+            cand.col,
             self.ctx.policy,
-            &mut self.ws.solve,
+            crate::basis::PivotFtranIo {
+                out: &mut self.ws.alpha,
+                scratch: &mut self.ws.solve,
+            },
             control,
         )?;
         let Some(entering) = refine_reduced_cost(
@@ -160,6 +171,7 @@ impl PrimalDriver<'_> {
             self.ws,
         )?
         else {
+            self.ws.solve.invalidate_spike();
             return Ok(None);
         };
         let travel = entering_travel(self.ctx.lp, &self.overlay, self.state, entering)?;
@@ -176,14 +188,22 @@ impl PrimalDriver<'_> {
         match choose_primal_step(step_ctx, self.state, self.ws)? {
             PrimalStepChoice::Pivot(blocking) => self.execute_pivot(entering, blocking, control),
             PrimalStepChoice::Flip => {
+                self.ws.solve.invalidate_spike();
                 self.flip_entering(entering, travel, control)?;
                 Ok(None)
             }
-            PrimalStepChoice::Unbounded => self.on_unbounded(entering, control),
+            PrimalStepChoice::Unbounded => {
+                self.ws.solve.invalidate_spike();
+                self.on_unbounded(entering, control)
+            }
             PrimalStepChoice::SmallBlock if self.is_fresh() => {
+                self.ws.solve.invalidate_spike();
                 self.refuse_pivot(entering.col, control)
             }
-            PrimalStepChoice::SmallBlock => self.clean_refresh(control),
+            PrimalStepChoice::SmallBlock => {
+                self.ws.solve.invalidate_spike();
+                self.clean_refresh(control)
+            }
         }
     }
 
@@ -246,6 +266,7 @@ impl PrimalDriver<'_> {
             flip_count: 0,
             expected_pivot: prep.expected,
             pivot_floor: self.ctx.policy.pivot_tol(),
+            use_cached_spike: true,
         };
         match apply_pivot_tx(
             self.ctx.lp,
@@ -268,6 +289,20 @@ impl PrimalDriver<'_> {
                 };
                 finish_primal_weights(self.ctx, self.state, self.weights, pivot, self.ws, control)?;
                 if self.phase.is_phase_one() {
+                    let old_cost = std::mem::replace(
+                        self.phase_costs
+                            .get_mut(blocking.pos)
+                            .ok_or(Error::DimensionMismatch)?,
+                        0.0,
+                    );
+                    if old_cost != 0.0 {
+                        *self
+                            .state
+                            .iterate
+                            .reduced_costs
+                            .get_mut(blocking.col)
+                            .ok_or(Error::DimensionMismatch)? -= old_cost;
+                    }
                     self.phase = refresh_phase1_state(
                         self.ctx,
                         self.state,

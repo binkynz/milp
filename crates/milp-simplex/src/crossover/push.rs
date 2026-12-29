@@ -145,6 +145,7 @@ pub(super) fn primal_push(
                 flip_count: 0,
                 expected_pivot,
                 pivot_floor: ctx.policy.pivot_tol(),
+                use_cached_spike: false,
             },
             ctx.policy,
             control,

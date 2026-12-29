@@ -7,6 +7,10 @@ use milp_exact::Rational;
 use milp_exact::value::Value;
 
 use super::ops::{ForcedVar, RecoveryOp};
+use super::replay_ext::{
+    apply_doubleton_dual, apply_parallel_rows_dual, recover_doubleton_primal,
+    split_parallel_col_exact,
+};
 use super::{Postsolve, RawFarkas, RawRay, RawSolution};
 use crate::cert::{CertScalar, CertValue};
 use crate::types::{Coeff, Error, LpCol, LpRow};
@@ -119,7 +123,36 @@ pub(super) fn apply_primal_dual_op<S: CertScalar>(
             *primal.get_mut(*col).ok_or(Error::DimensionMismatch)? = x_j;
             apply_dual_op(op, DualMode::PrimalDual, Some(primal), dual)?;
         }
-        RecoveryOp::TightenBySingletonRow { .. } | RecoveryOp::TightenByRow { .. } => {
+        RecoveryOp::Doubleton {
+            col_x,
+            col_y,
+            coeff_x,
+            coeff_y,
+            rhs,
+            ..
+        } => {
+            recover_doubleton_primal(*col_x, *col_y, *coeff_x, *coeff_y, *rhs, primal)?;
+            apply_dual_op(op, DualMode::PrimalDual, Some(primal), dual)?;
+        }
+        RecoveryOp::ParallelCols {
+            kept_col,
+            dropped_col,
+            alpha,
+            kept_orig_bounds,
+            dropped_orig_bounds,
+        } => {
+            split_parallel_col_exact(
+                *kept_col,
+                *dropped_col,
+                *alpha,
+                *kept_orig_bounds,
+                *dropped_orig_bounds,
+                primal,
+            )?;
+        }
+        RecoveryOp::TightenBySingletonRow { .. }
+        | RecoveryOp::TightenByRow { .. }
+        | RecoveryOp::ParallelRows { .. } => {
             apply_dual_op(op, DualMode::PrimalDual, Some(primal), dual)?;
         }
     }
@@ -140,38 +173,8 @@ fn apply_dual_op<S: CertScalar>(
     dual: &mut IndexVec<LpRow, S>,
 ) -> Result<(), Error> {
     match op {
-        RecoveryOp::TightenBySingletonRow {
-            row,
-            col,
-            coeff,
-            min_obj,
-            other_entries,
-            tightened_lo,
-            tightened_hi,
-        } => {
-            let obj = match mode {
-                DualMode::PrimalDual => *min_obj,
-                DualMode::Farkas => Coeff::ZERO,
-            };
-            let rc_j = reduced_cost_of(obj, other_entries, dual)?;
-            let (check_lo, check_hi) = match (mode, primal) {
-                (DualMode::PrimalDual, Some(p)) => {
-                    let x_j = p.get(*col).ok_or(Error::DimensionMismatch)?;
-                    (
-                        tightened_lo.is_some_and(|b| *x_j == S::from_i64(b.get())),
-                        tightened_hi.is_some_and(|b| *x_j == S::from_i64(b.get())),
-                    )
-                }
-                (DualMode::Farkas, _) | (DualMode::PrimalDual, None) => {
-                    (tightened_lo.is_some(), tightened_hi.is_some())
-                }
-            };
-            if (check_lo && rc_j.is_positive()) || (check_hi && rc_j.is_negative()) {
-                let y_r = rc_j
-                    .checked_div(&S::from_i64(coeff.get()))
-                    .ok_or(Error::ExactOverflow)?;
-                *dual.get_mut(*row).ok_or(Error::DimensionMismatch)? = y_r;
-            }
+        RecoveryOp::TightenBySingletonRow { .. } => {
+            apply_singleton_row_dual(op, mode, primal, dual)?;
         }
         RecoveryOp::TightenByRow {
             row,
@@ -245,7 +248,59 @@ fn apply_dual_op<S: CertScalar>(
                 .ok_or(Error::ExactOverflow)?;
             *dual.get_mut(*row).ok_or(Error::DimensionMismatch)? = y_r;
         }
-        RecoveryOp::FixCol { .. } | RecoveryOp::DropRedundantRow { .. } => {}
+        RecoveryOp::Doubleton { .. } => {
+            apply_doubleton_dual(op, mode, primal, dual)?;
+        }
+        RecoveryOp::ParallelRows { .. } => {
+            apply_parallel_rows_dual(op, dual)?;
+        }
+        RecoveryOp::FixCol { .. }
+        | RecoveryOp::DropRedundantRow { .. }
+        | RecoveryOp::ParallelCols { .. } => {}
+    }
+    Ok(())
+}
+
+fn apply_singleton_row_dual<S: CertScalar>(
+    op: &RecoveryOp,
+    mode: DualMode,
+    primal: Option<&IndexVec<LpCol, S>>,
+    dual: &mut IndexVec<LpRow, S>,
+) -> Result<(), Error> {
+    let RecoveryOp::TightenBySingletonRow {
+        row,
+        col,
+        coeff,
+        min_obj,
+        other_entries,
+        tightened_lo,
+        tightened_hi,
+    } = op
+    else {
+        return Ok(());
+    };
+    let obj = match mode {
+        DualMode::PrimalDual => *min_obj,
+        DualMode::Farkas => Coeff::ZERO,
+    };
+    let rc_j = reduced_cost_of(obj, other_entries, dual)?;
+    let (check_lo, check_hi) = match (mode, primal) {
+        (DualMode::PrimalDual, Some(p)) => {
+            let x_j = p.get(*col).ok_or(Error::DimensionMismatch)?;
+            (
+                tightened_lo.is_some_and(|b| *x_j == S::from_i64(b.get())),
+                tightened_hi.is_some_and(|b| *x_j == S::from_i64(b.get())),
+            )
+        }
+        (DualMode::Farkas, _) | (DualMode::PrimalDual, None) => {
+            (tightened_lo.is_some(), tightened_hi.is_some())
+        }
+    };
+    if (check_lo && rc_j.is_positive()) || (check_hi && rc_j.is_negative()) {
+        let y_r = rc_j
+            .checked_div(&S::from_i64(coeff.get()))
+            .ok_or(Error::ExactOverflow)?;
+        *dual.get_mut(*row).ok_or(Error::DimensionMismatch)? = y_r;
     }
     Ok(())
 }

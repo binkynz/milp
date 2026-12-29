@@ -22,7 +22,8 @@ pub use self::scale::Scaling;
 )]
 pub use self::scaled::{ScaledLp, ScaledRange};
 use crate::types::{
-    Coeff, Col, ColumnKind, Error, LpCol, LpRow, Policy, classify_col, logical_col, structural_col,
+    Coeff, Col, ColumnKind, Error, LpCol, LpRow, Policy, RunControl, classify_col, logical_col,
+    structural_col,
 };
 
 /// Immutable, `Arc`-shareable bundle holding a base [`Model`], its [`Scaling`], and [`ScaledLp`].
@@ -44,6 +45,30 @@ impl SharedLpCore {
             policy.scaling(),
             policy.scale_max_exp(),
             policy.scale_max_passes(),
+        )?;
+        let scaled = ScaledLp::materialize(view, &scaling)?;
+        Ok(Arc::new(Self {
+            model,
+            scaling,
+            scaled,
+        }))
+    }
+
+    /// Metered variant of [`Self::new`] charging equilibration work to `control`.
+    /// # Errors
+    /// Returns [`Error`] on limit stop, capacity overflow, invalid bounds, or non-finite values.
+    pub(crate) fn new_metered(
+        model: Model,
+        policy: &Policy,
+        control: &mut RunControl<'_>,
+    ) -> Result<Arc<Self>, Error> {
+        let view = WorkingView::from_model(&model);
+        let scaling = Scaling::compute_metered(
+            view,
+            policy.scaling(),
+            policy.scale_max_exp(),
+            policy.scale_max_passes(),
+            control,
         )?;
         let scaled = ScaledLp::materialize(view, &scaling)?;
         Ok(Arc::new(Self {

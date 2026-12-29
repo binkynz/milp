@@ -1,6 +1,6 @@
 //! Reversible exact undo operation definitions emitted by presolve passes.
 
-use milp_core::domain::BoundSide;
+use milp_core::domain::{BoundSide, Interval};
 
 use crate::types::{Coeff, LpCol, LpRow};
 
@@ -100,5 +100,61 @@ pub enum RecoveryOp {
         row_entries: Vec<(LpCol, Coeff)>,
         /// Other active `(row, coeff)` entries containing `col` (empty for singleton cols).
         col_other_entries: Vec<(LpRow, Coeff)>,
+    },
+    /// Doubleton equality substitution `coeff_x * col_x + coeff_y * col_y = rhs` eliminating
+    /// `col_x` while preserving `col_y`.
+    Doubleton {
+        /// Eliminated equality row.
+        row: LpRow,
+        /// Eliminated column index.
+        col_x: LpCol,
+        /// Surviving column index.
+        col_y: LpCol,
+        /// Nonzero coefficient of `col_x` in `row`.
+        coeff_x: Coeff,
+        /// Nonzero coefficient of `col_y` in `row`.
+        coeff_y: Coeff,
+        /// Right-hand side of `row`.
+        rhs: Coeff,
+        /// Minimization-oriented objective coefficient of `col_x`.
+        min_obj_x: Coeff,
+        /// Minimization-oriented objective coefficient of `col_y`.
+        min_obj_y: Coeff,
+        /// Active `(row, coeff)` entries of `col_x` excluding `row`.
+        x_other_entries: Vec<(LpRow, Coeff)>,
+        /// Active `(row, coeff)` entries of `col_y` excluding `row`.
+        y_other_entries: Vec<(LpRow, Coeff)>,
+        /// Strictly tightened lower bound transferred from `col_x` to `col_y`, if any.
+        tightened_lo: Option<Coeff>,
+        /// Strictly tightened upper bound transferred from `col_x` to `col_y`, if any.
+        tightened_hi: Option<Coeff>,
+    },
+    /// Proportional or duplicate row merge where `row_dropped = (num / den) * row_kept`.
+    ParallelRows {
+        /// Surviving row index.
+        kept_row: LpRow,
+        /// Dropped row index.
+        dropped_row: LpRow,
+        /// Numerator of `row_dropped / row_kept`.
+        num: Coeff,
+        /// Denominator of `row_dropped / row_kept` (nonzero).
+        den: Coeff,
+        /// Whether the kept row's lower bound came strictly from `dropped_row`.
+        took_lo_from_dropped: bool,
+        /// Whether the kept row's upper bound came strictly from `dropped_row`.
+        took_hi_from_dropped: bool,
+    },
+    /// Proportional or duplicate column merge `z = col_kept + alpha * col_dropped`.
+    ParallelCols {
+        /// Surviving column index holding merged variable `z`.
+        kept_col: LpCol,
+        /// Eliminated column index.
+        dropped_col: LpCol,
+        /// Exact nonzero integer multiplier relating `col_dropped` to `col_kept`.
+        alpha: Coeff,
+        /// Bounds of `col_kept` immediately prior to merging.
+        kept_orig_bounds: Interval<Coeff>,
+        /// Bounds of `col_dropped` immediately prior to merging.
+        dropped_orig_bounds: Interval<Coeff>,
     },
 }

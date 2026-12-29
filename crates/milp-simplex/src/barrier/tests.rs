@@ -101,12 +101,54 @@ fn dense_column_lp(rows: usize) -> Model {
     b.build().expect("model")
 }
 
+fn std_from_scaled(lp: &crate::lp::ScaledLp, tol: f64) -> StandardResult {
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    StandardForm::from_scaled_metered(lp, tol, &mut ctrl).expect("std")
+}
+
+fn sym_l_nnz(sym: &SymbolicFactor) -> usize {
+    let sup = &sym.supernodes;
+    sup.sup_ptr
+        .windows(2)
+        .zip(sup.sup_row_ptr.windows(2))
+        .map(|(cp, rp)| {
+            let w = cp.get(1).copied().unwrap_or(0) - cp.first().copied().unwrap_or(0);
+            let h = rp.get(1).copied().unwrap_or(0) - rp.first().copied().unwrap_or(0);
+            w * (w - 1) / 2 + w * h
+        })
+        .sum()
+}
+
+fn detect_with_threshold(
+    std_lp: &StandardForm,
+    min_rows: usize,
+    min_col_nnz: usize,
+    max_dense_cols: usize,
+) -> DenseSplit {
+    let col_u32 = u32::try_from(std_lp.col_count()).expect("col_u32");
+    if std_lp.row_count < min_rows || max_dense_cols == 0 {
+        return DenseSplit::empty(col_u32);
+    }
+    let mut cands = Vec::new();
+    for idx in 0..std_lp.col_count() {
+        let deg = std_lp.col(idx).expect("col").0.len();
+        if deg >= min_col_nnz {
+            cands.push((deg, idx));
+        }
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    cands.truncate(max_dense_cols);
+    let cols: Vec<usize> = cands.into_iter().map(|(_, idx)| idx).collect();
+    DenseSplit::from_cols(col_u32, cols).expect("from_cols")
+}
+
 #[test]
 fn standard_form_roundtrip_handles_mixed_bounds_and_ranged_rows() {
     let model = mixed_types_lp();
     let policy = Policy::new();
     let lp = build_scaled(&model, &policy);
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
@@ -147,13 +189,13 @@ fn amd_ordering_and_sparse_ldlt_solve_accurate_with_dense_smw() {
     let model = dense_column_lp(16);
     let policy = Policy::new();
     let lp = build_scaled(&model, &policy);
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
 
     // Force dense column detection on our small test matrix to directly verify SMW accuracy.
-    let dense = DenseSplit::detect_with_threshold(&std_lp, 8, 8, 4).expect("dense");
+    let dense = detect_with_threshold(&std_lp, 8, 8, 4);
     assert!(
         !dense.cols().is_empty(),
         "expected at least one dense column"
@@ -389,7 +431,7 @@ fn sparse_ldlt_handles_etree_ancestor_chains_with_pattern_len_gt_1() {
     let model = builder.build().expect("model");
     let policy = Policy::new();
     let lp = build_scaled(&model, &policy);
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
@@ -400,7 +442,7 @@ fn sparse_ldlt_handles_etree_ancestor_chains_with_pattern_len_gt_1() {
     let ordering = Ordering::identity(std_lp.row_count);
     let symbolic =
         SymbolicFactor::from_ordering(&std_lp, ordering, dense, &mut ctrl).expect("symbolic");
-    assert!(symbolic.l_nnz() >= 6, "expected dense etree fill");
+    assert!(sym_l_nnz(&symbolic) >= 6, "expected dense etree fill");
 
     let mut numeric = NumericFactor::new(&symbolic);
     let mut work = CholeskyWork::new(&symbolic);
@@ -423,8 +465,8 @@ fn sparse_ldlt_handles_etree_ancestor_chains_with_pattern_len_gt_1() {
         .expect("factor");
     assert!(matches!(status, FactorStatus::Ok { .. }));
 
-    // Verify residue in work.y is completely cleared and solve matches exact operator.
-    assert!(work.y.iter().all(|&v| v == 0.0));
+    // Verify row_map scratch is completely cleared and solve matches exact operator.
+    assert!(work.row_map.iter().all(|&v| v == usize::MAX));
     let rhs = vec![1.0, -2.0, 3.0, -4.0, 5.0];
     let mut sol = vec![0.0_f64; std_lp.row_count];
     numeric
@@ -474,7 +516,7 @@ fn handles_redundant_zero_equality_row_and_zero_pivot_guard() {
     }
 
     // Direct zero-row LDL^T with reg_d = 0.0 and pivot_floor = 0.0 must report Singular.
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
@@ -741,7 +783,7 @@ fn ordering_tournament_and_column_count_estimator_match_symbolic_and_beat_identi
     let model = b.build().expect("grid model");
     let policy = Policy::new();
     let lp = build_scaled(&model, &policy);
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
@@ -757,7 +799,7 @@ fn ordering_tournament_and_column_count_estimator_match_symbolic_and_beat_identi
                 .expect("sym");
         assert_eq!(
             est.l_nnz,
-            sym.l_nnz(),
+            sym_l_nnz(&sym),
             "estimator mismatch vs SymbolicFactor"
         );
     }
@@ -783,11 +825,13 @@ fn dense_split_detects_150_nnz_column_on_2000_row_matrix() {
     }
     let model = b.build().expect("model");
     let lp = build_scaled(&model, &Policy::new());
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
-    let dense = DenseSplit::detect(&std_lp).expect("detect");
+    let mut det_clock = make_clock();
+    let mut det_ctrl = RunControl::new(&mut det_clock, RunLimits::unbounded());
+    let dense = DenseSplit::detect_metered(&std_lp, &mut det_ctrl).expect("detect");
     assert_eq!(
         dense.cols(),
         &[0],
@@ -909,7 +953,7 @@ fn graph_to_standard_form(dim: usize, adj: &super::ordering::Adjacency) -> Stand
     }
     let model = b.build().expect("graph model");
     let lp = build_scaled(&model, &Policy::new());
-    match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => *s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     }
@@ -1066,7 +1110,7 @@ fn estimate_ordering_cost_matches_symbolic_across_topologies() {
                 .expect("estimate");
             let sym = SymbolicFactor::from_ordering(&std_lp, ord, empty_dense.clone(), &mut ctrl)
                 .expect("sym");
-            assert_eq!(est.l_nnz, sym.l_nnz(), "mismatch on {name}/{ord_name}");
+            assert_eq!(est.l_nnz, sym_l_nnz(&sym), "mismatch on {name}/{ord_name}");
         }
     }
 }
@@ -1077,7 +1121,7 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
     // all perform real elimination/BFS work under a tight budget.
     let adj = grid_2d_adj(15);
     let tight_limits = RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
-        milp_core::clock::WorkMark::new(Work::new(500).get()),
+        milp_core::clock::WorkMark::new(Work::new(100).get()),
     ));
 
     for label in ["amd", "amf", "nd"] {
@@ -1117,11 +1161,11 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
             .expect("row");
     }
     let lp = build_scaled(&b.build().expect("model"), &Policy::new());
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
-    let dense = DenseSplit::detect_with_threshold(&std_lp, 8, 15, 4).expect("dense");
+    let dense = detect_with_threshold(&std_lp, 8, 15, 4);
     assert_eq!(dense.cols().len(), 4);
     let mut sym_clock = make_clock();
     let mut sym_ctrl = RunControl::new(&mut sym_clock, RunLimits::unbounded());
@@ -1133,7 +1177,7 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
     let mut lim_ctrl = RunControl::new(
         &mut lim_clock,
         RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
-            milp_core::clock::WorkMark::new(Work::new(100).get()),
+            milp_core::clock::WorkMark::new(Work::new(20).get()),
         )),
     );
     let err = numeric.factorize(
@@ -1175,11 +1219,11 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
             .expect("row");
     }
     let lp = build_scaled(&b.build().expect("model"), &Policy::new());
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
-    let dense = DenseSplit::detect_with_threshold(&std_lp, 8, 16, 4).expect("dense");
+    let dense = detect_with_threshold(&std_lp, 8, 16, 4);
     assert_eq!(dense.cols().len(), 3, "expected all 3 dense columns split");
 
     let mut clock = make_clock();
@@ -1258,7 +1302,7 @@ fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
     let model = b.build().expect("model");
     let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
     let lp = build_scaled(&model, &policy);
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
@@ -1338,7 +1382,7 @@ fn hsd_applies_split_step_lengths_preserving_positivity() {
         &b.build().expect("m"),
         &Policy::new().with_scaling(crate::types::ScalingMode::Off),
     );
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
@@ -1393,7 +1437,7 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
         &b.build().expect("m"),
         &Policy::new().with_scaling(crate::types::ScalingMode::Off),
     );
-    let std_lp = match StandardForm::from_scaled(&lp, 1e-9).expect("std") {
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
@@ -1429,13 +1473,11 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
         )
         .expect("factor");
     assert!(matches!(status, FactorStatus::Ok { .. }));
-    for j in 0..sym.dim {
-        assert_eq!(
-            work.next_ptr.get(j).copied(),
-            sym.l_col_ptr.get(j + 1).copied(),
-            "next_ptr desynced at col {j}"
-        );
-    }
+    assert_eq!(
+        sym.supernodes.sup_ptr.last().copied(),
+        Some(sym.dim),
+        "supernode partition must cover all rows"
+    );
 
     let rhs = vec![1.0, -2.0, 3.0];
     let mut sol = vec![0.0_f64; sym.dim];
@@ -1447,4 +1489,186 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
     for (&a, &r) in check.iter().zip(&rhs) {
         assert!((a - r).abs() < 1e-10, "a={a} r={r}");
     }
+}
+
+#[test]
+fn supernodal_ldlt_residual_matches_1e12_across_sparse_dense_and_branching_trees() {
+    let check_case = |label: &str, model: &Model, use_dense: bool| {
+        let lp = build_scaled(
+            model,
+            &Policy::new().with_scaling(crate::types::ScalingMode::Off),
+        );
+        let std_lp = match std_from_scaled(&lp, 1e-9) {
+            StandardResult::Ready(s) => s,
+            StandardResult::PrimalInfeasible { .. } => panic!("{label}: expected ready"),
+        };
+        let mut clock = make_clock();
+        let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+        let dense = if use_dense {
+            DenseSplit::detect_metered(&std_lp, &mut ctrl).expect("detect")
+        } else {
+            DenseSplit::empty(u32::try_from(std_lp.col_count()).expect("u32"))
+        };
+        let sym = SymbolicFactor::build_with_dense(&std_lp, dense, &mut ctrl).expect("sym");
+        assert!(sym.supernodes.count() <= sym.dim);
+        let mut numeric = NumericFactor::new(&sym);
+        let mut work = CholeskyWork::new(&sym);
+        let diag_d: Vec<f64> = (0..std_lp.col_count())
+            .map(|j| 0.5 + f64::from(u32::try_from((j * 7) % 11).expect("u32")) * 0.25)
+            .collect();
+        let reg_d = 1e-6;
+        let status = numeric
+            .factorize(
+                super::cholesky::FactorCtx {
+                    std_lp: &std_lp,
+                    symbolic: &sym,
+                },
+                super::cholesky::FactorParams {
+                    diag_d: &diag_d,
+                    reg_d,
+                    pivot_floor: 1e-13,
+                },
+                &mut work,
+                &mut ctrl,
+            )
+            .expect("factorize");
+        assert!(matches!(status, FactorStatus::Ok { .. }), "{label}");
+        let rhs: Vec<f64> = (0..sym.dim)
+            .map(|i| f64::from(i32::try_from((i * 13) % 17).expect("i32") - 8) * 0.5)
+            .collect();
+        let mut sol = vec![0.0_f64; sym.dim];
+        numeric
+            .solve(&std_lp, &sym, &rhs, &mut sol, &mut work)
+            .expect("solve");
+        let mut check = vec![0.0_f64; sym.dim];
+        apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
+        let rhs_norm = rhs
+            .iter()
+            .fold(1.0_f64, |acc, v| milp_core::util::f64_max(acc, v.abs()));
+        let max_err = check.iter().zip(&rhs).fold(0.0_f64, |acc, (a, r)| {
+            milp_core::util::f64_max(acc, (a - r).abs())
+        });
+        assert!(
+            max_err / rhs_norm < 1e-12,
+            "{label}: rel residual = {:e} (sup_count={}, max_w={})",
+            max_err / rhs_norm,
+            sym.supernodes.count(),
+            sym.supernodes.max_width
+        );
+    };
+
+    // 1. Sparse grid (branching etree).
+    let mut g = Model::builder().with_sense(ObjSense::Minimize);
+    let side = 6;
+    let xs: Vec<_> = (0..side * side)
+        .map(|_| g.add_var(iv(Some(0), Some(10)), -1).expect("x"))
+        .collect();
+    for r in 0..side {
+        for c in 0..side {
+            let u = r * side + c;
+            if c + 1 < side {
+                let _ = g
+                    .add_row_with_entries(
+                        iv(None, Some(5)),
+                        &[(*xs.get(u).expect("u"), 1), (*xs.get(u + 1).expect("r"), 1)],
+                    )
+                    .expect("h");
+            }
+            if r + 1 < side {
+                let _ = g
+                    .add_row_with_entries(
+                        iv(None, Some(5)),
+                        &[
+                            (*xs.get(u).expect("u"), 1),
+                            (*xs.get(u + side).expect("d"), 1),
+                        ],
+                    )
+                    .expect("v");
+            }
+        }
+    }
+    check_case("sparse_grid", &g.build().expect("grid"), false);
+
+    // 2. Dense block (wide supernode).
+    let mut d = Model::builder().with_sense(ObjSense::Minimize);
+    let n = 20;
+    let dv: Vec<_> = (0..n)
+        .map(|_| d.add_var(iv(Some(0), Some(10)), -1).expect("x"))
+        .collect();
+    for i in 0..n {
+        let mut entries = vec![(*dv.get(i).expect("x"), 2)];
+        for j in 0..n {
+            if j != i && (i + j) % 2 == 0 {
+                entries.push((*dv.get(j).expect("x"), 1));
+            }
+        }
+        let _ = d
+            .add_row_with_entries(iv(None, Some(20)), &entries)
+            .expect("row");
+    }
+    check_case("dense_block", &d.build().expect("dense"), false);
+
+    // 3. Branching tree with multiple dense linking columns (triggers batched SMW).
+    let mut t = Model::builder().with_sense(ObjSense::Minimize);
+    let rows = 80;
+    let tv: Vec<_> = (0..rows)
+        .map(|_| t.add_var(iv(Some(0), Some(10)), -1).expect("x"))
+        .collect();
+    let link_cols: Vec<_> = (0..10)
+        .map(|_| t.add_var(iv(Some(0), Some(10)), -1).expect("d"))
+        .collect();
+    for i in 0..rows {
+        let mut entries = vec![(*tv.get(i).expect("x"), 1)];
+        if i > 0 {
+            let parent = (i - 1) / 2;
+            entries.push((*tv.get(parent).expect("p"), 1));
+        }
+        for (k, &dk) in link_cols.iter().enumerate() {
+            if (i + k) % 3 == 0 {
+                entries.push((dk, 1));
+            }
+        }
+        let _ = t
+            .add_row_with_entries(iv(None, Some(15)), &entries)
+            .expect("trow");
+    }
+    check_case("branching_tree_smw_batch", &t.build().expect("tree"), true);
+}
+
+#[test]
+fn fill_guided_peeling_scales_beyond_64_columns() {
+    let rows = 500;
+    let n_dense = 80;
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let mut xs = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        xs.push(b.add_var(iv(Some(0), Some(5)), -1).expect("x"));
+    }
+    let ds: Vec<_> = (0..n_dense)
+        .map(|_| b.add_var(iv(Some(0), Some(5)), -1).expect("d"))
+        .collect();
+    for (i, &xi) in xs.iter().enumerate() {
+        let mut entries = vec![(xi, 1)];
+        for (k, &dk) in ds.iter().enumerate() {
+            if (i + k) % 3 != 0 {
+                entries.push((dk, 1));
+            }
+        }
+        let _ = b
+            .add_row_with_entries(iv(None, Some(5)), &entries)
+            .expect("row");
+    }
+    let lp = build_scaled(&b.build().expect("model"), &Policy::new());
+    let std_lp = match std_from_scaled(&lp, 1e-9) {
+        StandardResult::Ready(s) => s,
+        StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
+    };
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let dense = DenseSplit::detect_metered(&std_lp, &mut ctrl).expect("detect");
+    assert!(
+        dense.cols().len() > 64,
+        "expected fill-guided peeling > 64 dense cols, got {}",
+        dense.cols().len()
+    );
 }

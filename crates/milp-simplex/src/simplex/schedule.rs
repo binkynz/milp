@@ -38,7 +38,8 @@ pub(super) struct PivotObs {
 /// Thresholds controlling anti-cycling and recovery budgets.
 #[derive(Clone, Copy, Debug)]
 struct LoopLimits {
-    stall_perturb: u64,
+    stall_perturb_init: u64,
+    stall_perturb_max: u64,
     stall_bland: u64,
     recompute_period: u64,
     max_perturbations: u32,
@@ -73,15 +74,18 @@ pub(super) struct LoopSchedule {
     logical_resets: u32,
     pivots_since_recompute: u64,
     stall_count: u64,
+    stall_window: u64,
 }
 
 impl LoopSchedule {
-    /// Creates a schedule tuned for dual simplex.
+    /// Creates a schedule tuned for dual simplex with adaptive window doubling and delayed Bland
+    /// fallback.
     #[must_use]
     pub(super) const fn dual() -> Self {
         Self {
             limits: LoopLimits {
-                stall_perturb: 30,
+                stall_perturb_init: 30,
+                stall_perturb_max: 240,
                 stall_bland: 500,
                 recompute_period: 250,
                 max_perturbations: 6,
@@ -97,16 +101,19 @@ impl LoopSchedule {
             logical_resets: 0,
             pivots_since_recompute: 0,
             stall_count: 0,
+            stall_window: 30,
         }
     }
 
-    /// Creates a schedule tuned for primal simplex.
+    /// Creates a schedule tuned for primal simplex with adaptive window doubling and delayed Bland
+    /// fallback.
     #[must_use]
     pub(super) const fn primal() -> Self {
         Self {
             limits: LoopLimits {
-                stall_perturb: 30,
-                stall_bland: 150,
+                stall_perturb_init: 30,
+                stall_perturb_max: 240,
+                stall_bland: 350,
                 recompute_period: 250,
                 max_perturbations: 3,
                 max_clean_ups: 64,
@@ -121,6 +128,7 @@ impl LoopSchedule {
             logical_resets: 0,
             pivots_since_recompute: 0,
             stall_count: 0,
+            stall_window: 30,
         }
     }
 
@@ -132,6 +140,7 @@ impl LoopSchedule {
         let mut action = LoopAction::Continue;
         if obs.step_abs.is_finite() && obs.step_abs.total_cmp(&obs.min_gain).is_gt() {
             self.stall_count = 0;
+            self.stall_window = self.limits.stall_perturb_init;
             self.rule = PricingRule::Weighted;
         } else {
             self.stall_count = self.stall_count.saturating_add(1);
@@ -145,11 +154,15 @@ impl LoopSchedule {
                 self.rule = PricingRule::Bland;
                 action = LoopAction::SwitchToBland;
             }
-        } else if self.stall_count >= self.limits.stall_perturb
+        } else if self.stall_count >= self.stall_window
             && self.perturbations < self.limits.max_perturbations
         {
             self.perturbations = self.perturbations.saturating_add(1);
             self.stall_count = 0;
+            self.stall_window = self
+                .stall_window
+                .saturating_mul(2)
+                .min(self.limits.stall_perturb_max);
             action = LoopAction::Perturb;
         }
         if self.pivots_since_recompute >= self.limits.recompute_period
@@ -229,5 +242,103 @@ impl LoopSchedule {
     #[must_use]
     pub(super) const fn pivots_since_recompute(&self) -> u64 {
         self.pivots_since_recompute
+    }
+
+    /// Returns `true` when the latest pivot stalled (degenerate progress).
+    #[must_use]
+    pub(super) const fn is_stalling(&self) -> bool {
+        self.stall_count > 0
+    }
+}
+
+/// Tracks dual-objective monotonicity across pivots so sub-tolerance steps and cycling
+/// BFRT bound-flip oscillations register as stalled instead of resetting anti-cycling counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::simplex) struct DualProgress {
+    cur: f64,
+    best: Option<f64>,
+}
+
+impl DualProgress {
+    /// Resets both current and best-seen dual objective (on `settle`, phase change, or `Perturb`).
+    pub(in crate::simplex) const fn reset(&mut self) {
+        self.cur = 0.0;
+        self.best = None;
+    }
+
+    /// Re-anchors `cur` from `sum_{j in N} x_j * rc_j` after a fresh dual recompute.
+    pub(in crate::simplex) fn sync_from_state(&mut self, state: &crate::simplex::EngineState) {
+        let mut sum = 0.0_f64;
+        for (col, &status) in state.basis.partition().col_status().iter() {
+            if status.is_nonbasic()
+                && let (Some(&x), Some(&rc)) = (
+                    state.iterate.primal.get(col),
+                    state.iterate.reduced_costs.get(col),
+                )
+            {
+                sum += x * rc;
+            }
+        }
+        self.cur = if sum.is_finite() { sum } else { 0.0 };
+        if self.best.is_none() && sum.is_finite() {
+            self.best = Some(sum);
+        }
+    }
+
+    /// Computes exact pivot delta
+    /// `dual_step * leaving.excess + sum_flips delta_f * (rc_f - dual_step * a_f)` prior to
+    /// mutating `state` (returning `0.0` if non-finite).
+    #[must_use]
+    pub(in crate::simplex) fn pivot_delta(
+        state: &crate::simplex::EngineState,
+        leaving_excess: f64,
+        dual_step: f64,
+        row_vals: &milp_core::sparse::Scattered<crate::types::Col, f64>,
+        flips: &[(crate::types::Col, milp_core::domain::BoundSide, f64)],
+    ) -> f64 {
+        let mut delta = dual_step * leaving_excess;
+        for &(col, side, width) in flips {
+            let signed_w = match side {
+                milp_core::domain::BoundSide::Upper => width,
+                milp_core::domain::BoundSide::Lower => -width,
+            };
+            let rc = state.iterate.reduced_costs.get(col).copied().unwrap_or(0.0);
+            let a = row_vals.get(col).unwrap_or(0.0);
+            delta += signed_w * (rc - dual_step * a);
+        }
+        if delta.is_finite() { delta } else { 0.0 }
+    }
+
+    /// Advances `cur` by `delta` and returns the effective progress magnitude (`0.0` when `rc_mag`
+    /// is inside the dual feasibility tolerance or `cur` fails to exceed the best-seen dual
+    /// objective by `rel_tol * (1 + |best|)`).
+    pub(in crate::simplex) fn record_pivot(
+        &mut self,
+        delta: f64,
+        rc_above_tol: bool,
+        rel_tol: f64,
+    ) -> f64 {
+        self.cur += delta;
+        if !self.cur.is_finite() {
+            self.reset();
+            return 0.0;
+        }
+        let threshold = if let Some(best) = self.best {
+            best + rel_tol * (1.0 + best.abs())
+        } else {
+            self.best = Some(self.cur);
+            return if rc_above_tol && delta.total_cmp(&0.0).is_gt() {
+                delta
+            } else {
+                0.0
+            };
+        };
+        if self.cur.total_cmp(&threshold).is_gt() {
+            let gain = self.cur - threshold;
+            self.best = Some(self.cur);
+            if rc_above_tol { gain + rel_tol } else { 0.0 }
+        } else {
+            0.0
+        }
     }
 }

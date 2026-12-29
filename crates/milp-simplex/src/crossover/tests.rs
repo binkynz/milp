@@ -9,7 +9,7 @@ use milp_core::index::IndexVec;
 use super::{CrossoverCleanup, CrossoverOutcome, crossover_from_barrier};
 use crate::barrier::BarrierPoint;
 use crate::basis::Status;
-use crate::lp::{Model, ScaledLp, Scaling, WorkingView};
+use crate::lp::{Model, ScaledLp, ScaledRange, Scaling, WorkingView};
 use crate::simplex::{
     EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual,
     solve_primal,
@@ -312,5 +312,36 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
     assert!(
         free_state.basis.partition().is_basic(Col::new(xf.get())),
         "free variable at 0.0 must pivot into basis"
+    );
+}
+
+#[test]
+fn complementarity_prepass_snaps_near_bound_active_vars_only() {
+    let range = ScaledRange::new(0.0, 10.0).expect("range");
+    // Near lower bound with strong positive reduced cost: d = 0.002 / 1.002, r = 5.0 / 2.0 = 2.5
+    // -> d / (d + r) << 0.01 -> snap to AtLower.
+    assert_eq!(
+        super::classify_initial_status(range, 0.002, 5.0, 1.0, 1e-5, 1e-9),
+        Status::AtLower
+    );
+    // Near upper bound with strong negative reduced cost -> snap to AtUpper.
+    assert_eq!(
+        super::classify_initial_status(range, 9.998, -5.0, 1.0, 1e-5, 1e-9),
+        Status::AtUpper
+    );
+    // Genuinely interior with zero reduced cost -> stays SuperBasic.
+    assert_eq!(
+        super::classify_initial_status(range, 5.0, 0.0, 1.0, 1e-5, 1e-9),
+        Status::SuperBasic
+    );
+    // Near lower bound with opposite-sign reduced cost -> stays SuperBasic.
+    assert_eq!(
+        super::classify_initial_status(range, 0.002, -5.0, 1.0, 1e-5, 1e-9),
+        Status::SuperBasic
+    );
+    // Far from bound even with large reduced cost -> stays SuperBasic.
+    assert_eq!(
+        super::classify_initial_status(range, 1.0, 100.0, 1.0, 1e-5, 1e-9),
+        Status::SuperBasic
     );
 }

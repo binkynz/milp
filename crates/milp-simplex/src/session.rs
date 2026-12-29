@@ -8,6 +8,7 @@ mod dispatch;
 mod overlay;
 mod presolve_run;
 mod recovery;
+mod recovery_diag;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -45,6 +46,22 @@ impl Session {
     /// Returns [`Error`] if scaling, materialization, or state allocation fails.
     pub fn new(model: Model, policy: Policy) -> Result<Self, Error> {
         let problem = ActiveProblem::new(model, &policy)?;
+        let warm = WarmEngine::logical(WorkingView::from_model(problem.base_model()), &policy)?;
+        Ok(Self {
+            problem,
+            warm,
+            ws: SimplexWorkspace::new(),
+            policy,
+        })
+    }
+
+    /// Constructs a metered cold session for `model`, charging setup work to `control`.
+    pub(super) fn new_metered(
+        model: Model,
+        policy: Policy,
+        control: &mut RunControl<'_>,
+    ) -> Result<Self, Error> {
+        let problem = ActiveProblem::new_metered(model, &policy, control)?;
         let warm = WarmEngine::logical(WorkingView::from_model(problem.base_model()), &policy)?;
         Ok(Self {
             problem,
@@ -272,6 +289,15 @@ impl Session {
         engine: SimplexEngine,
         control: &mut RunControl<'_>,
     ) -> Result<LpOutcome, Error> {
+        if let Err(err) =
+            self.warm
+                .maybe_apply_crash(engine, self.problem.active_lp(), &self.policy, control)
+        {
+            if let Error::LimitReached(kind) = err {
+                return Ok(LpOutcome::stopped(kind, None, None));
+            }
+            return Err(err);
+        }
         let ext_bounds = self.problem.active_bounds_overlay()?;
         let core = self.problem.active_core();
         let view = WorkingView::from_parts(
@@ -394,6 +420,10 @@ pub fn solve(
     {
         return Ok(outcome);
     }
-    let mut session = Session::new(model.clone(), *policy)?;
+    let mut session = match Session::new_metered(model.clone(), *policy, control) {
+        Ok(s) => s,
+        Err(Error::LimitReached(kind)) => return Ok(LpOutcome::stopped(kind, None, None)),
+        Err(err) => return Err(err),
+    };
     session.solve_unpresolved(exec, control)
 }

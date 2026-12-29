@@ -164,3 +164,111 @@ impl EtaArena {
         })
     }
 }
+
+/// Cached post-`L`/eta spike vector (`f_vec`) captured during `ftran_for_pivot` and reused in
+/// `eta::push_update_cached` to skip duplicate column extraction and `L^-1`/eta solves.
+#[derive(Clone, Debug)]
+pub(super) struct CachedSpike {
+    col: crate::types::Col,
+    factor_gen: u64,
+    valid: bool,
+    is_sparse: bool,
+    touched: Vec<Position>,
+    work: IndexVec<Position, f64>,
+    marked: milp_core::index::BitSet<Position>,
+}
+
+impl Default for CachedSpike {
+    fn default() -> Self {
+        Self {
+            col: crate::types::Col::new(0),
+            factor_gen: 0,
+            valid: false,
+            is_sparse: false,
+            touched: Vec::new(),
+            work: IndexVec::new(),
+            marked: milp_core::index::BitSet::new(0),
+        }
+    }
+}
+
+impl CachedSpike {
+    pub(super) const fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    pub(super) fn matches(&self, col: crate::types::Col, factor_gen: u64) -> bool {
+        self.valid && self.col == col && self.factor_gen == factor_gen
+    }
+
+    pub(super) const fn is_sparse(&self) -> bool {
+        self.is_sparse
+    }
+
+    pub(super) fn touched(&self) -> &[Position] {
+        &self.touched
+    }
+
+    pub(super) fn get(&self, slot: Position) -> Result<f64, Error> {
+        if !self.is_sparse || self.marked.contains(slot) {
+            self.work.get(slot).copied().ok_or(Error::DimensionMismatch)
+        } else {
+            Ok(0.0)
+        }
+    }
+
+    pub(super) fn work(&self) -> &IndexVec<Position, f64> {
+        &self.work
+    }
+
+    pub(super) fn capture_from(
+        &mut self,
+        col: crate::types::Col,
+        factor_gen: u64,
+        is_sparse: bool,
+        marks: &milp_core::sparse::Scattered<Position, f64>,
+        src_work: &IndexVec<Position, f64>,
+    ) -> Result<(), Error> {
+        let dim = src_work.len();
+        let dim_u32 =
+            u32::try_from(dim).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, dim))?;
+        self.col = col;
+        self.factor_gen = factor_gen;
+        self.is_sparse = is_sparse;
+        if self.marked.len() != dim_u32 {
+            self.marked.resize(dim_u32);
+        }
+        if is_sparse {
+            for old in self.touched.drain(..) {
+                self.marked.remove(old);
+                if let Some(cell) = self.work.get_mut(old) {
+                    *cell = 0.0;
+                }
+            }
+            if self.work.len() != dim {
+                self.work.try_fill(dim, 0.0)?;
+            }
+            for &slot in marks.touched() {
+                let val = src_work
+                    .get(slot)
+                    .copied()
+                    .ok_or(Error::DimensionMismatch)?;
+                let _ = self.marked.insert(slot);
+                self.touched.push(slot);
+                *self.work.get_mut(slot).ok_or(Error::DimensionMismatch)? = val;
+            }
+        } else {
+            for old in self.touched.drain(..) {
+                self.marked.remove(old);
+            }
+            if self.work.len() != dim {
+                self.work.try_fill(dim, 0.0)?;
+            }
+            self.work
+                .as_mut_slice()
+                .copy_from_slice(src_work.as_slice());
+        }
+        self.valid = true;
+        Ok(())
+    }
+}

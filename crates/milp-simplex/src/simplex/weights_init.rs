@@ -15,6 +15,97 @@ use crate::types::{
 const EXACT_PRIMAL_INIT_CAP: usize = 64;
 /// Finite fallback weight cap when a column's squared Euclidean norm overflows `f64`.
 const OVERFLOW_WEIGHT_CAP: f64 = 1e12;
+/// Number of iterations per work-ratio observation window for exact-DSE <-> approx switching.
+const DSE_WINDOW_ITERS: u32 = 128;
+/// Number of consecutive windows tracked in the moving work-ratio switch.
+const DSE_WINDOWS: usize = 3;
+const DSE_WINDOWS_U8: u8 = 3;
+
+/// `DetClock`-metered 3-window hysteresis controller switching between exact dual steepest-edge
+/// (`tau = B^{-1} rho`) and approx Devex-style off-diagonal updates (while retaining exact
+/// `||rho||^2 / alpha_p^2` leaving-row refresh).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DseSwitch {
+    approx: bool,
+    window_idx: usize,
+    iters_in_window: u32,
+    filled_windows: u8,
+    approx_updates: u32,
+    tau_work: [u64; DSE_WINDOWS],
+    iter_work: [u64; DSE_WINDOWS],
+    btran_work: [u64; DSE_WINDOWS],
+    entry_btran_per_iter: u64,
+}
+
+impl DseSwitch {
+    pub(super) const fn is_approx(&self) -> bool {
+        self.approx
+    }
+    pub(super) const fn reset(&mut self) {
+        self.approx = false;
+        self.window_idx = 0;
+        self.iters_in_window = 0;
+        self.filled_windows = 0;
+        self.approx_updates = 0;
+        self.tau_work = [0; DSE_WINDOWS];
+        self.iter_work = [0; DSE_WINDOWS];
+        self.btran_work = [0; DSE_WINDOWS];
+        self.entry_btran_per_iter = 0;
+    }
+
+    pub(super) const fn note_approx_update(&mut self, limit: u32) -> bool {
+        self.approx_updates = self.approx_updates.saturating_add(1);
+        self.approx_updates >= limit
+    }
+
+    pub(super) const fn clear_approx_updates(&mut self) {
+        self.approx_updates = 0;
+    }
+
+    pub(super) fn record_iter(&mut self, tau_w: u64, btran_w: u64, iter_w: u64) {
+        if let Some(slot) = self.tau_work.get_mut(self.window_idx) {
+            *slot = slot.saturating_add(tau_w);
+        }
+        if let Some(slot) = self.btran_work.get_mut(self.window_idx) {
+            *slot = slot.saturating_add(btran_w);
+        }
+        if let Some(slot) = self.iter_work.get_mut(self.window_idx) {
+            *slot = slot.saturating_add(iter_w);
+        }
+        self.iters_in_window = self.iters_in_window.saturating_add(1);
+        if self.iters_in_window < DSE_WINDOW_ITERS {
+            return;
+        }
+        self.iters_in_window = 0;
+        self.filled_windows = self.filled_windows.saturating_add(1).min(DSE_WINDOWS_U8);
+        let tau_sum: u64 = self.tau_work.iter().fold(0, |a, &b| a.saturating_add(b));
+        let btran_sum: u64 = self.btran_work.iter().fold(0, |a, &b| a.saturating_add(b));
+        let iter_sum: u64 = self.iter_work.iter().fold(0, |a, &b| a.saturating_add(b));
+        let win_total = u64::from(DSE_WINDOW_ITERS).saturating_mul(u64::from(self.filled_windows));
+        if self.approx {
+            let cur_btran_per_iter = btran_sum / win_total;
+            if self.entry_btran_per_iter > 0
+                && cur_btran_per_iter.saturating_mul(2) < self.entry_btran_per_iter
+            {
+                self.approx = false;
+                self.entry_btran_per_iter = 0;
+            }
+        } else if iter_sum > 0 && tau_sum.saturating_mul(2) >= iter_sum {
+            self.approx = true;
+            self.entry_btran_per_iter = (btran_sum / win_total).max(1);
+        }
+        self.window_idx = (self.window_idx + 1) % DSE_WINDOWS;
+        if let Some(slot) = self.tau_work.get_mut(self.window_idx) {
+            *slot = 0;
+        }
+        if let Some(slot) = self.btran_work.get_mut(self.window_idx) {
+            *slot = 0;
+        }
+        if let Some(slot) = self.iter_work.get_mut(self.window_idx) {
+            *slot = 0;
+        }
+    }
+}
 
 /// Closed selector specifying which side of the partition populates the Devex framework.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +128,7 @@ impl EdgeWeightEngine<Position> {
         let row_count = partition.row_count();
         self.col_cap = partition.col_count_u32();
         let all_logical = partition.is_all_logical();
+        self.dse_switch.clear_approx_updates();
         let res = match &mut self.state {
             WeightState::Dantzig => Ok(()),
             WeightState::SteepestEdge { weights } => {
@@ -116,6 +208,7 @@ impl EdgeWeightEngine<Col> {
         let row_count = lp.row_count();
         self.col_cap = partition.col_count_u32();
         let all_logical = partition.is_all_logical();
+        self.dse_switch.clear_approx_updates();
         let res = match &mut self.state {
             WeightState::Dantzig => Ok(()),
             WeightState::Devex {

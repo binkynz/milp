@@ -3,14 +3,14 @@
 //! [`DualizedModel`] uncrushing.
 
 use milp_core::index::{BitSet, IndexVec};
-use milp_core::util::i64_to_f64;
 
 use super::basis_map::BasisMap;
 use super::dualize::DualizedModel;
 use super::ops::RecoveryOp;
-use super::replay::{apply_farkas_op, apply_primal_dual_op, recover_substituted_primal};
+use super::replay::{apply_farkas_op, apply_primal_dual_op};
+use super::replay_ext::{apply_f64_primal_all, apply_unbounded_all};
 use crate::cert::{CertScalar, CertValue};
-use crate::types::{Error, LpCol, LpRow, Stage};
+use crate::types::{Error, LpCol, LpRow};
 
 /// Postsolved exact `(primal, dual)` vector pair.
 pub type PrimalDualPair<S> = (IndexVec<LpCol, S>, IndexVec<LpRow, S>);
@@ -113,12 +113,15 @@ impl Postsolve {
 
     /// Postsolves a sparse [`CertValue`] Farkas dual ray.
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
-    /// [`Error::ExactOverflow`].
+    /// Returns [`Error::DimensionMismatch`] (including when this postsolve carries a dualized
+    /// transform), [`Error::InvalidCertificate`], or [`Error::ExactOverflow`].
     pub fn postsolve_cert_farkas(
         &self,
         red_ray: &[(LpRow, CertValue)],
     ) -> Result<Vec<(LpRow, CertValue)>, Error> {
+        if self.dualized.is_some() {
+            return Err(Error::DimensionMismatch);
+        }
         CertValue::escalate(
             || {
                 Ok(CertValue::narrow_pairs(red_ray).map(|ray| {
@@ -142,13 +145,16 @@ impl Postsolve {
 
     /// Postsolves an unbounded [`CertValue`] ray `(base_point, ray)`.
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
-    /// [`Error::ExactOverflow`].
+    /// Returns [`Error::DimensionMismatch`] (including when this postsolve carries a dualized
+    /// transform), [`Error::InvalidCertificate`], or [`Error::ExactOverflow`].
     pub fn postsolve_cert_unbounded_ray(
         &self,
         red_base: &IndexVec<LpCol, CertValue>,
         red_ray: &[(LpCol, CertValue)],
     ) -> Result<UnboundedPair<CertValue>, Error> {
+        if self.dualized.is_some() {
+            return Err(Error::DimensionMismatch);
+        }
         CertValue::escalate(
             || {
                 Ok(
@@ -357,43 +363,7 @@ impl Postsolve {
             let orig_c = self.map.orig_col(red_c).ok_or(Error::DimensionMismatch)?;
             *primal.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val;
         }
-        for op in self.ops.iter().rev() {
-            match op {
-                RecoveryOp::FixCol { col, value, .. } => {
-                    *primal.get_mut(*col).ok_or(Error::DimensionMismatch)? =
-                        i64_to_f64(value.get());
-                }
-                RecoveryOp::ForcingRow { forced_vars, .. } => {
-                    for fv in forced_vars {
-                        *primal.get_mut(fv.col).ok_or(Error::DimensionMismatch)? =
-                            i64_to_f64(fv.value.get());
-                    }
-                }
-                RecoveryOp::SubstituteFreeCol {
-                    col,
-                    coeff,
-                    rhs,
-                    row_entries,
-                    ..
-                } => {
-                    let mut acc = i64_to_f64(rhs.get());
-                    for &(other, a) in row_entries {
-                        acc -= i64_to_f64(a.get())
-                            * *primal.get(other).ok_or(Error::DimensionMismatch)?;
-                    }
-                    *primal.get_mut(*col).ok_or(Error::DimensionMismatch)? =
-                        acc / i64_to_f64(coeff.get());
-                }
-                RecoveryOp::DropRedundantRow { .. }
-                | RecoveryOp::TightenBySingletonRow { .. }
-                | RecoveryOp::TightenByRow { .. } => {}
-            }
-        }
-        if !primal.as_slice().iter().all(|v| v.is_finite()) {
-            return Err(Error::NumericalFailure {
-                stage: Stage::Presolve,
-            });
-        }
+        apply_f64_primal_all(&self.ops, &mut primal)?;
         Ok(primal)
     }
 
@@ -412,49 +382,6 @@ impl Postsolve {
         base: &mut IndexVec<LpCol, S>,
         ray: &mut IndexVec<LpCol, S>,
     ) -> Result<(), Error> {
-        for op in self.ops.iter().rev() {
-            match op {
-                RecoveryOp::FixCol { col, value, .. } => {
-                    *base.get_mut(*col).ok_or(Error::DimensionMismatch)? = S::from_i64(value.get());
-                    *ray.get_mut(*col).ok_or(Error::DimensionMismatch)? = S::zero();
-                }
-                RecoveryOp::ForcingRow { forced_vars, .. } => {
-                    for fv in forced_vars {
-                        *base.get_mut(fv.col).ok_or(Error::DimensionMismatch)? =
-                            S::from_i64(fv.value.get());
-                        *ray.get_mut(fv.col).ok_or(Error::DimensionMismatch)? = S::zero();
-                    }
-                }
-                RecoveryOp::SubstituteFreeCol {
-                    col,
-                    coeff,
-                    rhs,
-                    row_entries,
-                    ..
-                } => {
-                    let b_val = recover_substituted_primal(*coeff, *rhs, row_entries, base)?;
-                    *base.get_mut(*col).ok_or(Error::DimensionMismatch)? = b_val;
-                    let mut sum = S::zero();
-                    for &(other, a) in row_entries {
-                        let d = ray.get(other).ok_or(Error::DimensionMismatch)?;
-                        if !d.is_zero() {
-                            let term = S::from_i64(a.get())
-                                .checked_mul(d)
-                                .ok_or(Error::ExactOverflow)?;
-                            sum = sum.checked_add(&term).ok_or(Error::ExactOverflow)?;
-                        }
-                    }
-                    let d_col = sum
-                        .checked_neg()
-                        .and_then(|v| v.checked_div(&S::from_i64(coeff.get())))
-                        .ok_or(Error::ExactOverflow)?;
-                    *ray.get_mut(*col).ok_or(Error::DimensionMismatch)? = d_col;
-                }
-                RecoveryOp::DropRedundantRow { .. }
-                | RecoveryOp::TightenBySingletonRow { .. }
-                | RecoveryOp::TightenByRow { .. } => {}
-            }
-        }
-        Ok(())
+        apply_unbounded_all(&self.ops, base, ray)
     }
 }

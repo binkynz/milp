@@ -3,15 +3,16 @@
 //! Transform: `A' = A * 2^(r+c)`, `x' = x * 2^(-c)`, `b' = b * 2^r`,
 //! `c' = c_min * 2^(c+cost_exp)`, `y' = y * 2^(cost_exp-r)`.
 
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::Interval;
 use milp_core::index::IndexVec;
-use milp_core::util::i64_to_f64;
+use milp_core::util::{i64_to_f64, usize_to_u64};
 use milp_exact::dyadic::{floor_log2_i64, mul_pow2};
 
 use super::WorkingView;
 use crate::types::{
-    Coeff, Col, ColumnKind, Error, LpCol, LpRow, MAX_SCALING_EXP, ScalingMode, classify_col,
-    structural_col,
+    Coeff, Col, ColumnKind, Error, LpCol, LpRow, MAX_SCALING_EXP, RunControl, ScalingMode,
+    classify_col, structural_col,
 };
 
 const CONVERGENCE_PATIENCE: u32 = 3;
@@ -53,10 +54,37 @@ impl Scaling {
         }
     }
 
+    /// Metered variant of [`Self::compute`] charging equilibration scans to `control`.
+    /// # Errors
+    /// Returns [`Error::Capacity`] on overflow or [`Error::LimitReached`] on stop.
+    pub(crate) fn compute_metered(
+        view: WorkingView<'_>,
+        mode: ScalingMode,
+        max_exp: i8,
+        max_passes: u32,
+        control: &mut RunControl<'_>,
+    ) -> Result<Self, Error> {
+        match mode {
+            ScalingMode::Off => Self::identity(view.model().var_count(), view.model().row_count()),
+            ScalingMode::Equilibrate => {
+                Self::equilibrate_inner(view, max_exp, max_passes, Some(control))
+            }
+        }
+    }
+
     /// Computes bounded alternating row/column damped Ruiz/geometric dyadic equilibration.
     /// # Errors
     /// Returns [`Error::Capacity`] if model dimensions exceed `u32::MAX`.
     pub fn equilibrate(view: WorkingView<'_>, max_exp: i8, max_passes: u32) -> Result<Self, Error> {
+        Self::equilibrate_inner(view, max_exp, max_passes, None)
+    }
+
+    fn equilibrate_inner(
+        view: WorkingView<'_>,
+        max_exp: i8,
+        max_passes: u32,
+        mut control: Option<&mut RunControl<'_>>,
+    ) -> Result<Self, Error> {
         let model = view.model();
         let limit = max_exp.clamp(0, MAX_SCALING_EXP);
         let mut scaling = Self {
@@ -70,6 +98,14 @@ impl Scaling {
             return Ok(scaling);
         }
 
+        let pass_ops = usize_to_u64(
+            model
+                .nnz()
+                .saturating_add(model.row_count())
+                .saturating_add(model.var_count()),
+        )
+        .div_ceil(32)
+        .max(1);
         let mut col_ranges = IndexVec::with_capacity(model.var_count());
         let mut best = scaling.clone();
         let mut last_spread = scaling.log2_spread(view);
@@ -79,6 +115,9 @@ impl Scaling {
         for pass in 0..max_passes {
             if pass > 0 && last_spread <= 1 {
                 break;
+            }
+            if let Some(ctrl) = control.as_deref_mut() {
+                ctrl.charge_ops_or_stop(CounterFamily::Setup, Ops::new(pass_ops))?;
             }
             let kind = PassKind {
                 ruiz_geo: pass < 2 && best_spread > 2,

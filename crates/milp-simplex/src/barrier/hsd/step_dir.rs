@@ -1,12 +1,11 @@
 //! Direction storage, step-length ratio tests, complementarity projection, and single-layer
 //! outer KKT iterative refinement helpers for [`super::step::StepState`].
 
-use milp_core::clock::{CounterFamily, Ops};
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use super::space::{HsdPoint, apply_normal_op};
-use crate::barrier::cholesky::{CholeskySolver, FactorCtx};
+use crate::barrier::cholesky::{CholeskySolver, FactorCtx, charge_factor_flops};
 use crate::barrier::standard::{StandardForm, VarKind};
 use crate::types::{Error, RunControl, Stage};
 
@@ -79,8 +78,26 @@ impl RefineBuffers {
         let std_lp = ctx.std_lp;
         let symbolic = ctx.symbolic;
         solver.solve(ctx, rhs, sol)?;
-        let solve_ops = usize_to_u64(symbolic.l_nnz().saturating_mul(2).max(symbolic.dim));
-        control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(solve_ops))?;
+        let kd = symbolic.dense.cols().len();
+        let smw_flops = if kd > 0 {
+            usize_to_u64(
+                kd.saturating_mul(symbolic.dim)
+                    .saturating_add(kd.saturating_mul(kd))
+                    .saturating_add(symbolic.dense_nnz)
+                    .saturating_mul(2),
+            )
+        } else {
+            0
+        };
+        let solve_flops = usize_to_u64(
+            symbolic
+                .supernodes
+                .panel_nnz()
+                .saturating_mul(2)
+                .max(symbolic.dim),
+        )
+        .saturating_add(smw_flops);
+        charge_factor_flops(solve_flops, control)?;
 
         let mut rhs_peak = Peak::ZERO;
         for &r in rhs {
@@ -106,7 +123,7 @@ impl RefineBuffers {
             }
             prev_res = norm;
             solver.solve(ctx, &self.res, &mut self.ds)?;
-            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(solve_ops))?;
+            charge_factor_flops(solve_flops, control)?;
             if self.ds.iter().any(|v| !v.is_finite()) {
                 break;
             }

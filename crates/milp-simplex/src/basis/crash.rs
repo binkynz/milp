@@ -10,23 +10,26 @@ use std::collections::BinaryHeap;
 
 use milp_core::index::{BitSet, IndexVec};
 use milp_core::units::Peak;
-use milp_core::util::u32_to_usize;
+use milp_core::util::{u32_to_usize, usize_to_u64};
 
 pub use super::crash_classify::CrashMode;
 use super::crash_classify::{
-    CandidateKey, LineClass, SingletonQueues, is_good_pivot, is_nonzero, nonbasic_status,
+    ActiveSubmatrix, CandidateKey, LineClass, SingletonQueues, is_good_pivot, is_nonzero,
+    meter_crash, nonbasic_status, seed_singletons, unique_active_col, unique_active_row,
 };
 use super::partition::Partition;
 use crate::lp::ScaledLp;
-use crate::types::{Error, LpCol, LpRow, Position, logical_col, structural_col};
+use crate::types::{Error, LpCol, LpRow, Position, RunControl, logical_col, structural_col};
 
 type CoreHeap = BinaryHeap<(u8, Reverse<u32>, Reverse<LpRow>)>;
 
-struct ActiveSubmatrix {
-    rows: BitSet<LpRow>,
-    cols: BitSet<LpCol>,
-    row_deg: IndexVec<LpRow, u32>,
-    col_deg: IndexVec<LpCol, u32>,
+struct SingletonTarget<'a> {
+    active: &'a mut ActiveSubmatrix,
+    partition: &'a mut Partition,
+    singletons: (
+        &'a mut SingletonQueues<LpRow>,
+        &'a mut SingletonQueues<LpCol>,
+    ),
 }
 
 struct CrashState<'a> {
@@ -39,16 +42,38 @@ struct CrashState<'a> {
 }
 
 /// Builds a deterministic block-triangular initial basis from `lp` using `mode`.
-///
 /// # Errors
-///
-/// Returns [`Error::Capacity`] on `u32` overflow or [`Error::DimensionMismatch`] if `lp`
-/// metadata is inconsistent.
+/// Returns [`Error::Capacity`] on overflow or [`Error::DimensionMismatch`] on invalid metadata.
 pub fn build_crash_basis(lp: &ScaledLp, mode: CrashMode) -> Result<Partition, Error> {
+    build_crash_basis_inner(lp, mode, None)
+}
+
+/// Builds a deterministic crash basis while charging setup work to `control`.
+/// # Errors
+/// Returns [`Error::LimitReached`] on stop, [`Error::Capacity`], or [`Error::DimensionMismatch`].
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::basis"
+)]
+pub(crate) fn build_crash_basis_metered(
+    lp: &ScaledLp,
+    mode: CrashMode,
+    control: &mut RunControl<'_>,
+) -> Result<Partition, Error> {
+    build_crash_basis_inner(lp, mode, Some(control))
+}
+
+fn build_crash_basis_inner(
+    lp: &ScaledLp,
+    mode: CrashMode,
+    mut control: Option<&mut RunControl<'_>>,
+) -> Result<Partition, Error> {
     let var_u32 = lp.var_count_u32();
     let row_u32 = lp.row_count_u32();
     let var_count = u32_to_usize(var_u32);
     let row_count = u32_to_usize(row_u32);
+    let init_ops = usize_to_u64(var_count.saturating_add(row_count));
+    meter_crash(&mut control, init_ops)?;
 
     let mut statuses = Vec::with_capacity(var_count);
     for col_u32 in 0..var_u32 {
@@ -61,11 +86,24 @@ pub fn build_crash_basis(lp: &ScaledLp, mode: CrashMode) -> Result<Partition, Er
     if row_count == 0 || var_count == 0 || lp.by_col().nnz() == 0 {
         return Ok(partition);
     }
+    meter_crash(&mut control, usize_to_u64(lp.by_col().nnz()))?;
 
     let (state, mut active) = CrashState::new(lp, var_u32, row_u32, mode)?;
-    let (mut row_q, mut col_q) = state.seed_singletons(&active);
-    state.eliminate_singletons(&mut active, &mut partition, &mut row_q, &mut col_q)?;
-    state.eliminate_core(&mut active, &mut partition)?;
+    let (mut row_q, mut col_q) = seed_singletons(
+        lp.row_count_u32(),
+        lp.var_count_u32(),
+        &state.row_class,
+        &state.col_class,
+        &active,
+    );
+    state.eliminate_singletons(
+        &mut active,
+        &mut partition,
+        &mut row_q,
+        &mut col_q,
+        &mut control,
+    )?;
+    state.eliminate_core(&mut active, &mut partition, &mut control)?;
     Ok(partition)
 }
 
@@ -145,38 +183,15 @@ impl<'a> CrashState<'a> {
         ))
     }
 
-    fn seed_singletons(
-        &self,
-        active: &ActiveSubmatrix,
-    ) -> (SingletonQueues<LpRow>, SingletonQueues<LpCol>) {
-        let mut row_q = SingletonQueues::new(self.lp.row_count_u32());
-        for (row, &deg) in active.row_deg.iter() {
-            if deg == 1
-                && let Some(&class) = self.row_class.get(row)
-                && !class.is_excluded()
-            {
-                row_q.push(class.priority(), row);
-            }
-        }
-        let mut col_q = SingletonQueues::new(self.lp.var_count_u32());
-        for (col, &deg) in active.col_deg.iter() {
-            if deg == 1
-                && active.cols.contains(col)
-                && let Some(&class) = self.col_class.get(col)
-            {
-                col_q.push(class.priority(), col);
-            }
-        }
-        (row_q, col_q)
-    }
-
     fn eliminate_singletons(
         &self,
         active: &mut ActiveSubmatrix,
         partition: &mut Partition,
         row_q: &mut SingletonQueues<LpRow>,
         col_q: &mut SingletonQueues<LpCol>,
+        control: &mut Option<&mut RunControl<'_>>,
     ) -> Result<(), Error> {
+        let mut pending_ops = 0_u64;
         loop {
             let pick_col = match (col_q.top_priority(), row_q.top_priority()) {
                 (Some(cp), Some(rp)) => cp > rp,
@@ -184,13 +199,24 @@ impl<'a> CrashState<'a> {
                 (None, Some(_)) => false,
                 (None, None) => break,
             };
+            pending_ops = pending_ops.saturating_add(1);
             if pick_col {
                 if let Some(col) = col_q.pop() {
-                    self.try_col_singleton(col, active, partition, row_q, col_q)?;
+                    pending_ops = pending_ops.saturating_add(
+                        self.try_col_singleton(col, active, partition, row_q, col_q)?,
+                    );
                 }
             } else if let Some(row) = row_q.pop() {
-                self.try_row_singleton(row, active, partition, row_q, col_q)?;
+                pending_ops = pending_ops
+                    .saturating_add(self.try_row_singleton(row, active, partition, row_q, col_q)?);
             }
+            if pending_ops >= 256 {
+                meter_crash(control, pending_ops)?;
+                pending_ops = 0;
+            }
+        }
+        if pending_ops > 0 {
+            meter_crash(control, pending_ops)?;
         }
         Ok(())
     }
@@ -202,28 +228,27 @@ impl<'a> CrashState<'a> {
         partition: &mut Partition,
         row_q: &mut SingletonQueues<LpRow>,
         col_q: &mut SingletonQueues<LpCol>,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         if !active.cols.contains(col) || active.col_deg.get(col).copied() != Some(1) {
-            return Ok(());
+            return Ok(0);
         }
-        let Some((row, abs_a)) = self.unique_active_row(col, active)? else {
-            return Ok(());
+        let Some((row, abs_a)) = unique_active_row(self.lp, col, active)? else {
+            return Ok(0);
         };
         let r_class = self
             .row_class
             .get(row)
             .copied()
             .ok_or(Error::DimensionMismatch)?;
-        let max_a = self
-            .col_max
-            .get(col)
-            .copied()
-            .ok_or(Error::DimensionMismatch)?;
-        if r_class.is_excluded() || !is_good_pivot(abs_a, max_a) {
-            return Ok(());
+        if r_class.is_excluded() {
+            return Ok(0);
         }
-        self.apply_pivot(row, col, partition)?;
-        self.deactivate_pair(row, col, active, Some((row_q, col_q)), None)
+        let mut target = SingletonTarget {
+            active,
+            partition,
+            singletons: (row_q, col_q),
+        };
+        self.try_singleton_pivot(row, col, abs_a, &mut target)
     }
 
     fn try_row_singleton(
@@ -233,37 +258,58 @@ impl<'a> CrashState<'a> {
         partition: &mut Partition,
         row_q: &mut SingletonQueues<LpRow>,
         col_q: &mut SingletonQueues<LpCol>,
-    ) -> Result<(), Error> {
-        if !active.rows.contains(row) || active.row_deg.get(row).copied() != Some(1) {
-            return Ok(());
-        }
-        let r_class = self
+    ) -> Result<u64, Error> {
+        let row_excluded = self
             .row_class
             .get(row)
             .copied()
-            .ok_or(Error::DimensionMismatch)?;
-        if r_class.is_excluded() {
-            return Ok(());
+            .ok_or(Error::DimensionMismatch)?
+            .is_excluded();
+        if !active.rows.contains(row) || active.row_deg.get(row).copied() != Some(1) || row_excluded
+        {
+            return Ok(0);
         }
-        let Some((col, abs_a)) = self.unique_active_col(row, active)? else {
-            return Ok(());
+        let Some((col, abs_a)) = unique_active_col(self.lp, row, active)? else {
+            return Ok(0);
         };
+        let mut target = SingletonTarget {
+            active,
+            partition,
+            singletons: (row_q, col_q),
+        };
+        self.try_singleton_pivot(row, col, abs_a, &mut target)
+    }
+
+    fn try_singleton_pivot(
+        &self,
+        row: LpRow,
+        col: LpCol,
+        abs_a: f64,
+        target: &mut SingletonTarget<'_>,
+    ) -> Result<u64, Error> {
         let max_a = self
             .col_max
             .get(col)
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         if !is_good_pivot(abs_a, max_a) {
-            return Ok(());
+            return Ok(0);
         }
-        self.apply_pivot(row, col, partition)?;
-        self.deactivate_pair(row, col, active, Some((row_q, col_q)), None)
+        self.apply_pivot(row, col, target.partition)?;
+        self.deactivate_pair(
+            row,
+            col,
+            target.active,
+            Some((target.singletons.0, target.singletons.1)),
+            None,
+        )
     }
 
     fn eliminate_core(
         &self,
         active: &mut ActiveSubmatrix,
         partition: &mut Partition,
+        control: &mut Option<&mut RunControl<'_>>,
     ) -> Result<(), Error> {
         let mut heap: CoreHeap = BinaryHeap::new();
         for (row, &deg) in active.row_deg.iter() {
@@ -276,11 +322,23 @@ impl<'a> CrashState<'a> {
             }
         }
         let mut exclude_buf = Vec::new();
+        let mut pending_ops = 0_u64;
+        let bump = |pending: &mut u64, delta: u64, ctrl: &mut Option<&mut RunControl<'_>>| {
+            *pending = pending.saturating_add(delta);
+            if *pending >= 256 {
+                let charge = *pending;
+                *pending = 0;
+                return meter_crash(ctrl, charge);
+            }
+            Ok(())
+        };
         while let Some((_, Reverse(queued_deg), Reverse(row))) = heap.pop() {
             if !active.rows.contains(row) || active.row_deg.get(row).copied() != Some(queued_deg) {
+                bump(&mut pending_ops, 1, control)?;
                 continue;
             }
             let Some(col) = self.best_row_pivot(row, active)? else {
+                bump(&mut pending_ops, 1, control)?;
                 continue;
             };
             self.apply_pivot(row, col, partition)?;
@@ -291,15 +349,24 @@ impl<'a> CrashState<'a> {
                     exclude_buf.push(other);
                 }
             }
-            self.deactivate_pair(row, col, active, None, Some(&mut heap))?;
+            let mut delta = self.deactivate_pair(row, col, active, None, Some(&mut heap))?;
             for &other in &exclude_buf {
                 if active.cols.remove(other) {
                     if let Some(d) = active.col_deg.get_mut(other) {
                         *d = 0;
                     }
-                    self.decrement_rows_in_col(other, active, None, Some(&mut heap))?;
+                    delta = delta.saturating_add(self.decrement_rows_in_col(
+                        other,
+                        active,
+                        None,
+                        Some(&mut heap),
+                    )?);
                 }
             }
+            bump(&mut pending_ops, delta, control)?;
+        }
+        if pending_ops > 0 {
+            meter_crash(control, pending_ops)?;
         }
         Ok(())
     }
@@ -347,12 +414,8 @@ impl<'a> CrashState<'a> {
             .lp
             .col_bounds(logical_col(self.var_count, row)?)
             .ok_or(Error::DimensionMismatch)?;
-        let leaving_status = nonbasic_status(range, 0.0, self.mode);
-        let _ = partition.swap(
-            Position::new(row.get()),
-            structural_col(col),
-            leaving_status,
-        )?;
+        let leaving = nonbasic_status(range, 0.0, self.mode);
+        let _ = partition.swap(Position::new(row.get()), structural_col(col), leaving)?;
         Ok(())
     }
 
@@ -363,7 +426,7 @@ impl<'a> CrashState<'a> {
         active: &mut ActiveSubmatrix,
         singletons: Option<(&mut SingletonQueues<LpRow>, &mut SingletonQueues<LpCol>)>,
         heap: Option<&mut CoreHeap>,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let _ = active.rows.remove(row);
         let _ = active.cols.remove(col);
         if let Some(d) = active.row_deg.get_mut(row) {
@@ -377,6 +440,7 @@ impl<'a> CrashState<'a> {
             None => (None, None),
         };
         let (cols, vals) = self.lp.row(row).ok_or(Error::DimensionMismatch)?;
+        let mut touched = usize_to_u64(cols.len());
         for (&other, &val) in cols.iter().zip(vals) {
             if !is_nonzero(val) || !active.cols.contains(other) {
                 continue;
@@ -391,7 +455,8 @@ impl<'a> CrashState<'a> {
                 }
             }
         }
-        self.decrement_rows_in_col(col, active, row_q, heap)
+        touched = touched.saturating_add(self.decrement_rows_in_col(col, active, row_q, heap)?);
+        Ok(touched)
     }
 
     fn decrement_rows_in_col(
@@ -400,7 +465,7 @@ impl<'a> CrashState<'a> {
         active: &mut ActiveSubmatrix,
         mut row_q: Option<&mut SingletonQueues<LpRow>>,
         mut heap: Option<&mut CoreHeap>,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let (rows, vals) = self.lp.col(col).ok_or(Error::DimensionMismatch)?;
         for (&other, &val) in rows.iter().zip(vals) {
             if !is_nonzero(val) || !active.rows.contains(other) {
@@ -429,34 +494,6 @@ impl<'a> CrashState<'a> {
                 h.push((class.priority(), Reverse(next), Reverse(other)));
             }
         }
-        Ok(())
-    }
-
-    fn unique_active_row(
-        &self,
-        col: LpCol,
-        active: &ActiveSubmatrix,
-    ) -> Result<Option<(LpRow, f64)>, Error> {
-        let (rows, vals) = self.lp.col(col).ok_or(Error::DimensionMismatch)?;
-        for (&row, &val) in rows.iter().zip(vals) {
-            if is_nonzero(val) && active.rows.contains(row) {
-                return Ok(Some((row, val.abs())));
-            }
-        }
-        Ok(None)
-    }
-
-    fn unique_active_col(
-        &self,
-        row: LpRow,
-        active: &ActiveSubmatrix,
-    ) -> Result<Option<(LpCol, f64)>, Error> {
-        let (cols, vals) = self.lp.row(row).ok_or(Error::DimensionMismatch)?;
-        for (&col, &val) in cols.iter().zip(vals) {
-            if is_nonzero(val) && active.cols.contains(col) {
-                return Ok(Some((col, val.abs())));
-            }
-        }
-        Ok(None)
+        Ok(usize_to_u64(rows.len()))
     }
 }

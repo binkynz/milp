@@ -19,8 +19,7 @@ use crate::types::{Error, RunControl};
 
 const DEFAULT_MIN_ROWS_FOR_SPLIT: usize = 32;
 const DEFAULT_MIN_COL_NNZ_FLOOR: usize = 20;
-const DEFAULT_MIN_COL_NNZ_CAP: usize = 128;
-const DEFAULT_MAX_DENSE_COLS: usize = 64;
+const SMW_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Deterministic dense-hub postponement threshold shared by quotient-graph AMD/AMF and Nested
 /// Dissection (`max(64, 6 * floor(sqrt(dim)))`).
@@ -40,11 +39,6 @@ pub(super) fn next_stamp(mark: &mut [usize], stamp: &mut usize) -> usize {
     *stamp
 }
 
-/// Charges accumulated `ops_acc` to `control` under `family` once it reaches `threshold`.
-///
-/// # Errors
-///
-/// Returns [`Error::LimitReached`] when `control` stops.
 pub(super) fn charge_if_large(
     ops_acc: &mut u64,
     threshold: u64,
@@ -52,11 +46,29 @@ pub(super) fn charge_if_large(
     control: &mut RunControl<'_>,
 ) -> Result<(), Error> {
     if *ops_acc >= threshold {
-        let charge = *ops_acc;
-        *ops_acc = 0;
-        control.charge_ops_or_stop(family, Ops::new(charge))?;
+        flush_ops(ops_acc, family, control)?;
     }
     Ok(())
+}
+
+/// Flushes all accumulated `ops_acc` to `control` under `family` (block-calibrated for
+/// [`CounterFamily::Factorisation`]).
+pub(super) fn flush_ops(
+    ops_acc: &mut u64,
+    family: CounterFamily,
+    control: &mut RunControl<'_>,
+) -> Result<(), Error> {
+    if *ops_acc == 0 {
+        return Ok(());
+    }
+    let charge = *ops_acc;
+    *ops_acc = 0;
+    let scaled = if matches!(family, CounterFamily::Factorisation) {
+        charge.div_ceil(super::cholesky::FACTOR_BLOCK_FLOPS).max(1)
+    } else {
+        charge
+    };
+    control.charge_ops_or_stop(family, Ops::new(scaled))
 }
 
 /// Permutation pair mapping between original row indices and elimination order.
@@ -191,50 +203,87 @@ impl DenseSplit {
         u32::try_from(idx).is_ok_and(|raw| self.mask.contains(StdCol::new(raw)))
     }
 
-    /// Detects dense columns using capped thresholds calibrated so medium-dense linking columns
-    /// in large sparse LPs are routed through SMW rather than inducing dense Cholesky fill-in.
+    /// Detects dense columns via a continuous clique-fill vs incremental Schur flop cost test
+    /// bounded only by an explicit memory budget (no fixed dense-column ceiling).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::DimensionMismatch`] if column counts overflow `u32`.
-    pub(super) fn detect(std_lp: &StandardForm) -> Result<Self, Error> {
-        let min_nnz =
-            (std_lp.row_count / 10).clamp(DEFAULT_MIN_COL_NNZ_FLOOR, DEFAULT_MIN_COL_NNZ_CAP);
-        let max_cols = DEFAULT_MAX_DENSE_COLS.min(std_lp.row_count / 4);
-        Self::detect_with_threshold(std_lp, DEFAULT_MIN_ROWS_FOR_SPLIT, min_nnz, max_cols)
+    /// Returns [`Error::DimensionMismatch`] on overflow or [`Error::LimitReached`] on stop.
+    pub(super) fn detect_metered(
+        std_lp: &StandardForm,
+        control: &mut RunControl<'_>,
+    ) -> Result<Self, Error> {
+        Self::detect_fill_guided(std_lp, Some(control))
     }
 
-    /// Detects dense columns with explicit thresholds (also used directly in unit tests).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if column counts overflow `u32`.
-    pub(super) fn detect_with_threshold(
+    fn detect_fill_guided(
         std_lp: &StandardForm,
-        min_rows: usize,
-        min_col_nnz: usize,
-        max_dense_cols: usize,
+        mut control: Option<&mut RunControl<'_>>,
     ) -> Result<Self, Error> {
         let col_u32 =
             crate::types::checked_u32(std_lp.col_count(), milp_core::index::TableKind::Columns)?;
-        if std_lp.row_count < min_rows || max_dense_cols == 0 {
+        let rows_m = std_lp.row_count;
+        if rows_m < DEFAULT_MIN_ROWS_FOR_SPLIT {
             return Ok(Self::empty(col_u32));
         }
-
-        let mut cands: Vec<(usize, usize)> = Vec::new();
+        let mut cands = Vec::new();
+        let mut ops_acc = 0_u64;
         for idx in 0..std_lp.col_count() {
-            let (rows, _) = std_lp.col(idx)?;
-            if rows.len() >= min_col_nnz {
-                cands.push((rows.len(), idx));
+            let deg = std_lp.col(idx)?.0.len();
+            if deg >= DEFAULT_MIN_COL_NNZ_FLOOR {
+                cands.push((deg, idx));
+            }
+            ops_acc = ops_acc.saturating_add(1);
+            if ops_acc >= 4096
+                && let Some(ref mut ctrl) = control
+            {
+                let charge = ops_acc.div_ceil(16);
+                ops_acc = 0;
+                ctrl.charge_ops_or_stop(CounterFamily::Detection, Ops::new(charge))?;
             }
         }
-        // Deterministically pick densest columns first, breaking ties by lowest index.
+        if ops_acc > 0
+            && let Some(ctrl) = control
+        {
+            ctrl.charge_ops_or_stop(CounterFamily::Detection, Ops::new(ops_acc.div_ceil(16)))?;
+        }
+        // Deterministically evaluate densest columns first, breaking ties by lowest index.
         cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        cands.truncate(max_dense_cols);
+        let (max_by_dim, m_u) = (rows_m / 2, u128::from(usize_to_u64(rows_m)));
+        let mut cols = Vec::new();
+        for (deg, idx) in cands {
+            let k = cols.len();
+            let next_k = k.saturating_add(1);
+            let bytes = next_k
+                .saturating_mul(rows_m)
+                .saturating_add(next_k.saturating_mul(next_k))
+                .saturating_mul(size_of::<f64>());
+            if k >= max_by_dim || bytes > SMW_MAX_BYTES {
+                break;
+            }
+            let (d_u, k_u, n_u) = (
+                u128::from(usize_to_u64(deg)),
+                u128::from(usize_to_u64(k)),
+                u128::from(usize_to_u64(next_k)),
+            );
+            let fill = d_u.saturating_mul(d_u.saturating_sub(1)) / 2;
+            let schur = m_u
+                .saturating_add(k_u.saturating_mul(d_u).saturating_mul(2))
+                .saturating_add(n_u.saturating_mul(n_u));
+            if fill > schur {
+                cols.push(idx);
+            } else {
+                break;
+            }
+        }
+        Self::from_cols(col_u32, cols)
+    }
 
-        let mut cols: Vec<usize> = cands.into_iter().map(|(_, idx)| idx).collect();
+    /// Constructs a [`DenseSplit`] from an explicit sorted list of column indices.
+    pub(super) fn from_cols(col_count: u32, mut cols: Vec<usize>) -> Result<Self, Error> {
         cols.sort_unstable();
-        let mut mask = BitSet::new(col_u32);
+        cols.dedup();
+        let mut mask = BitSet::new(col_count);
         for &idx in &cols {
             let raw = crate::types::checked_u32(idx, milp_core::index::TableKind::Columns)?;
             let _ = mask.insert(StdCol::new(raw));
@@ -314,10 +363,7 @@ impl ScoreQueue {
             }
             charge_if_large(&mut ops_acc, 4096, CounterFamily::Factorisation, control)?;
         }
-        if ops_acc > 0 {
-            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
-        }
-        Ok(())
+        flush_ops(&mut ops_acc, CounterFamily::Factorisation, control)
     }
 }
 
@@ -374,8 +420,8 @@ pub(super) fn run_quotient_ordering(
         let ops = graph.eliminate_pivot(pivot, &mut scratch, &mut queue, &score_fn, control)?;
         ops_acc = ops_acc.saturating_add(ops);
         step = step.saturating_add(1);
-        if ops_acc >= 512 || step.trailing_zeros() >= 5 {
-            let charge = ops_acc.max(1);
+        if ops_acc >= 4096 || step.trailing_zeros() >= 5 {
+            let charge = ops_acc.div_ceil(super::cholesky::FACTOR_BLOCK_FLOPS).max(1);
             ops_acc = 0;
             control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(charge))?;
         }
@@ -384,9 +430,7 @@ pub(super) fn run_quotient_ordering(
         *inv_perm.get_mut(hub).ok_or(Error::DimensionMismatch)? = perm.len();
         perm.push(hub);
     }
-    if ops_acc > 0 {
-        control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
-    }
+    flush_ops(&mut ops_acc, CounterFamily::Factorisation, control)?;
 
     Ordering::new(perm, inv_perm)
 }

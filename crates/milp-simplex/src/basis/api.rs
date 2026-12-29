@@ -139,7 +139,7 @@ impl Basis {
     }
 }
 
-/// Pivot specification paired with an explicit pivot magnitude floor.
+/// Pivot specification paired with an explicit pivot magnitude floor and one-shot cache flag.
 #[derive(Clone, Copy, Debug)]
 #[expect(
     clippy::redundant_pub_crate,
@@ -150,9 +150,86 @@ pub(crate) struct FloorPivot {
     pub(crate) spec: PivotSpec,
     /// Strict lower bound on `|pivot|` required for this exchange.
     pub(crate) floor: f64,
+    /// One-shot authorization to consume `scratch.cached_spike` from an immediately preceding
+    /// `ftran_for_pivot` on this same basis.
+    pub(crate) use_cached_spike: bool,
+}
+
+/// Output and scratch workspace for [`Basis::ftran_for_pivot`].
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared within crate with simplex drivers"
+)]
+pub(crate) struct PivotFtranIo<'a> {
+    /// Output solution vector.
+    pub(crate) out: &'a mut Scattered<Position, f64>,
+    /// Reusable solve scratch carrying the one-shot spike cache.
+    pub(crate) scratch: &'a mut SolveScratch,
 }
 
 impl Basis {
+    /// Solves `B x = rhs` for dual steepest-edge `tau` using its dedicated `reach_ema` tracker.
+    pub(crate) fn ftran_tau(
+        &self,
+        rhs: &Scattered<LpRow, f64>,
+        out: &mut Scattered<Position, f64>,
+        policy: &Policy,
+        scratch: &mut SolveScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        let factor = self.require_factor()?;
+        super::solve::ftran_tau_sparse(factor, rhs, out, policy.zero_tol(), scratch)?;
+        if self.precision == FactorPrecision::Dd {
+            super::dd_refine::refine_ftran(factor, rhs, out, policy.zero_tol(), scratch, control)?;
+        }
+        Self::charge_solve(control, out.touched_count())
+    }
+
+    /// Extracts `entering` and solves `B x = a_entering`, caching the post-`L`/eta spike vector
+    /// in `io.scratch` so a subsequent `pivot_with_floor` skips duplicate extraction and solves.
+    pub(crate) fn ftran_for_pivot(
+        &self,
+        lp: &ScaledLp,
+        entering: Col,
+        policy: &Policy,
+        io: PivotFtranIo<'_>,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        let PivotFtranIo { out, scratch } = io;
+        let factor = self.require_factor()?;
+        scratch.cached_spike.invalidate();
+        let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
+        let res = Self::extract_col_scaled(lp, entering, &mut spike).and_then(|()| {
+            if self.precision == FactorPrecision::F64 {
+                super::solve::ftran_for_pivot_sparse(
+                    factor,
+                    &spike,
+                    out,
+                    policy.zero_tol(),
+                    (entering, self.factor_gen),
+                    scratch,
+                )
+            } else {
+                super::solve::ftran_sparse(factor, &spike, out, policy.zero_tol(), scratch)?;
+                super::dd_refine::refine_ftran(
+                    factor,
+                    &spike,
+                    out,
+                    policy.zero_tol(),
+                    scratch,
+                    control,
+                )
+            }
+        });
+        spike.clear();
+        scratch.marks_row = spike;
+        if let Err(err) = res {
+            scratch.cached_spike.invalidate();
+            return Err(err);
+        }
+        Self::charge_solve(control, out.touched_count())
+    }
+
     /// Configures the factorization precision tier. Switching to [`FactorPrecision::Dd`] clears
     /// any cached factor that lacks a basis-column snapshot while preserving the active partition.
     pub fn set_precision(&mut self, precision: FactorPrecision) {
@@ -179,42 +256,66 @@ impl Basis {
         let FloorPivot {
             spec,
             floor: pivot_floor,
+            use_cached_spike,
         } = req;
         if !pivot_floor.is_finite() || pivot_floor.total_cmp(&0.0).is_le() {
+            scratch.cached_spike.invalidate();
             return Err(Error::NumericalFailure {
                 stage: Stage::Factorization,
             });
         }
         let _ = self.require_factor()?;
         validate_pivot_spec(&self.partition, spec)?;
-        let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
-        let update_res = Self::extract_col_scaled(lp, spec.entering, &mut spike).and_then(|()| {
+        let use_cached = use_cached_spike
+            && self.precision == FactorPrecision::F64
+            && scratch.cached_spike.matches(spec.entering, self.factor_gen);
+        let (update_res, spike_nnz) = if use_cached {
             let factor = self.factor.as_mut().ok_or(Error::NumericalFailure {
                 stage: Stage::Factorization,
             })?;
-            super::eta::push_update(
+            let nnz = scratch.cached_spike.touched().len();
+            let res = super::eta::push_update_cached(
                 factor,
                 spec.leaving,
-                &spike,
+                &scratch.cached_spike,
                 pivot_floor,
                 policy.zero_tol(),
-                scratch,
-            )
-        });
-        let spike_nnz = spike.touched_count();
-        let dd_res = if update_res.is_ok()
-            && let Some(dd_basis) = self.factor.as_mut().and_then(|f| f.dd_basis.as_mut())
-        {
-            dd_basis.replace_col(spec.leaving, &spike)
+                &mut scratch.eta_elim,
+            );
+            (res, nnz)
         } else {
-            Ok(())
+            let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
+            let res = Self::extract_col_scaled(lp, spec.entering, &mut spike).and_then(|()| {
+                let factor = self.factor.as_mut().ok_or(Error::NumericalFailure {
+                    stage: Stage::Factorization,
+                })?;
+                super::eta::push_update(
+                    factor,
+                    spec.leaving,
+                    &spike,
+                    pivot_floor,
+                    policy.zero_tol(),
+                    scratch,
+                )
+            });
+            let nnz = spike.touched_count();
+            let dd_res = if res.is_ok()
+                && let Some(dd_basis) = self.factor.as_mut().and_then(|f| f.dd_basis.as_mut())
+            {
+                dd_basis.replace_col(spec.leaving, &spike)
+            } else {
+                Ok(())
+            };
+            spike.clear();
+            scratch.marks_row = spike;
+            if let Err(err) = dd_res {
+                scratch.cached_spike.invalidate();
+                self.clear_factor(RefactorReason::BasisReset);
+                return Err(err);
+            }
+            (res, nnz)
         };
-        spike.clear();
-        scratch.marks_row = spike;
-        if let Err(err) = dd_res {
-            self.clear_factor(RefactorReason::BasisReset);
-            return Err(err);
-        }
+        scratch.cached_spike.invalidate();
 
         match update_res {
             Ok(()) => {
@@ -222,6 +323,7 @@ impl Basis {
                     .partition
                     .swap(spec.leaving, spec.entering, spec.leaving_status)?;
                 self.singular_slots.remove(spec.leaving);
+                self.factor_gen = self.factor_gen.wrapping_add(1);
                 let _ = control.record(
                     CounterFamily::Update,
                     Ops::new(usize_to_u64(spike_nnz.max(1))),

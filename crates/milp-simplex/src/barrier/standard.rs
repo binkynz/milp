@@ -2,14 +2,15 @@
 //! `A x = b` (`Lower`, `Boxed`, `Free`) with fixed-variable elimination and exact back-mapping
 //! to [`BarrierPoint`] in `ScaledLp` extended `(Col, LpRow)` space.
 
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::{IndexVec, define_index_id};
 use milp_core::sparse::Lines;
 use milp_core::units::Peak;
-use milp_core::util::f64_max;
+use milp_core::util::{f64_max, usize_to_u64};
 
 use super::point::BarrierPoint;
 use crate::lp::ScaledLp;
-use crate::types::{Col, Error, LpCol, LpRow, Stage, logical_col};
+use crate::types::{Col, Error, LpCol, LpRow, RunControl, Stage, logical_col};
 
 define_index_id! {
     /// Column index inside the internal barrier [`StandardForm`].
@@ -72,19 +73,25 @@ pub(super) struct StandardForm {
 
 impl StandardForm {
     /// Transforms `lp` into internal standard form, eliminating fixed columns into `rhs` and
-    /// detecting immediately infeasible empty rows.
+    /// detecting immediately infeasible empty rows, charging setup work to `control`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::Capacity`], [`Error::Sparse`], or
-    /// [`Error::NumericalFailure`] on invalid or non-finite inputs.
-    pub(super) fn from_scaled(lp: &ScaledLp, feas_tol: f64) -> Result<StandardResult, Error> {
+    /// Returns [`Error::LimitReached`] on stop, or [`Error::DimensionMismatch`],
+    /// [`Error::Capacity`], [`Error::Sparse`], or [`Error::NumericalFailure`].
+    pub(super) fn from_scaled_metered(
+        lp: &ScaledLp,
+        feas_tol: f64,
+        control: &mut RunControl<'_>,
+    ) -> Result<StandardResult, Error> {
         let var_count = lp.var_count();
         let row_count = lp.row_count();
-        let row_u32 = lp.row_count_u32();
         let total = var_count
             .checked_add(row_count)
             .ok_or(Error::DimensionMismatch)?;
+        let setup_ops = usize_to_u64(lp.by_col().nnz().saturating_add(total)).div_ceil(32);
+        control.charge_ops_or_stop(CounterFamily::Setup, Ops::new(setup_ops.max(1)))?;
+        let row_u32 = lp.row_count_u32();
         if lp.bounds().len() != total || lp.min_costs().len() != total {
             return Err(Error::DimensionMismatch);
         }

@@ -2,10 +2,10 @@
 
 use core::num::{NonZeroU32, NonZeroUsize};
 
-use milp_core::clock::{CounterFamily, Ops};
+use milp_core::clock::CounterFamily;
 use milp_core::util::usize_to_u64;
 
-use super::{Adjacency, Ordering, charge_if_large, dense_hub_threshold, next_stamp};
+use super::{Adjacency, Ordering, charge_if_large, dense_hub_threshold, flush_ops, next_stamp};
 use crate::types::{Error, RunControl};
 
 const ND_BASE_SIZE: usize = 64;
@@ -406,8 +406,6 @@ pub(in crate::barrier) fn compute_nd_ordering(
         }
         charge_if_large(&mut ops_acc, 4096, CounterFamily::Factorisation, control)?;
     }
-    if ops_acc > 0 {
-        control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
-    }
+    flush_ops(&mut ops_acc, CounterFamily::Factorisation, control)?;
     Ordering::new(work.perm, work.inv_perm)
 }

@@ -11,6 +11,7 @@ mod hsd;
 mod ordering;
 mod point;
 mod standard;
+mod supernode;
 mod symbolic;
 #[cfg(test)]
 mod tests;

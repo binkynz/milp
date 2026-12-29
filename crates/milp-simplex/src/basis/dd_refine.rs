@@ -179,7 +179,7 @@ pub(super) fn refine_btran(
         btran_residual,
         |fac, dr, dy, ws| {
             ws.ensure_dim(fac.dim())?;
-            btran_core(fac, dr, dy, 0.0, &mut ws.work, &mut ws.dfs)
+            btran_core(fac, dr, dy, 0.0, &mut ws.work, &mut ws.dfs_btran)
         },
     );
     scratch.dd_refine = dd_ws;

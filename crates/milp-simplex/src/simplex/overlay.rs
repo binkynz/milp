@@ -1,12 +1,11 @@
 //! Lazy deterministic cost and bound perturbation overlays.
 //!
 //! Unperturbed solves hold [`PerturbShifts::None`] with zero heap allocations. Perturbations are
-//! drawn deterministically from [`DeterministicRng`] and scaled by `dual_tol` / `primal_tol` with
-//! a bounded geometric schedule and a `10×` cumulative cap.
+//! drawn deterministically from [`milp_core::rng::DeterministicRng`] and scaled by `dual_tol` /
+//! `primal_tol` with a bounded geometric schedule and a `10×` cumulative cap.
 
 use milp_core::domain::BoundSide;
 use milp_core::index::IndexVec;
-use milp_core::rng::DeterministicRng;
 use milp_core::util::f64_max;
 
 use super::pricing::{effective_primal_tol, endpoint_value};
@@ -14,10 +13,23 @@ use super::schedule::ShiftState;
 use crate::lp::{ScaledLp, ScaledRange};
 use crate::types::{Col, Error, ModelError};
 
-/// Base multiplier applied to tolerance when sampling perturbations.
+/// Base multiplier applied to tolerance when sampling deterministic perturbations.
 const DEFAULT_BASE_MULT: f64 = 10.0;
-/// Maximum multiplier applied to tolerance across geometric escalation steps.
-const DEFAULT_MAX_MULT: f64 = 1e4;
+/// Maximum multiplier applied to tolerance across escalation rounds.
+const DEFAULT_MAX_MULT: f64 = 1e3;
+
+/// Pure integer splitmix64 mixing mapped deterministically into `[0.5, 1.5]`.
+#[inline]
+fn deterministic_col_scale(seed: u64, col_idx: u32, round: u32) -> f64 {
+    let mut x = seed
+        .wrapping_add(u64::from(col_idx).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(u64::from(round).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let frac = milp_core::util::u64_to_f64(x >> 40) / f64::from(1_u32 << 24);
+    0.5 + frac
+}
 
 /// Mutually exclusive lazy shift storage allocating dense O(1) arrays only once perturbed.
 #[derive(Clone, Debug)]
@@ -31,9 +43,9 @@ enum PerturbShifts {
 /// (primal) without allocating on clean solves.
 #[derive(Clone, Debug)]
 pub(super) struct PerturbOverlay {
-    rng: DeterministicRng,
+    seed: u64,
+    round: u32,
     factor: f64,
-    max_factor: f64,
     shifts: PerturbShifts,
     active_count: usize,
 }
@@ -43,9 +55,9 @@ impl PerturbOverlay {
     #[must_use]
     pub(super) const fn new(seed: u64) -> Self {
         Self {
-            rng: DeterministicRng::new(seed),
+            seed,
+            round: 0,
             factor: DEFAULT_BASE_MULT,
-            max_factor: DEFAULT_MAX_MULT,
             shifts: PerturbShifts::None,
             active_count: 0,
         }
@@ -136,19 +148,22 @@ impl PerturbOverlay {
             .filter_map(|(col, &shift)| (shift != 0.0).then_some((col, shift)))
     }
 
-    /// Samples a deterministic magnitude `factor * (1 + u) * base_tol`.
-    pub(super) fn next_magnitude(&mut self, base_tol: f64) -> f64 {
-        self.factor * (1.0 + self.rng.next_f64()) * base_tol
+    /// Deterministic index/hash-keyed magnitude `factor * h(seed, col, round) * base_tol`.
+    #[must_use]
+    pub(super) fn col_magnitude(&self, col: Col, base_tol: f64) -> f64 {
+        self.factor * deterministic_col_scale(self.seed, col.get(), self.round) * base_tol
     }
 
-    /// Scales the active perturbation factor upward by `ratio`, capped at `max_factor`.
+    /// Escalates the active perturbation factor upward by `ratio`, capped at `DEFAULT_MAX_MULT`,
+    /// and advances the deterministic round seed so subsequent shifts stay distinct.
     pub(super) fn escalate(&mut self, ratio: f64) {
         let next = self.factor * ratio;
-        self.factor = if next.is_finite() && next.total_cmp(&self.max_factor).is_lt() {
-            next
+        self.factor = if next.is_finite() && next.total_cmp(&DEFAULT_MAX_MULT).is_lt() {
+            f64_max(next, DEFAULT_BASE_MULT)
         } else {
-            self.max_factor
+            DEFAULT_MAX_MULT
         };
+        self.round = self.round.saturating_add(1);
     }
 
     /// Effective scaled bound range of `col`, falling back to `lp` when unshifted.

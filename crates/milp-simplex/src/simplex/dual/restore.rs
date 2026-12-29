@@ -1,99 +1,211 @@
 //! Dual simplex recovery, perturbation, cost-shift restoration, consistency checks, and
 //! factor-rebuild helpers.
 
+use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::f64_max;
 
 use super::bounds::{
     BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, is_real_dual_feasible, place_nonbasics,
 };
-use crate::basis::{Basis, RepairMode, Status};
+use crate::basis::{RepairMode, Status};
 use crate::simplex::overlay::PerturbOverlay;
 use crate::simplex::pricing::{effective_dual_tol, price_row_transpose};
-use crate::simplex::schedule::{LoopSchedule, ShiftState};
+use crate::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
+use crate::simplex::schedule::{LoopSchedule, PricingRule, ShiftState};
 use crate::simplex::weights::EdgeWeightEngine;
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Col, Error, Position, RunControl};
 
-const ACTIVITY_ROUNDOFF: f64 = 1e-11;
-const PERTURB_GEOM_STEP: f64 = 10.0;
+const PERTURB_ESCALATE_STEP: f64 = 3.0;
+const MIN_TOL_DENOM: f64 = 1e-12;
 
-/// Checks whether scaled row activities `A x - s` remain within tolerance of zero.
-pub(in crate::simplex) fn is_primal_consistent(ctx: SolveContext<'_>, state: &EngineState) -> bool {
-    let largest = state.iterate.primal.norm_inf();
-    let limit = f64_max(1e-7, 100.0 * ctx.policy.zero_tol()) + ACTIVITY_ROUNDOFF * largest;
-    let residual = state.iterate.max_primal_residual(ctx.lp);
-    residual.is_finite() && residual.total_cmp(&limit).is_le()
+/// Immutable dual phase and pricing rule context for leaving-row selection.
+#[derive(Clone, Copy)]
+pub(in crate::simplex) struct SelectLeavingEnv<'a> {
+    pub(in crate::simplex) ctx: SolveContext<'a>,
+    pub(in crate::simplex) state: &'a EngineState,
+    pub(in crate::simplex) weights: &'a EdgeWeightEngine<Position>,
+    pub(in crate::simplex) phase: DualPhase,
+    pub(in crate::simplex) rule: PricingRule,
 }
 
-/// Checks whether `ws.rho^T B = e_{leaving.position}^T` within relative tolerance `1e-7`.
-pub(in crate::simplex) fn is_pivot_row_consistent(
-    ctx: SolveContext<'_>,
-    state: &EngineState,
-    leaving: LeavingRow,
-    ws: &mut SimplexWorkspace,
-) -> Result<bool, Error> {
-    let basic_count = state.basis.partition().row_count();
-    for pos_idx in 0..basic_count {
-        let pos = Position::new(crate::types::checked_u32(
-            pos_idx,
-            milp_core::index::TableKind::IndexTable,
-        )?);
-        let col = state
-            .basis
-            .partition()
-            .basic_col(pos)
-            .ok_or(Error::DimensionMismatch)?;
-        Basis::extract_col_scaled(ctx.lp, col, &mut ws.work_col)?;
-        let mut error = if pos == leaving.position { -1.0 } else { 0.0 };
-        let mut magnitude = 1.0;
-        for &row in ws.work_col.touched() {
-            let entry = ws.work_col.get(row).ok_or(Error::DimensionMismatch)?;
-            let mult = ws.rho.get(row).ok_or(Error::DimensionMismatch)?;
-            let term = entry * mult;
-            error += term;
-            magnitude += term.abs();
+/// Selects the leaving primal-infeasible row from the indexed max-heap (skipping rejected rows),
+/// falling back to an unweighted max-infeasibility scan with multiplication comparisons
+/// (`infeas^2 > best_score * weight`) when large weights hide a truly infeasible row.
+pub(in crate::simplex) fn select_leaving_row(
+    env: SelectLeavingEnv<'_>,
+    row_heap: &mut InfeasibleRowHeap,
+    control: &mut RunControl<'_>,
+) -> Result<Option<LeavingRow>, Error> {
+    let SelectLeavingEnv {
+        ctx,
+        state,
+        weights,
+        phase,
+        rule,
+    } = env;
+    let aux_bounds = phase.aux_bounds();
+    let primal_tol = ctx.policy.primal_tol();
+    let floor = weights.floor();
+    let mut ops = 0_u64;
+
+    if rule == PricingRule::Bland {
+        let mut best: Option<LeavingRow> = None;
+        for entry in row_heap.entries() {
+            ops = ops.saturating_add(1);
+            if row_heap.is_rejected(entry.pos) {
+                continue;
+            }
+            let Some(row) = inspect_leaving_row(ctx.lp, state, aux_bounds, entry.pos, primal_tol)?
+            else {
+                continue;
+            };
+            if best.is_none_or(|cur| row.col < cur.col) {
+                best = Some(row);
+            }
         }
-        if !error.is_finite() || error.abs().total_cmp(&(1e-7 * magnitude)).is_gt() {
-            return Ok(false);
+        let _ = control.record(CounterFamily::Scan, Ops::new(ops.max(1)));
+        return Ok(best);
+    }
+
+    while let Some(top) = row_heap.pop_best() {
+        ops = ops.saturating_add(1);
+        if row_heap.is_rejected(top.pos) {
+            continue;
+        }
+        let Some(row) = inspect_leaving_row(ctx.lp, state, aux_bounds, top.pos, primal_tol)? else {
+            continue;
+        };
+        let w = f64_max(weights.weight_checked(top.pos)?, floor);
+        let (_, score) = dual_row_score(row.excess, row.tol, w, floor);
+        if score.total_cmp(&1.0).is_le() {
+            let _ = control.record(CounterFamily::Scan, Ops::new(ops.max(1)));
+            return select_unweighted_fallback(env, row_heap, row, control);
+        }
+        row_heap.update(top.pos, row.col, score)?;
+        let _ = control.record(CounterFamily::Scan, Ops::new(ops.max(1)));
+        return Ok(Some(row));
+    }
+
+    let _ = control.record(CounterFamily::Scan, Ops::new(ops.max(1)));
+    Ok(None)
+}
+
+/// Fallback scan using `infeas^2 > best_score * weight` multiplication to avoid divisions unless
+/// a strictly better candidate is found.
+fn select_unweighted_fallback(
+    env: SelectLeavingEnv<'_>,
+    row_heap: &mut InfeasibleRowHeap,
+    seed: LeavingRow,
+    control: &mut RunControl<'_>,
+) -> Result<Option<LeavingRow>, Error> {
+    let SelectLeavingEnv {
+        ctx,
+        state,
+        weights,
+        phase,
+        ..
+    } = env;
+    let aux_bounds = phase.aux_bounds();
+    let floor = weights.floor();
+    let primal_tol = ctx.policy.primal_tol();
+    let mut best = seed;
+    let seed_ratio = seed.excess.abs() / f64_max(seed.tol, MIN_TOL_DENOM);
+    let mut best_infeas_sq = seed_ratio * seed_ratio;
+    let mut best_score = best_infeas_sq / f64_max(weights.weight_checked(seed.position)?, floor);
+    let seed_score = best_score;
+    let mut ops = 0_u64;
+    for entry in row_heap.entries() {
+        let pos = entry.pos;
+        if row_heap.is_rejected(pos) || pos == seed.position {
+            continue;
+        }
+        ops = ops.saturating_add(1);
+        let Some(row) = inspect_leaving_row(ctx.lp, state, aux_bounds, pos, primal_tol)? else {
+            continue;
+        };
+        let ratio = row.excess.abs() / f64_max(row.tol, MIN_TOL_DENOM);
+        let infeas_sq = ratio * ratio;
+        let w = f64_max(weights.weight_checked(pos)?, floor);
+        if infeas_sq.total_cmp(&(best_score * w)).is_gt() {
+            let score = infeas_sq / w;
+            best = row;
+            best_score = score;
+            best_infeas_sq = infeas_sq;
+        } else if infeas_sq.total_cmp(&best_infeas_sq).is_gt() && best_score.total_cmp(&1.0).is_le()
+        {
+            best = row;
+            best_infeas_sq = infeas_sq;
         }
     }
-    Ok(true)
+    if best.position != seed.position {
+        row_heap.update(seed.position, seed.col, seed_score)?;
+    }
+    row_heap.update(best.position, best.col, best_score)?;
+    let _ = control.record(CounterFamily::Scan, Ops::new(ops.max(1)));
+    Ok(Some(best))
 }
 
-/// Rebuilds the infeasible-row queue by scanning every basis slot.
+/// Rebuilds the indexed infeasible-row max-heap by scanning every basis slot.
 pub(in crate::simplex) fn enqueue_all_infeasible(
     ctx: SolveContext<'_>,
     state: &EngineState,
+    weights: &EdgeWeightEngine<Position>,
     aux_bounds: Option<BoxBounds>,
-    ws: &mut SimplexWorkspace,
+    row_heap: &mut InfeasibleRowHeap,
 ) -> Result<(), Error> {
-    ws.row_queue.clear();
-    for idx in 0..state.basis.partition().row_count() {
+    let row_count = state.basis.partition().row_count();
+    let row_u32 = ctx.lp.row_count_u32();
+    row_heap.ensure_dim(row_u32)?;
+    row_heap.clear();
+    let floor = weights.floor();
+    for idx in 0..row_count {
         let pos = Position::new(crate::types::checked_u32(
             idx,
             milp_core::index::TableKind::IndexTable,
         )?);
-        if inspect_leaving_row(ctx.lp, state, aux_bounds, pos, ctx.policy.primal_tol())?.is_some() {
-            let _ = ws.row_queue.push(pos);
+        if row_heap.is_rejected(pos) {
+            continue;
+        }
+        if let Some(row) =
+            inspect_leaving_row(ctx.lp, state, aux_bounds, pos, ctx.policy.primal_tol())?
+        {
+            let (_, score) =
+                dual_row_score(row.excess, row.tol, weights.weight_checked(pos)?, floor);
+            row_heap.update(pos, row.col, score)?;
         }
     }
     Ok(())
 }
 
-/// Recomputes basic primal values and refreshes the entire infeasible-row queue.
+/// Mutable dual schedule, overlay, and workspace bundle (<= 3 `&mut` borrows).
+pub(in crate::simplex) struct DualLoopMut<'a> {
+    pub(in crate::simplex) overlay: &'a mut PerturbOverlay,
+    pub(in crate::simplex) schedule: &'a mut LoopSchedule,
+    pub(in crate::simplex) row_heap: &'a mut InfeasibleRowHeap,
+}
+
+/// Mutable engine, weight, and workspace bundle (<= 3 `&mut` borrows).
+pub(in crate::simplex) struct DualEngineMut<'a> {
+    pub(in crate::simplex) state: &'a mut EngineState,
+    pub(in crate::simplex) weights: &'a mut EdgeWeightEngine<Position>,
+    pub(in crate::simplex) ws: &'a mut SimplexWorkspace,
+}
+
+/// Recomputes basic primal values and refreshes the entire infeasible-row max-heap.
 pub(in crate::simplex) fn recompute_primals(
     ctx: SolveContext<'_>,
-    state: &mut EngineState,
     aux_bounds: Option<BoxBounds>,
+    eng: &mut DualEngineMut<'_>,
     schedule: &mut LoopSchedule,
-    ws: &mut SimplexWorkspace,
+    row_heap: &mut InfeasibleRowHeap,
     control: &mut RunControl<'_>,
 ) -> Result<(), Error> {
     schedule.reset_recompute();
-    state
+    eng.state
         .iterate
-        .recompute_primal(ctx.lp, &state.basis, ws, ctx.policy, control)?;
-    enqueue_all_infeasible(ctx, state, aux_bounds, ws)
+        .recompute_primal(ctx.lp, &eng.state.basis, eng.ws, ctx.policy, control)?;
+    enqueue_all_infeasible(ctx, eng.state, eng.weights, aux_bounds, row_heap)
 }
 
 /// Refactorizes the basis, repairing singular slots and preserving untouched dual weights.
@@ -119,32 +231,96 @@ pub(in crate::simplex) fn rebuild_dual_factor(
     Ok(intact)
 }
 
+/// Refreshes dual factorization, duals, active shifts, nonbasic statuses, and basic primals.
+pub(in crate::simplex) fn refresh_dual_state(
+    ctx: SolveContext<'_>,
+    phase: &mut DualPhase,
+    eng: &mut DualEngineMut<'_>,
+    loop_mut: &mut DualLoopMut<'_>,
+    control: &mut RunControl<'_>,
+) -> Result<(), Error> {
+    loop_mut.row_heap.clear_rejected();
+    eng.ws.ratio.clear_entry_penalties();
+    if !rebuild_dual_factor(ctx, eng.state, eng.weights, eng.ws, control)? {
+        *phase = settle_dual(ctx, eng, loop_mut, control)?;
+        return Ok(());
+    }
+    eng.state
+        .iterate
+        .recompute_duals(ctx.lp, &eng.state.basis, eng.ws, ctx.policy, control)?;
+    if phase.is_phase_one() && !loop_mut.schedule.is_shifted() {
+        if is_real_dual_feasible(ctx.lp, eng.state, ctx.policy.dual_tol())? {
+            *phase = DualPhase::phase_two(ctx.lp);
+        }
+        if !place_nonbasics(ctx.lp, eng.state, phase.aux_bounds(), ctx.policy.dual_tol())? {
+            *phase = settle_dual(ctx, eng, loop_mut, control)?;
+            return Ok(());
+        }
+        return recompute_primals(
+            ctx,
+            phase.aux_bounds(),
+            eng,
+            loop_mut.schedule,
+            loop_mut.row_heap,
+            control,
+        );
+    }
+    reapply_cost_shifts(ctx, eng.state, loop_mut.overlay, eng.ws, control)?;
+    if !place_nonbasics(ctx.lp, eng.state, phase.aux_bounds(), ctx.policy.dual_tol())?
+        && !shift_dual_violations(
+            ctx,
+            eng.state,
+            loop_mut.overlay,
+            loop_mut.schedule,
+            phase.cost_norm(ctx.lp),
+        )?
+    {
+        *phase = settle_dual(ctx, eng, loop_mut, control)?;
+        return Ok(());
+    }
+    recompute_primals(
+        ctx,
+        phase.aux_bounds(),
+        eng,
+        loop_mut.schedule,
+        loop_mut.row_heap,
+        control,
+    )
+}
+
 /// Clears cost shifts, recomputes exact duals, selects working vs box bounds, places nonbasics,
 /// and recomputes basic primals.
 pub(in crate::simplex) fn settle_dual(
     ctx: SolveContext<'_>,
-    state: &mut EngineState,
-    overlay: &mut PerturbOverlay,
-    schedule: &mut LoopSchedule,
-    ws: &mut SimplexWorkspace,
+    eng: &mut DualEngineMut<'_>,
+    loop_mut: &mut DualLoopMut<'_>,
     control: &mut RunControl<'_>,
 ) -> Result<DualPhase, Error> {
-    overlay.clear();
-    schedule.set_shift_state(ShiftState::Unshifted);
-    state
+    loop_mut.overlay.clear();
+    loop_mut.row_heap.clear_rejected();
+    eng.ws.ratio.clear_entry_penalties();
+    loop_mut.schedule.set_shift_state(ShiftState::Unshifted);
+    eng.state
         .iterate
-        .recompute_duals(ctx.lp, &state.basis, ws, ctx.policy, control)?;
-    let phase = if is_real_dual_feasible(ctx.lp, state, ctx.policy.dual_tol())? {
+        .recompute_duals(ctx.lp, &eng.state.basis, eng.ws, ctx.policy, control)?;
+    let phase = if is_real_dual_feasible(ctx.lp, eng.state, ctx.policy.dual_tol())? {
         DualPhase::phase_two(ctx.lp)
     } else {
         DualPhase::PhaseOne(BoxBounds::RECESSION)
     };
-    let _ = place_nonbasics(ctx.lp, state, phase.aux_bounds(), ctx.policy.dual_tol())?;
-    recompute_primals(ctx, state, phase.aux_bounds(), schedule, ws, control)?;
+    let _ = place_nonbasics(ctx.lp, eng.state, phase.aux_bounds(), ctx.policy.dual_tol())?;
+    recompute_primals(
+        ctx,
+        phase.aux_bounds(),
+        eng,
+        loop_mut.schedule,
+        loop_mut.row_heap,
+        control,
+    )?;
     Ok(phase)
 }
 
-/// Applies deterministic `dual_tol`-scaled geometric cost shifts to nonbasic columns.
+/// Applies small decreasing deterministic index/hash-keyed cost shifts to nonbasic columns.
 pub(in crate::simplex) fn apply_dual_perturbation(
     ctx: SolveContext<'_>,
     state: &EngineState,
@@ -160,7 +336,7 @@ pub(in crate::simplex) fn apply_dual_perturbation(
             continue;
         }
         let cost = ctx.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
-        let mag = overlay.next_magnitude(effective_dual_tol(base_tol, cost));
+        let mag = overlay.col_magnitude(col, effective_dual_tol(base_tol, cost));
         let sign = match status {
             Status::AtLower => 1.0,
             Status::AtUpper => -1.0,
@@ -174,7 +350,7 @@ pub(in crate::simplex) fn apply_dual_perturbation(
             overlay.add_cost_shift(col_count, col, sign * mag)?;
         }
     }
-    overlay.escalate(PERTURB_GEOM_STEP);
+    overlay.escalate(PERTURB_ESCALATE_STEP);
     schedule.set_shift_state(overlay.shift_state());
     Ok(())
 }

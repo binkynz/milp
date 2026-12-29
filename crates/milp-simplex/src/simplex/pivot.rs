@@ -38,6 +38,9 @@ pub(crate) struct PivotRequest {
     /// Strict lower bound on `|pivot_elem|` required for this exchange (`policy.pivot_tol()`
     /// unless a validated dual retry relaxed the floor).
     pub(crate) pivot_floor: f64,
+    /// One-shot authorization to consume `ws.solve.cached_spike` from an immediately preceding
+    /// `ftran_for_pivot` on this same basis.
+    pub(crate) use_cached_spike: bool,
 }
 
 /// Summary of an applied transactional pivot (changed rows are stored in `ws.ratio.changed_rows()`).
@@ -98,6 +101,7 @@ pub(crate) fn apply_pivot_tx(
         || !req.primal_step.is_finite()
         || !req.dual_step.is_finite()
     {
+        ws.solve.invalidate_spike();
         return Ok(PivotOutcome::SingularSlot(req.leaving));
     }
 
@@ -109,6 +113,7 @@ pub(crate) fn apply_pivot_tx(
         .ok_or(Error::DimensionMismatch)?;
     let entering_next = entering_cur + req.primal_step;
     if !entering_next.is_finite() {
+        ws.solve.invalidate_spike();
         return Ok(PivotOutcome::SingularSlot(req.leaving));
     }
 
@@ -130,6 +135,7 @@ pub(crate) fn apply_pivot_tx(
                 residual: drift,
             },
             floor: req.pivot_floor,
+            use_cached_spike: req.use_cached_spike,
         },
         policy,
         &mut ws.solve,

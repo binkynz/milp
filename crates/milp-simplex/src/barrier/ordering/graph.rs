@@ -1,10 +1,10 @@
 //! Flat-arena quotient graph representing active variables and absorbed elimination elements
 //! inside a single contiguous entry pool with periodic in-place compaction.
 
-use milp_core::clock::{CounterFamily, Ops};
+use milp_core::clock::CounterFamily;
 use milp_core::util::usize_to_u64;
 
-use super::{Adjacency, ElemStats, ScoreQueue, charge_if_large, next_stamp};
+use super::{Adjacency, ElemStats, ScoreQueue, charge_if_large, flush_ops, next_stamp};
 use crate::types::{Error, RunControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,9 +127,7 @@ impl QuotientGraph {
             ops_acc = ops_acc.saturating_add(usize_to_u64(deg.max(1)));
             charge_if_large(&mut ops_acc, 1024, CounterFamily::Factorisation, control)?;
         }
-        if ops_acc > 0 {
-            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
-        }
+        flush_ops(&mut ops_acc, CounterFamily::Factorisation, control)?;
 
         let live_total = pool.len();
         Ok((

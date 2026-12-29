@@ -10,8 +10,8 @@ use super::warm::WarmEngine;
 use crate::basis::{BasisSnapshot, Partition, Status};
 use crate::lp::{BoundOverlay, LpDeltas, Model, ScaledLp, SharedLpCore, TrailMark, WorkingView};
 use crate::types::{
-    ColumnKind, CutId, Error, LpCol, LpRow, Policy, Position, checked_u32, classify_col,
-    logical_col, structural_col,
+    ColumnKind, CutId, Error, LpCol, LpRow, Policy, Position, RunControl, checked_u32,
+    classify_col, logical_col, structural_col,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,24 @@ pub(super) struct ActiveProblem {
 impl ActiveProblem {
     pub(super) fn new(model: Model, policy: &Policy) -> Result<Self, Error> {
         let core = SharedLpCore::new(model, policy)?;
+        let active_lp = Arc::new(core.scaled().clone());
+        let deltas = LpDeltas::from_model(core.model())?;
+        Ok(Self {
+            active_core: Arc::clone(&core),
+            core,
+            active_lp,
+            deltas,
+            materialized_cuts: Vec::new(),
+            dirty: DirtyState::Clean,
+        })
+    }
+
+    pub(super) fn new_metered(
+        model: Model,
+        policy: &Policy,
+        control: &mut RunControl<'_>,
+    ) -> Result<Self, Error> {
+        let core = SharedLpCore::new_metered(model, policy, control)?;
         let active_lp = Arc::new(core.scaled().clone());
         let deltas = LpDeltas::from_model(core.model())?;
         Ok(Self {

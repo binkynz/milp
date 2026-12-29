@@ -19,3 +19,22 @@ pub use self::slot::{
     Col, ColumnKind, CutId, LpCol, LpRow, Position, RayHint, classify_col, logical_col,
     structural_col,
 };
+
+/// Amortized flops charged per [`milp_core::clock::CounterFamily::Factorisation`] op so
+/// deterministic work aligns with real compute across barrier and sparse simplex.
+pub(crate) const FACTOR_BLOCK_FLOPS: u64 = 256;
+
+/// Flop accumulation threshold before flushing a cooperative factor charge and stop check.
+pub(crate) const FACTOR_CHARGE_FLUSH_FLOPS: u64 = 16_384;
+
+/// Charges `flops` to `control` under [`milp_core::clock::CounterFamily::Factorisation`] in
+/// calibrated block ops, checking cooperative stop limits.
+pub(crate) fn charge_factor_flops(flops: u64, control: &mut RunControl<'_>) -> Result<(), Error> {
+    if flops == 0 {
+        return Ok(());
+    }
+    control.charge_ops_or_stop(
+        milp_core::clock::CounterFamily::Factorisation,
+        milp_core::clock::Ops::new(flops.div_ceil(FACTOR_BLOCK_FLOPS).max(1)),
+    )
+}

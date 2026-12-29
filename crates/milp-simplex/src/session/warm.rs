@@ -1,7 +1,10 @@
 //! Encapsulated warm-start simplex state enforcing synchronized status sanitization and
 //! edge-weight invalidation across every basis/bound transition.
 
-use crate::basis::{Basis, BasisSnapshot, FactorPrecision, Partition};
+use super::dispatch::SimplexEngine;
+use crate::basis::{
+    Basis, BasisSnapshot, CrashMode, FactorPrecision, Partition, build_crash_basis_metered,
+};
 use crate::lp::{ScaledLp, Scaling, WorkingView};
 use crate::simplex::{
     EdgeWeightEngine, EngineState, Iterate, PhaseOutcome, SimplexWorkspace, SolveContext,
@@ -16,6 +19,7 @@ pub(super) struct WarmEngine {
     engine: EngineState,
     dual_weights: EdgeWeightEngine<Position>,
     primal_weights: EdgeWeightEngine<Col>,
+    cold_basis: bool,
 }
 
 impl WarmEngine {
@@ -29,6 +33,7 @@ impl WarmEngine {
             engine,
             dual_weights,
             primal_weights,
+            cold_basis: true,
         })
     }
 
@@ -42,7 +47,30 @@ impl WarmEngine {
             engine,
             dual_weights,
             primal_weights,
+            cold_basis: false,
         })
+    }
+
+    /// Builds and installs a deterministic crash basis once on cold logical simplex starts.
+    pub(super) fn maybe_apply_crash(
+        &mut self,
+        engine: SimplexEngine,
+        lp: &ScaledLp,
+        policy: &Policy,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        if !self.cold_basis {
+            return Ok(());
+        }
+        self.cold_basis = false;
+        let mode = match engine {
+            SimplexEngine::Dual => CrashMode::Dual,
+            SimplexEngine::Primal => CrashMode::Primal,
+        };
+        let partition = build_crash_basis_metered(lp, mode, control)?;
+        self.engine.basis = Basis::from_partition(partition, policy);
+        self.invalidate_weights();
+        Ok(())
     }
 
     /// Read-only access to the underlying basis and scaled iterate.
@@ -85,6 +113,7 @@ impl WarmEngine {
         self.engine.basis = basis;
         self.engine.iterate = iterate;
         self.dual_weights = dual_weights;
+        self.cold_basis = false;
     }
 
     /// Sanitizes every nonbasic status in `self.engine.basis` against `lp`.
@@ -106,6 +135,7 @@ impl WarmEngine {
         next_iterate.sync_all_nonbasic(lp, &partition)?;
         self.engine.basis = Basis::from_partition(partition, policy);
         self.engine.iterate = next_iterate;
+        self.cold_basis = false;
         self.invalidate_weights();
         Ok(())
     }
@@ -124,6 +154,7 @@ impl WarmEngine {
         let (dw, pw) = fresh_weights(new_rows, new_cols, policy)?;
         self.dual_weights = dw;
         self.primal_weights = pw;
+        self.cold_basis = false;
         Ok(())
     }
 
@@ -131,6 +162,7 @@ impl WarmEngine {
     /// invalidates both edge-weight engines.
     pub(super) fn install_engine(&mut self, engine: EngineState) {
         self.engine = engine;
+        self.cold_basis = false;
         self.invalidate_weights();
     }
 

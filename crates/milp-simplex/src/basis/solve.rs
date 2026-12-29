@@ -2,104 +2,32 @@
 //! dense switching, and tableau-row extraction.
 
 use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
-use milp_core::sparse::{Lines, Scattered};
+use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
 use super::dd_refine::DdRefineScratch;
 use super::eta::{EtaArena, RowEta};
+use super::eta_arena::CachedSpike;
 use super::lu::Factorization;
-use super::peer::PeerMatrix;
+pub(super) use super::solve_sweep::{Adjacency, DfsScratch, UpperCols, UpperRows};
 use super::solve_sweep::{
     EtaElimScratch, sweep_lower, sweep_lower_transpose, sweep_upper, sweep_upper_transpose,
 };
 use crate::types::{Col, Error, LpRow, Position, Stage};
 
 const DENSE_REACH_DIVISOR: usize = 10;
-const DENSE_EMA_THRESHOLD: f64 = 0.15;
 const DENSE_OVERFLOW_RATIO: f64 = 0.30;
-const EMA_PROBE_INTERVAL: u32 = 16;
-
-pub(super) trait Adjacency {
-    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])>;
-}
-
-impl Adjacency for Lines<Position, f64> {
-    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
-        self.line(step.get())
-    }
-}
-
-pub(super) struct UpperCols<'a>(pub(super) &'a PeerMatrix<Position, Position>);
-pub(super) struct UpperRows<'a>(pub(super) &'a PeerMatrix<Position, Position>);
-
-impl Adjacency for UpperCols<'_> {
-    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
-        self.0.col_entries(step)
-    }
-}
-
-impl Adjacency for UpperRows<'_> {
-    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
-        self.0.row_entries(step)
-    }
-}
-
-/// Reusable DFS reachability state and adaptive sparsity EMA.
-#[derive(Clone, Debug, Default)]
-pub(super) struct DfsScratch {
-    pub(super) seeds: Vec<(Position, f64)>,
-    pub(super) order: Vec<Position>,
-    pub(super) stack: Vec<(Position, usize)>,
-    pub(super) reach_ema: f64,
-    pub(super) dense_streak: u32,
-}
-
-impl DfsScratch {
-    fn load<K: Key>(
-        &mut self,
-        rhs: &Scattered<K, f64>,
-        perm: &IndexVec<K, Position>,
-    ) -> Result<(), Error> {
-        self.seeds.clear();
-        for &key in rhs.touched() {
-            let val = rhs.get(key).ok_or(Error::DimensionMismatch)?;
-            if val == 0.0 {
-                continue;
-            }
-            if !val.is_finite() {
-                return Err(Error::NumericalFailure {
-                    stage: Stage::Solve,
-                });
-            }
-            self.seeds
-                .push((perm.get(key).copied().ok_or(Error::DimensionMismatch)?, val));
-        }
-        Ok(())
-    }
-
-    pub(super) fn should_skip_dfs(&mut self) -> bool {
-        if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_gt() {
-            if self.dense_streak < EMA_PROBE_INTERVAL {
-                self.dense_streak = self.dense_streak.saturating_add(1);
-                return true;
-            }
-            self.dense_streak = 0;
-        }
-        false
-    }
-
-    pub(super) fn observe_reach(&mut self, reach_ratio: f64) {
-        self.reach_ema = 0.125 * reach_ratio + 0.875 * self.reach_ema;
-        if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_le() {
-            self.dense_streak = 0;
-        }
-    }
-}
 
 /// Unified reusable scratch workspace for `FTRAN`, `BTRAN`, tableau rows, and FT updates.
+///
+/// Maintains separate `reach_ema` trackers for `FTRAN`, `BTRAN`, and dual steepest-edge `tau`
+/// solves so dense `FTRAN(rho)` calls never poison hyper-sparse unit `BTRAN(e_p)` solves.
 #[derive(Clone, Debug)]
 pub struct SolveScratch {
     pub(super) dfs: DfsScratch,
+    pub(super) dfs_btran: DfsScratch,
+    pub(super) dfs_tau: DfsScratch,
+    pub(super) cached_spike: CachedSpike,
     pub(super) eta_elim: EtaElimScratch,
     pub(super) work: IndexVec<Position, f64>,
     pub(super) marks_pos: Scattered<Position, f64>,
@@ -121,6 +49,9 @@ impl SolveScratch {
     pub fn new() -> Self {
         Self {
             dfs: DfsScratch::default(),
+            dfs_btran: DfsScratch::default(),
+            dfs_tau: DfsScratch::default(),
+            cached_spike: CachedSpike::default(),
             eta_elim: EtaElimScratch::default(),
             work: IndexVec::new(),
             marks_pos: Scattered::new(0),
@@ -142,6 +73,11 @@ impl SolveScratch {
         self.marks_row.ensure_len(dim_u32);
         self.unit_rhs.ensure_len(dim_u32);
         Ok(())
+    }
+
+    /// Discards any cached post-`L`/eta spike vector (called when a pivot is aborted).
+    pub(crate) const fn invalidate_spike(&mut self) {
+        self.cached_spike.invalidate();
     }
 }
 
@@ -326,20 +262,18 @@ impl<'a, K: Key> Reach<'a, K> {
     ) -> Result<(), Error> {
         self.marks.clear();
         for step in steps {
-            let slot_val = self.work.get_mut(step).ok_or(Error::DimensionMismatch)?;
-            let val = std::mem::take(slot_val);
+            let val = std::mem::take(self.work.get_mut(step).ok_or(Error::DimensionMismatch)?);
             if !val.is_finite() {
                 return Err(Error::NumericalFailure {
                     stage: Stage::Solve,
                 });
             }
-            if val.abs().total_cmp(&zero_tol).is_le() {
-                continue;
+            if val.abs().total_cmp(&zero_tol).is_gt() {
+                self.marks.set(
+                    perm.get(step).copied().ok_or(Error::DimensionMismatch)?,
+                    val,
+                )?;
             }
-            self.marks.set(
-                perm.get(step).copied().ok_or(Error::DimensionMismatch)?,
-                val,
-            )?;
         }
         Ok(())
     }
@@ -380,44 +314,119 @@ pub(super) fn ftran_sparse(
     zero_tol: f64,
     scratch: &mut SolveScratch,
 ) -> Result<(), Error> {
+    scratch.ensure_dim(factor.dim())?;
+    ftran_core(
+        factor,
+        rhs,
+        out,
+        zero_tol,
+        &mut scratch.work,
+        FtranAux {
+            dfs: &mut scratch.dfs,
+            cache: None,
+        },
+    )
+}
+
+pub(super) fn ftran_tau_sparse(
+    factor: &Factorization,
+    rhs: &Scattered<LpRow, f64>,
+    out: &mut Scattered<Position, f64>,
+    zero_tol: f64,
+    scratch: &mut SolveScratch,
+) -> Result<(), Error> {
+    scratch.ensure_dim(factor.dim())?;
+    ftran_core(
+        factor,
+        rhs,
+        out,
+        zero_tol,
+        &mut scratch.work,
+        FtranAux {
+            dfs: &mut scratch.dfs_tau,
+            cache: None,
+        },
+    )
+}
+
+pub(super) fn ftran_for_pivot_sparse(
+    factor: &Factorization,
+    rhs: &Scattered<LpRow, f64>,
+    out: &mut Scattered<Position, f64>,
+    zero_tol: f64,
+    cache_tag: (Col, u64),
+    scratch: &mut SolveScratch,
+) -> Result<(), Error> {
+    scratch.ensure_dim(factor.dim())?;
+    ftran_core(
+        factor,
+        rhs,
+        out,
+        zero_tol,
+        &mut scratch.work,
+        FtranAux {
+            dfs: &mut scratch.dfs,
+            cache: Some((&mut scratch.cached_spike, cache_tag.0, cache_tag.1)),
+        },
+    )
+}
+
+struct FtranAux<'a> {
+    dfs: &'a mut DfsScratch,
+    cache: Option<(&'a mut CachedSpike, Col, u64)>,
+}
+
+fn ftran_core(
+    factor: &Factorization,
+    rhs: &Scattered<LpRow, f64>,
+    out: &mut Scattered<Position, f64>,
+    zero_tol: f64,
+    work: &mut IndexVec<Position, f64>,
+    aux: FtranAux<'_>,
+) -> Result<(), Error> {
+    let FtranAux { dfs, mut cache } = aux;
     let dim = factor.dim();
-    scratch.ensure_dim(dim)?;
-    if u32_to_usize(rhs.len()) != dim || u32_to_usize(out.len()) != dim {
+    if u32_to_usize(rhs.len()) != dim || u32_to_usize(out.len()) != dim || work.len() != dim {
         return Err(Error::DimensionMismatch);
     }
     let res = (|| {
-        let mut reach = Reach::new(out, &mut scratch.work);
-        scratch.dfs.load(rhs, &factor.row_perm.inv)?;
-        if scratch.dfs.should_skip_dfs() || !reach.search(&factor.lower.cols, &mut scratch.dfs)? {
-            reach.densify(&scratch.dfs.seeds)?;
+        let mut reach = Reach::new(out, work);
+        dfs.load(rhs, &factor.row_perm.inv)?;
+        if dfs.should_skip_dfs() || !reach.search(&factor.lower.cols, dfs)? {
+            reach.densify(&dfs.seeds)?;
             sweep_lower(factor, reach.work)?;
             for eta in factor.etas.iter() {
                 eta.apply_forward(reach.work);
             }
+            if let Some((spike_cache, col, factor_gen)) = cache.as_mut() {
+                spike_cache.capture_from(*col, *factor_gen, false, reach.marks, reach.work)?;
+            }
             sweep_upper(factor, reach.work)?;
             return reach.emit(factor.col_perm.fwd.keys(), &factor.col_perm.fwd, zero_tol);
         }
-        reach.eliminate(&scratch.dfs.order, &factor.lower.cols, None)?;
+        reach.eliminate(&dfs.order, &factor.lower.cols, None)?;
         for eta in factor.etas.iter() {
             reach.eta_forward(eta)?;
         }
-        reach.reseed(&mut scratch.dfs)?;
+        if let Some((spike_cache, col, factor_gen)) = cache.as_mut() {
+            spike_cache.capture_from(*col, *factor_gen, true, reach.marks, reach.work)?;
+        }
+        reach.reseed(dfs)?;
         let u_cols = UpperCols(&factor.upper.mat);
-        if !reach.search(&u_cols, &mut scratch.dfs)? {
-            reach.densify(&scratch.dfs.seeds)?;
+        if !reach.search(&u_cols, dfs)? {
+            reach.densify(&dfs.seeds)?;
             sweep_upper(factor, reach.work)?;
             return reach.emit(factor.col_perm.fwd.keys(), &factor.col_perm.fwd, zero_tol);
         }
-        reach.eliminate(&scratch.dfs.order, &u_cols, Some(&factor.upper.diag_inv))?;
-        reach.emit(
-            scratch.dfs.order.iter().copied(),
-            &factor.col_perm.fwd,
-            zero_tol,
-        )
+        reach.eliminate(&dfs.order, &u_cols, Some(&factor.upper.diag_inv))?;
+        reach.emit(dfs.order.iter().copied(), &factor.col_perm.fwd, zero_tol)
     })();
     if res.is_err() {
+        if let Some((spike_cache, _, _)) = cache {
+            spike_cache.invalidate();
+        }
         out.clear();
-        scratch.work.fill(dim, 0.0);
+        work.fill(dim, 0.0);
     }
     res
 }
@@ -437,7 +446,7 @@ pub(super) fn btran_sparse(
         out,
         zero_tol,
         &mut scratch.work,
-        &mut scratch.dfs,
+        &mut scratch.dfs_btran,
     )
 }
 

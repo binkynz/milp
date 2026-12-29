@@ -19,7 +19,7 @@ use super::symbolic::SymbolicFactor;
 use crate::lp::ScaledLp;
 use crate::types::{Col, Error, LpCol, Policy, RayHint, RunControl, Stage};
 
-const MAX_IPM_ITERS: usize = 150;
+const MAX_IPM_ITERS: usize = 1_000;
 
 /// Solves `lp` with the HSD Mehrotra predictor-corrector interior-point method.
 ///
@@ -36,14 +36,17 @@ pub(super) fn solve_hsd(
         return solve_empty_rows(lp, policy);
     }
 
-    let std_lp = match StandardForm::from_scaled(lp, f64_max(policy.primal_tol(), 1e-9))? {
-        StandardResult::PrimalInfeasible { ray_hint } => {
-            return Ok(BarrierOutcome::PrimalInfeasible {
-                ray_hint: Some(RayHint::new(ray_hint)),
-            });
-        }
-        StandardResult::Ready(s) => s,
-    };
+    let std_lp =
+        match StandardForm::from_scaled_metered(lp, f64_max(policy.primal_tol(), 1e-9), control) {
+            Ok(StandardResult::PrimalInfeasible { ray_hint }) => {
+                return Ok(BarrierOutcome::PrimalInfeasible {
+                    ray_hint: Some(RayHint::new(ray_hint)),
+                });
+            }
+            Ok(StandardResult::Ready(s)) => s,
+            Err(Error::LimitReached(kind)) => return Ok(BarrierOutcome::Stopped(kind)),
+            Err(err) => return Err(err),
+        };
 
     if std_lp.col_count() == 0 {
         let point = std_lp.to_barrier_point(lp, &[], &vec![0.0; std_lp.row_count], 1.0)?;

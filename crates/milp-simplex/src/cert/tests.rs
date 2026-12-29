@@ -494,6 +494,41 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
     assert_eq!(ctrl_s.tallies().ops, 17);
 }
 
+#[cfg(feature = "bigint")]
+#[test]
+fn bounded_exact_trips_work_stop_on_spend_overflow() {
+    use milp_core::clock::{Deadline, WorkMark};
+
+    use crate::types::StopKind;
+
+    let mut clock = make_clock();
+    let mut ctrl = RunControl::new(
+        &mut clock,
+        RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(1_000))),
+    );
+    let err = super::solve::run_bounded_exact::<()>(&mut ctrl, |_opts| {
+        Err(milp_exact::linear::Error::Cancelled)
+    });
+    assert_eq!(err, Err(Error::LimitReached(StopKind::Cancelled)));
+
+    let mut clock_w = make_clock();
+    let mut ctrl_w = RunControl::new(
+        &mut clock_w,
+        RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(1))),
+    );
+    let rows = vec![
+        vec![(0_usize, 3_i64), (1, 1)],
+        vec![(0, 1), (1, 3), (2, 1)],
+        vec![(1, 1), (2, 3), (3, 1)],
+        vec![(2, 1), (3, 3)],
+    ];
+    let rhs = [1_i64, 2, 3, 4].map(milp_exact::integer::Integer::from_i64);
+    let sys = milp_exact::linear::SquareSystem::<i64>::new(4, &rows, &rhs).expect("sys");
+    let err_w = super::solve::run_bounded_exact(&mut ctrl_w, |opts| sys.solve_scaled(opts));
+    assert_eq!(err_w, Err(Error::LimitReached(StopKind::WorkStop)));
+    assert_eq!(ctrl_w.stop_reason(), Some(StopKind::WorkStop));
+}
+
 proptest! {
     #[test]
     fn cert_value_roundtrip_and_cf_recon(num in -1000_i64..=1000_i64, den in 1_i64..=200_i64) {

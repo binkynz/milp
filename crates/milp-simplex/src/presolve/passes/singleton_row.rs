@@ -44,7 +44,10 @@ impl PresolvePass for SingletonRow {
             if deg > 1 {
                 continue;
             }
-            let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
+            let _ = control.record(
+                CounterFamily::Propagation,
+                Ops::new(usize_to_u64(deg.max(1))),
+            );
             if deg == 0 {
                 if let Some(term) = handle_empty_row(state, row, &mut tallies)? {
                     return Ok(ControlFlow::Break(term));

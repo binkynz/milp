@@ -12,6 +12,7 @@ mod ops;
 mod passes;
 mod postsolve;
 mod replay;
+mod replay_ext;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,9 @@ use milp_core::index::IndexVec;
 use milp_core::util::usize_to_u64;
 
 pub use self::basis_map::BasisMap;
+#[cfg(test)]
+pub(crate) use self::dualize::select_orientation;
+pub(crate) use self::dualize::select_orientation_metered;
 pub use self::dualize::{DualizedModel, try_dualize_model};
 pub use self::ops::{ForcedVar, RecoveryOp};
 pub use self::postsolve::{Postsolve, PrimalDualPair, UnboundedPair};
@@ -35,8 +39,9 @@ use crate::cert::CertValue;
 use crate::lp::Model;
 use crate::types::{Error, LpCol, LpRow, RunControl, StopKind};
 
-/// Maximum fixed-point presolve rounds executed per call.
-const MAX_PRESOLVE_ROUNDS: usize = 32;
+/// High safety cap on fixed-point presolve rounds; normal termination is governed by
+/// fixed-point convergence and the `DetClock` soft work budget.
+const MAX_PRESOLVE_ROUNDS: usize = 1024;
 
 /// Problem orientation presented to presolve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -228,8 +233,12 @@ pub const PASSES: &[&dyn PresolvePass] = &[
     &passes::SingletonRow,
     &passes::ForcingRow,
     &passes::SingletonCol,
-    &passes::ImpliedFree,
     &passes::DualFix,
+    &passes::Doubleton,
+    &passes::ImpliedFree,
+    &passes::ParallelRows,
+    &passes::ParallelCols,
+    &passes::Dominance,
 ];
 
 /// Runs exact-recoverable fixed-point presolve on `model` under `orientation` and `control`.
@@ -262,29 +271,43 @@ pub(super) fn presolve_primal(
     if let Some(stop) = control.check_stop() {
         return Ok(PresolveResult::Stopped(stop));
     }
-    let mut state = PresolveState::from_model(model)?;
+    let mut state = match PresolveState::from_model_metered(model, control) {
+        Ok(s) => s,
+        Err(Error::LimitReached(kind)) => return Ok(PresolveResult::Stopped(kind)),
+        Err(err) => return Err(err),
+    };
     let mut tallies = PresolveStats {
         orig_vars: model.var_count(),
         orig_rows: model.row_count(),
         ..PresolveStats::default()
     };
 
-    for _round in 0..MAX_PRESOLVE_ROUNDS {
+    let mut stopped_early: Option<StopKind> = None;
+    'rounds: for _round in 0..MAX_PRESOLVE_ROUNDS {
         if let Some(stop) = control.check_stop() {
-            return Ok(PresolveResult::Stopped(stop));
+            stopped_early = Some(stop);
+            break;
         }
         tallies.rounds = tallies.rounds.saturating_add(1);
         let mut round_changed = false;
 
         for pass in PASSES {
             if let Some(stop) = control.check_stop() {
-                return Ok(PresolveResult::Stopped(stop));
+                stopped_early = Some(stop);
+                break 'rounds;
             }
-            let _ = control.record(CounterFamily::Scan, Ops::new(usize_to_u64(1)));
+            let _ = control.record(
+                CounterFamily::Scan,
+                Ops::new(usize_to_u64(state.active_row_count().max(1))),
+            );
             match pass.run(&mut state, control)? {
                 ControlFlow::Continue(pass_stats) => {
                     round_changed |= pass_stats.changed();
                     tallies.absorb(pass_stats);
+                }
+                ControlFlow::Break(PresolveTerminal::Stopped(kind)) => {
+                    stopped_early = Some(kind);
+                    break 'rounds;
                 }
                 ControlFlow::Break(term) => return finalize_terminal(state, term),
             }
@@ -299,12 +322,34 @@ pub(super) fn presolve_primal(
         }
     }
 
+    if let Some(kind) = stopped_early {
+        let reduced = state.active_row_count() < model.row_count()
+            || state.active_col_count() < model.var_count();
+        if !matches!(kind, StopKind::WorkBudget | StopKind::WorkStop) || !reduced {
+            return Ok(PresolveResult::Stopped(kind));
+        }
+    }
+
     if state.active_row_count() == 0 {
         let term = state.finalize_empty_rows()?;
         return finalize_terminal(state, term);
     }
 
-    let (reduced_model, postsolve) = state.into_reduced_model()?;
+    let (reduced_model, postsolve) = if stopped_early.is_some() {
+        let mut finish_clock =
+            milp_core::clock::DetClock::new(control.clock().worker(), control.clock().weights());
+        let mut finish_ctrl =
+            RunControl::new(&mut finish_clock, crate::types::RunLimits::unbounded());
+        let res = state.into_reduced_model_metered(&mut finish_ctrl)?;
+        let _ = control.charge_work(CounterFamily::Scan, finish_ctrl.into_tallies().work);
+        res
+    } else {
+        match state.into_reduced_model_metered(control) {
+            Ok(res) => res,
+            Err(Error::LimitReached(kind)) => return Ok(PresolveResult::Stopped(kind)),
+            Err(err) => return Err(err),
+        }
+    };
     tallies.reduced_vars = reduced_model.var_count();
     tallies.reduced_rows = reduced_model.row_count();
     Ok(PresolveResult::Reduced(Box::new(PresolvedLp {

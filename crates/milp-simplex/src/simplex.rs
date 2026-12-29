@@ -13,6 +13,7 @@ pub(crate) mod pivot;
 pub(crate) mod pricing;
 mod primal;
 mod ratio;
+mod row_heap;
 mod schedule;
 #[cfg(test)]
 mod tests;

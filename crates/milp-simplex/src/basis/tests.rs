@@ -15,7 +15,18 @@ use super::degree::DegreeList;
 use super::dense::DenseTrailingLu;
 use super::eta::EtaArena;
 use super::lu::active::{Active, LoadScratch};
-use super::lu::{FactorResult, Factorization, LuWork, factorize_basis};
+use super::lu::{FactorResult, Factorization, LuWork, factorize_basis_tiered};
+
+fn factorize_basis(
+    dim: usize,
+    policy: &Policy,
+    requested_tol: f64,
+    work: &mut LuWork,
+) -> Result<FactorResult, Error> {
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    Ok(factorize_basis_tiered(dim, policy, requested_tol, 0, work, &mut control)?.result)
+}
 use super::peer::{ABSENT, PeerMatrix};
 use super::solve::DfsScratch;
 use super::{
@@ -1956,7 +1967,6 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
         pivots.push((step, r, c, v));
         Ok(())
     };
-    let mut max_seen = 1e9;
     let sing = dense
         .factorize_and_emit(
             0,
@@ -1966,7 +1976,11 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
                 max_initial: 1e9,
                 growth_limit: policy.growth_limit(),
             },
-            &mut max_seen,
+            super::dense::DenseStats {
+                max_seen: &mut 1e9,
+                pending_flops: &mut 0_u64,
+            },
+            &mut RunControl::new(&mut make_clock(), RunLimits::unbounded()),
             super::dense::DenseSink {
                 raw_lower: &mut raw_l,
                 raw_upper: &mut raw_u,
@@ -2062,4 +2076,69 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
         tx1.abs() > 1e-5 && (5e-13 * tx0 + tx1).abs() < 1e-9,
         "sub-zero_tol multiplier dropped: tx0={tx0}, tx1={tx1}"
     );
+}
+
+#[test]
+fn crash_basis_metered_improves_structural_count_and_respects_stop() {
+    use milp_core::clock::{DetClock, FamilyWeights, Work};
+    use milp_core::coord::WorkerId;
+    use milp_core::domain::{Endpoint, Interval};
+
+    use crate::lp::Scaling;
+    use crate::types::{RunControl, RunLimits, StopKind, structural_col};
+
+    let ge = |v: i64| Interval::new(Endpoint::Finite(v), Endpoint::Unbounded).expect("ge");
+    let le = |v: i64| Interval::new(Endpoint::Unbounded, Endpoint::Finite(v)).expect("le");
+    // Build a 4-row triangular system with a free variable, fixed variable, and empty row.
+    let mut b = Model::builder();
+    let x0 = b.add_var(ge(0), 1).expect("x0");
+    let x1 = b.add_var(Interval::unbounded(), 2).expect("x1");
+    let x2 = b.add_var(Interval::point(3), 1).expect("x2");
+    let x3 = b.add_var(ge(0), -1).expect("x3");
+    let _ = b
+        .add_row_with_entries(Interval::point(1), &[(x0, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(Interval::point(2), &[(x0, 1), (x1, 1)])
+        .expect("r1");
+    let _ = b
+        .add_row_with_entries(Interval::point(4), &[(x1, 1), (x3, 2), (x2, 1)])
+        .expect("r2");
+    let _ = b.add_row_with_entries(le(5), &[]).expect("r3");
+    let model = b.build().expect("model");
+    let scaling = Scaling::identity(model.var_count(), model.row_count()).expect("id");
+    let lp = ScaledLp::materialize(WorkingView::from_model(&model), &scaling).expect("lp");
+
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let part = super::build_crash_basis_metered(&lp, CrashMode::Dual, &mut ctrl).expect("crash");
+    assert!(ctrl.tallies().ops > 0, "crash must charge Setup ops");
+    assert!(ctrl.tallies().work > Work::ZERO, "crash must charge work");
+
+    let structural_basic = part
+        .basic_cols()
+        .iter()
+        .filter(|(_, col)| col.index() < model.var_count())
+        .count();
+    assert!(
+        structural_basic >= 3,
+        "expected triangular crash to pivot >= 3 structural columns, got {structural_basic}"
+    );
+    assert_eq!(part.status(structural_col(x2)), Some(Status::Fixed));
+    assert!(
+        !part
+            .basic_cols()
+            .iter()
+            .any(|(_, c)| *c == structural_col(x2))
+    );
+
+    // Verify cooperative stop via zero deadline stops cleanly.
+    let mut stopped_clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let limits = RunLimits::unbounded().with_stop_deadline(milp_core::clock::Deadline::at(
+        milp_core::clock::WorkMark::ZERO,
+    ));
+    let mut stopped_ctrl = RunControl::new(&mut stopped_clock, limits);
+    let err = super::build_crash_basis_metered(&lp, CrashMode::Primal, &mut stopped_ctrl)
+        .expect_err("expected LimitReached");
+    assert_eq!(err, Error::LimitReached(StopKind::WorkStop));
 }

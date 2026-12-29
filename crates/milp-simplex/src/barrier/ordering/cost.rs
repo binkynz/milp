@@ -10,7 +10,6 @@ use super::{Adjacency, Ordering, charge_if_large, compute_amd_ordering};
 use crate::types::{Error, RunControl};
 
 const ND_MIN_DIM_FOR_TOURNAMENT: usize = 128;
-const AMF_MAX_DIM: usize = 50_000;
 
 /// Estimated symbolic fill-in and factorization flop cost for a candidate ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +125,14 @@ pub(in crate::barrier) fn estimate_ordering_cost(
         charge_if_large(&mut ops_acc, 2048, CounterFamily::Factorisation, control)?;
     }
     if ops_acc > 0 {
-        control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
+        control.charge_ops_or_stop(
+            CounterFamily::Factorisation,
+            Ops::new(
+                ops_acc
+                    .div_ceil(super::super::cholesky::FACTOR_BLOCK_FLOPS)
+                    .max(1),
+            ),
+        )?;
     }
 
     let mut l_nnz = 0_usize;
@@ -276,7 +282,7 @@ pub(in crate::barrier) fn select_best_ordering(
     let mut best = amd;
     let amd_work = control.clock().now().get().saturating_sub(start_work);
 
-    if dim <= AMF_MAX_DIM && has_budget_for_candidate(control, amd_work, dim) {
+    if has_budget_for_candidate(control, amd_work, dim) {
         let amf = compute_amf_ordering(adj, control)?;
         let cost = estimate_ordering_cost(adj, &amf, control)?;
         if (cost.flop_count, cost.l_nnz) < (best_cost.flop_count, best_cost.l_nnz) {

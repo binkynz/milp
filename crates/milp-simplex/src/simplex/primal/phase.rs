@@ -11,7 +11,8 @@ use crate::simplex::pricing::{apply_dual_step, effective_primal_tol, price_row_t
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Error, Position, RunControl};
 
-const PERTURB_GEOM_STEP: f64 = 10.0;
+const PERTURB_ESCALATE_STEP: f64 = 3.0;
+const RANK1_FLIP_THRESHOLD: usize = 8;
 
 /// Active phase of primal simplex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,12 +51,22 @@ pub(in crate::simplex) fn evaluate_phase_and_duals(
             .recompute_duals(ctx.lp, &state.basis, ws, ctx.policy, control)?;
         Ok(PrimalPhase::PhaseTwo)
     } else {
+        ws.unit.clear();
+        for (pos, &cost) in phase_costs.iter() {
+            if cost != 0.0 {
+                ws.unit.set(pos, cost)?;
+            }
+        }
         recompute_phase1_duals(ctx, state, ws, control)?;
         Ok(PrimalPhase::PhaseOne)
     }
 }
 
 /// Refreshes Phase-I violation signs incrementally after a pivot or bound flip.
+///
+/// When only a few basic rows flip sign (`<= RANK1_FLIP_THRESHOLD`), applies an incremental
+/// rank-k dual update (`B^T delta_y = sum delta_c_i e_i`, `y += delta_y`, `rc -= delta_y^T [A, -I]`)
+/// instead of clearing and recomputing all Phase-I duals from scratch.
 pub(in crate::simplex) fn refresh_phase1_state(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
@@ -64,16 +75,31 @@ pub(in crate::simplex) fn refresh_phase1_state(
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<PrimalPhase, Error> {
-    let (infeasible_count, changed) = update_violation_costs(ctx, state, overlay, phase_costs, ws)?;
+    let (infeasible_count, changed_count) =
+        update_violation_costs(ctx, state, overlay, phase_costs, ws)?;
     if infeasible_count == 0 {
         state
             .iterate
             .recompute_duals(ctx.lp, &state.basis, ws, ctx.policy, control)?;
         Ok(PrimalPhase::PhaseTwo)
+    } else if changed_count == 0 {
+        Ok(PrimalPhase::PhaseOne)
+    } else if changed_count <= RANK1_FLIP_THRESHOLD {
+        // Incremental update: ws.unit holds the sparse delta vector (next - prev) for flipped rows.
+        state
+            .basis
+            .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
+        price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, control)?;
+        apply_dual_step(&mut state.iterate, &ws.rho, &ws.work_row, 1.0)?;
+        Ok(PrimalPhase::PhaseOne)
     } else {
-        if changed {
-            recompute_phase1_duals(ctx, state, ws, control)?;
+        ws.unit.clear();
+        for (pos, &cost) in phase_costs.iter() {
+            if cost != 0.0 {
+                ws.unit.set(pos, cost)?;
+            }
         }
+        recompute_phase1_duals(ctx, state, ws, control)?;
         Ok(PrimalPhase::PhaseOne)
     }
 }
@@ -84,10 +110,10 @@ fn update_violation_costs(
     overlay: &PerturbOverlay,
     phase_costs: &mut IndexVec<Position, f64>,
     ws: &mut SimplexWorkspace,
-) -> Result<(usize, bool), Error> {
+) -> Result<(usize, usize), Error> {
     let tol = ctx.policy.primal_tol();
     let mut infeasible_count = 0_usize;
-    let mut changed = false;
+    let mut changed_count = 0_usize;
     ws.unit.clear();
     for (pos, cost) in phase_costs.iter_mut() {
         let bcol = state
@@ -102,16 +128,17 @@ fn update_violation_costs(
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         let next = overlay.violation_sign(ctx.lp, bcol, x, tol)?;
-        if next.total_cmp(cost).is_ne() {
+        let delta = next - *cost;
+        if delta != 0.0 {
             *cost = next;
-            changed = true;
+            changed_count = changed_count.saturating_add(1);
+            ws.unit.set(pos, delta)?;
         }
         if next != 0.0 {
             infeasible_count = infeasible_count.saturating_add(1);
-            ws.unit.set(pos, next)?;
         }
     }
-    Ok((infeasible_count, changed))
+    Ok((infeasible_count, changed_count))
 }
 
 /// Solves `B^T y = phase_costs` (preloaded in `ws.unit`) and refreshes reduced costs.
@@ -185,11 +212,11 @@ pub(in crate::simplex) fn apply_bound_perturbation(
         } else {
             base_tol
         };
-        let below = overlay.next_magnitude(lo_tol);
-        let above = overlay.next_magnitude(hi_tol);
+        let below = overlay.col_magnitude(bcol, lo_tol);
+        let above = overlay.col_magnitude(bcol, hi_tol);
         overlay.widen_bound(ctx.lp, bcol, below, above)?;
     }
-    overlay.escalate(PERTURB_GEOM_STEP);
+    overlay.escalate(PERTURB_ESCALATE_STEP);
     Ok(())
 }
 
@@ -359,14 +386,17 @@ pub(in crate::simplex) fn prepare_primal_pivot(
         .get(entering.col)
         .ok_or(Error::DimensionMismatch)?;
     if !crate::simplex::pricing::pivots_agree(pivot_alpha, expected) {
+        ws.solve.invalidate_spike();
         return Ok(None);
     }
     let ref_norm_sq = primal_ref_norm_sq(ws)?;
     if matches!(
         weights.state(),
         crate::simplex::weights::WeightState::SteepestEdge { .. }
-    ) {
-        compute_primal_edge_dots(ctx, state, ws, control)?;
+    ) && let Err(err) = compute_primal_edge_dots(ctx, state, ws, control)
+    {
+        ws.solve.invalidate_spike();
+        return Err(err);
     }
     let leaving_bound = overlay.effective_endpoint(ctx.lp, blocking.col, blocking.side)?;
     let range = overlay.effective_bounds(ctx.lp, blocking.col)?;

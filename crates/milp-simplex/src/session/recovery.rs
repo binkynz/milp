@@ -6,6 +6,7 @@ use milp_core::units::FiniteF64;
 use super::LpOutcome;
 use super::certify::{CertResolution, certify_phase_outcome};
 use super::dispatch::SimplexEngine;
+use super::recovery_diag::diagnose_scaling_mismatch;
 use super::warm::WarmEngine;
 use crate::basis::{Basis, FactorPrecision, Partition};
 use crate::lp::{ScaledLp, Scaling};
@@ -189,12 +190,47 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
     }
 
     /// Executes the declarative recovery ladder for `start`, updating `self.warm` in place.
+    ///
+    /// For [`RecoveryTrigger::OptimalCertFailed`] under non-identity scaling, performs one
+    /// `O(nnz)` scaled-vs-unscaled residual check; when the scaled iterate is tight while the
+    /// unscaled residual is large, jumps straight to [`RecoveryRung::UnscaledWarmPolish`] before
+    /// paying for expensive precision rungs.
     pub(super) fn run(&mut self, start: RecoveryStart) -> Result<LpOutcome, Error> {
         let mut tracker = RecoveryTracker::new(start.trigger);
         let mut active_engine = start.engine;
         let mut active_policy = *self.frame.ctx.policy;
+        let mut skip_polish = false;
+
+        if matches!(start.trigger, RecoveryTrigger::OptimalCertFailed)
+            && self.frame.scaling.limit() > 0
+        {
+            match diagnose_scaling_mismatch(self.frame, self.warm, self.control) {
+                Ok(true) => {
+                    skip_polish = true;
+                    match self.run_unscaled_polish(active_engine, &active_policy)? {
+                        CertResolution::Done(lp_outcome) => return Ok(lp_outcome),
+                        CertResolution::ExactOverflow => return Err(Error::ExactOverflow),
+                        other @ (CertResolution::OptimalCertFailed
+                        | CertResolution::DualInfeasibleUncertified
+                        | CertResolution::Breakdown(_)) => tracker.note(&other),
+                    }
+                }
+                Ok(false) => {}
+                Err(Error::LimitReached(stop)) => {
+                    return Ok(LpOutcome::stopped(
+                        stop,
+                        None,
+                        super::certify::unscale_primal_vec(self.frame.scaling, self.warm.engine()),
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
         for &rung in tracker.initial_trigger.ladder() {
+            if skip_polish && matches!(rung, RecoveryRung::UnscaledWarmPolish) {
+                continue;
+            }
             if let Some(stop) = self.control.check_stop() {
                 return Ok(LpOutcome::stopped(
                     stop,

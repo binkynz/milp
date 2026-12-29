@@ -3,16 +3,186 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use milp_core::index::{CapacityError, IndexVec, TableKind, define_index_id};
-use milp_core::sparse::Scattered;
+use milp_core::index::{CapacityError, IndexVec, Key, TableKind, define_index_id};
+use milp_core::sparse::{Lines, Scattered};
+use milp_core::util::{f64_max, usize_to_u64};
 
 use super::api::FactorPrecision;
 use super::dd_refine::refine_btran;
 use super::lu::{Factorization, ORDER_TOMBSTONE};
 use super::partition::Partition;
-use super::solve::{Adjacency, SolveScratch, UpperCols, UpperRows, btran_core};
+use super::peer::PeerMatrix;
+use super::solve::{SolveScratch, btran_core};
 use crate::lp::ScaledLp;
-use crate::types::{Col, Error, Position, RunControl, logical_col, structural_col};
+use crate::types::{
+    Col, Error, Position, RunControl, Stage, charge_factor_flops, logical_col, structural_col,
+};
+
+pub(super) trait Adjacency {
+    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])>;
+}
+
+impl Adjacency for Lines<Position, f64> {
+    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
+        self.line(step.get())
+    }
+}
+
+pub(super) struct UpperCols<'a>(pub(super) &'a PeerMatrix<Position, Position>);
+pub(super) struct UpperRows<'a>(pub(super) &'a PeerMatrix<Position, Position>);
+
+impl Adjacency for UpperCols<'_> {
+    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
+        self.0.col_entries(step)
+    }
+}
+
+impl Adjacency for UpperRows<'_> {
+    fn slot(&self, step: Position) -> Option<(&[Position], &[f64])> {
+        self.0.row_entries(step)
+    }
+}
+
+const DENSE_EMA_THRESHOLD: f64 = 0.15;
+const EMA_PROBE_INTERVAL: u32 = 16;
+
+/// Reusable DFS reachability state and adaptive sparsity EMA.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DfsScratch {
+    pub(super) seeds: Vec<(Position, f64)>,
+    pub(super) order: Vec<Position>,
+    pub(super) stack: Vec<(Position, usize)>,
+    pub(super) reach_ema: f64,
+    pub(super) dense_streak: u32,
+}
+
+impl DfsScratch {
+    pub(super) fn load<K: Key>(
+        &mut self,
+        rhs: &Scattered<K, f64>,
+        perm: &IndexVec<K, Position>,
+    ) -> Result<(), Error> {
+        self.seeds.clear();
+        for &key in rhs.touched() {
+            let val = rhs.get(key).ok_or(Error::DimensionMismatch)?;
+            if val == 0.0 {
+                continue;
+            }
+            if !val.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: Stage::Solve,
+                });
+            }
+            self.seeds
+                .push((perm.get(key).copied().ok_or(Error::DimensionMismatch)?, val));
+        }
+        Ok(())
+    }
+
+    pub(super) fn should_skip_dfs(&mut self) -> bool {
+        if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_gt() {
+            if self.dense_streak < EMA_PROBE_INTERVAL {
+                self.dense_streak = self.dense_streak.saturating_add(1);
+                return true;
+            }
+            self.dense_streak = 0;
+        }
+        false
+    }
+
+    pub(super) fn observe_reach(&mut self, reach_ratio: f64) {
+        self.reach_ema = 0.125 * reach_ratio + 0.875 * self.reach_ema;
+        if self.reach_ema.total_cmp(&DENSE_EMA_THRESHOLD).is_le() {
+            self.dense_streak = 0;
+        }
+    }
+}
+
+/// Reusable probe buffers for [`check_probe_residual`].
+pub(super) struct ProbeBufs<'a> {
+    pub(super) probe: &'a mut IndexVec<Position, f64>,
+    pub(super) resid: &'a mut Vec<f64>,
+}
+
+/// Checks whether a factorization's residual on a deterministic probe vector stays within
+/// tolerance, avoiding unnecessary Markowitz re-factorizations on well-behaved ill-conditioned
+/// bases.
+pub(super) fn check_probe_residual(
+    dim: usize,
+    basis_cols: &super::lu::build::RawLines<crate::types::LpRow>,
+    factor: &Factorization,
+    max_initial: f64,
+    bufs: ProbeBufs<'_>,
+    control: &mut RunControl<'_>,
+) -> Result<bool, Error> {
+    let ProbeBufs { probe, resid } = bufs;
+    if dim == 0 {
+        return Ok(true);
+    }
+    if probe.len() == dim {
+        probe.fill(dim, 0.0);
+    } else {
+        probe.try_fill(dim, 0.0)?;
+    }
+    resid.clear();
+    resid.resize(dim, 0.0);
+    for r in 0..dim {
+        let sign = if (r & 1) == 0 { 1.0 } else { -1.0 };
+        if let Some(slot) = resid.get_mut(r) {
+            *slot = -sign;
+        }
+        let inv_raw = factor
+            .row_perm
+            .inv
+            .get(crate::types::LpRow::new(u32::try_from(r).map_err(
+                |_| CapacityError::u32_overflow(TableKind::Rows, r),
+            )?))
+            .copied()
+            .ok_or(Error::DimensionMismatch)?;
+        *probe.get_mut(inv_raw).ok_or(Error::DimensionMismatch)? = sign;
+    }
+    sweep_lower(factor, probe)?;
+    for eta in factor.etas.iter() {
+        eta.apply_forward(probe);
+    }
+    sweep_upper(factor, probe)?;
+    let mut probe_flops = usize_to_u64(factor.current_nnz().saturating_mul(2).max(dim));
+    let mut x_norm = 0.0_f64;
+    for col_u in 0..basis_cols.line_count() {
+        let pos = Position::new(col_u);
+        let step = factor
+            .col_perm
+            .inv
+            .get(pos)
+            .copied()
+            .ok_or(Error::DimensionMismatch)?;
+        let xv = probe.get(step).copied().ok_or(Error::DimensionMismatch)?;
+        if !xv.is_finite() {
+            charge_factor_flops(probe_flops, control)?;
+            return Ok(false);
+        }
+        x_norm = f64_max(x_norm, xv.abs());
+        if let Some((rows, vals)) = basis_cols.line(col_u) {
+            probe_flops = probe_flops.saturating_add(usize_to_u64(rows.len().saturating_mul(2)));
+            for (&row, &val) in rows.iter().zip(vals) {
+                if let Some(slot) = resid.get_mut(row.index()) {
+                    *slot += val * xv;
+                }
+            }
+        }
+    }
+    let mut r_norm = 0.0_f64;
+    for &rv in resid.iter() {
+        if !rv.is_finite() {
+            charge_factor_flops(probe_flops, control)?;
+            return Ok(false);
+        }
+        r_norm = f64_max(r_norm, rv.abs());
+    }
+    charge_factor_flops(probe_flops, control)?;
+    let tol = 1e-7 * f64_max(1.0, max_initial * x_norm);
+    Ok(r_norm.total_cmp(&tol).is_le())
+}
 
 define_index_id! {
     /// Typed rank position in `upper.order` during Forrest-Tomlin row elimination.
@@ -173,20 +343,17 @@ pub(super) fn sweep_lower_transpose(
         let raw =
             u32::try_from(idx).map_err(|_| CapacityError::u32_overflow(TableKind::Rows, idx))?;
         let step = Position::new(raw);
-        let (rows, mults) = factor
+        let val = work.get(step).copied().ok_or(Error::DimensionMismatch)?;
+        if val == 0.0 {
+            continue;
+        }
+        let (cols, mults) = factor
             .lower
-            .cols
+            .rows
             .line(raw)
             .ok_or(Error::DimensionMismatch)?;
-        let mut delta = 0.0_f64;
-        for (&row, &mult) in rows.iter().zip(mults) {
-            let val = work.get(row).copied().ok_or(Error::DimensionMismatch)?;
-            if val != 0.0 {
-                delta += mult * val;
-            }
-        }
-        if delta != 0.0 {
-            *work.get_mut(step).ok_or(Error::DimensionMismatch)? -= delta;
+        for (&col, &mult) in cols.iter().zip(mults) {
+            *work.get_mut(col).ok_or(Error::DimensionMismatch)? -= mult * val;
         }
     }
     Ok(())
@@ -246,7 +413,7 @@ pub(super) fn extract_tableau_row_impl(
             &mut pi,
             zero_tol,
             &mut scratch.work,
-            &mut scratch.dfs,
+            &mut scratch.dfs_btran,
         )?;
         if precision == FactorPrecision::Dd {
             refine_btran(factor, &unit_rhs, &mut pi, zero_tol, scratch, control)?;

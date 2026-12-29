@@ -20,7 +20,7 @@ use super::{
 };
 use crate::cert::{CertScalar, CertValue};
 use crate::lp::Model;
-use crate::types::{Coeff, Error, LpCol, LpRow, RunControl, StopKind};
+use crate::types::{Coeff, Error, LpCol, LpRow, Policy, RunControl, SolveStrategy, StopKind};
 
 /// Exact dual formulation paired with its implied original primal dimensions for uncrushing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +152,159 @@ fn meter_step(control: &mut Option<&mut RunControl<'_>>, ops: u64) -> Option<Sto
     }
     let _ = ctrl.record(CounterFamily::Scan, Ops::new(ops));
     None
+}
+
+/// Returns `true` when `model` satisfies the zero-slack exact dualization preconditions.
+fn can_dualize(model: &Model, control: &mut Option<&mut RunControl<'_>>) -> Result<bool, Error> {
+    if model.row_count() == 0 || model.var_count() == 0 {
+        return Ok(false);
+    }
+    let mut ops = 0_u64;
+    let flush = |pending: &mut u64, ctrl: &mut Option<&mut RunControl<'_>>| -> Result<(), Error> {
+        if *pending > 0 {
+            let charge = *pending;
+            *pending = 0;
+            if let Some(stop) = meter_step(ctrl, charge) {
+                return Err(Error::LimitReached(stop));
+            }
+        }
+        Ok(())
+    };
+    for row in model.all_row_bounds().keys() {
+        ops = ops.saturating_add(1);
+        if ops >= 1024 {
+            flush(&mut ops, control)?;
+        }
+        let Some(iv) = model.row_bounds(row) else {
+            flush(&mut ops, control)?;
+            return Ok(false);
+        };
+        if matches!(
+            (*iv.lower(), *iv.upper()),
+            (Endpoint::Finite(l), Endpoint::Finite(u)) if l != u
+        ) {
+            flush(&mut ops, control)?;
+            return Ok(false);
+        }
+    }
+    for col in model.all_var_bounds().keys() {
+        ops = ops.saturating_add(1);
+        if ops >= 1024 {
+            flush(&mut ops, control)?;
+        }
+        let Some(iv) = model.var_bounds(col) else {
+            flush(&mut ops, control)?;
+            return Ok(false);
+        };
+        let ok = match (*iv.lower(), *iv.upper()) {
+            (Endpoint::Finite(l), Endpoint::Unbounded) => l.is_zero(),
+            (Endpoint::Unbounded, Endpoint::Finite(u)) => u.is_zero(),
+            (Endpoint::Unbounded, Endpoint::Unbounded) => true,
+            (Endpoint::Finite(l), Endpoint::Finite(u)) => l.is_zero() && u.is_zero(),
+        };
+        if !ok {
+            flush(&mut ops, control)?;
+            return Ok(false);
+        }
+    }
+    flush(&mut ops, control)?;
+    Ok(true)
+}
+
+/// Normal-equation clique cost `sum d*(d-1)/2` over an iterator of line degrees.
+fn clique_cost_metered(
+    degrees: impl Iterator<Item = usize>,
+    control: &mut Option<&mut RunControl<'_>>,
+) -> Result<u128, Error> {
+    let mut acc = 0_u128;
+    let mut ops = 0_u64;
+    for d in degrees {
+        ops = ops.saturating_add(1);
+        if ops >= 1024 {
+            if let Some(stop) = meter_step(control, ops) {
+                return Err(Error::LimitReached(stop));
+            }
+            ops = 0;
+        }
+        let d128 = d as u128;
+        let term = d128.saturating_mul(d128.saturating_sub(1)) / 2;
+        acc = acc.saturating_add(term);
+    }
+    if ops > 0
+        && let Some(stop) = meter_step(control, ops)
+    {
+        return Err(Error::LimitReached(stop));
+    }
+    Ok(acc)
+}
+
+fn select_orientation_inner(
+    model: &Model,
+    policy: &Policy,
+    control: &mut Option<&mut RunControl<'_>>,
+) -> Result<Orientation, Error> {
+    if !can_dualize(model, control)? {
+        return Ok(Orientation::Primal);
+    }
+    let strategy = policy.strategy();
+    if matches!(strategy, SolveStrategy::Simplex) {
+        return Ok(
+            if model.row_count() >= model.var_count().saturating_mul(4) {
+                Orientation::Dualized
+            } else {
+                Orientation::Primal
+            },
+        );
+    }
+    let s_ata = clique_cost_metered(
+        model
+            .all_row_bounds()
+            .keys()
+            .map(|r| model.row(r).map_or(0, |(cols, _)| cols.len())),
+        control,
+    )?;
+    let s_aat = clique_cost_metered(
+        model
+            .all_var_bounds()
+            .keys()
+            .map(|c| model.col(c).map_or(0, |(rows, _)| rows.len())),
+        control,
+    )?;
+    let dualize = match strategy {
+        SolveStrategy::Barrier => s_ata < s_aat,
+        SolveStrategy::Auto => {
+            model.row_count() >= model.var_count().saturating_mul(4) && s_ata <= s_aat
+        }
+        SolveStrategy::Simplex => false,
+    };
+    Ok(if dualize {
+        Orientation::Dualized
+    } else {
+        Orientation::Primal
+    })
+}
+
+/// Selects primal or dual presolve orientation while metering structural scans on `control`.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::presolve"
+)]
+pub(crate) fn select_orientation_metered(
+    model: &Model,
+    policy: &Policy,
+    control: &mut RunControl<'_>,
+) -> Result<Orientation, Error> {
+    select_orientation_inner(model, policy, &mut Some(control))
+}
+
+/// Selects primal or dual presolve orientation using scale-free structural cost rules.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by orientation tests"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::presolve"
+)]
+pub(crate) fn select_orientation(model: &Model, policy: &Policy) -> Result<Orientation, Error> {
+    select_orientation_inner(model, policy, &mut None)
 }
 
 /// Attempts exact zero-slack integer dualization of `model`.

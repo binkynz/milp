@@ -16,11 +16,7 @@ use crate::presolve::state::PresolveState;
 use crate::presolve::{PassStats, PresolvePass, PresolveTerminal};
 use crate::types::{Coeff, Error, LpCol, LpRow, RunControl};
 
-const MAX_SUBST_COL_DEG: usize = 4;
-const MAX_SUBST_ROW_LEN: usize = 8;
-const MAX_SUBST_FILL_IN: usize = 16;
-
-/// Eliminates implied-free equality singletons and low-fill-in free equality variables.
+/// Eliminates implied-free equality singletons and fill-budgeted free equality variables.
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::presolve) struct ImpliedFree;
 
@@ -36,8 +32,15 @@ impl PresolvePass for ImpliedFree {
     ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
         let mut tallies = PassStats::default();
         let var_count = state.orig_var_count();
-        for idx in 0..var_count {
+        if var_count == 0 {
+            return Ok(ControlFlow::Continue(tallies));
+        }
+        let start = state.pass_cursor(2) % var_count;
+        let mut fill_budget = state.active_nnz() / 8 + 64;
+        for off in 0..var_count {
+            let idx = (start + off) % var_count;
             if let Some(stop) = control.check_stop() {
+                state.set_pass_cursor(2, idx);
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
             let col = LpCol::new(crate::types::checked_u32(
@@ -48,16 +51,22 @@ impl PresolvePass for ImpliedFree {
                 continue;
             }
             let deg = state.col_degree(col)?;
-            if deg == 0 || deg > MAX_SUBST_COL_DEG {
+            if deg == 0 {
                 continue;
             }
-            let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
+            if let Err(Error::LimitReached(stop)) =
+                control.charge_ops_or_stop(CounterFamily::Propagation, Ops::new(usize_to_u64(deg)))
+            {
+                state.set_pass_cursor(2, idx);
+                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+            }
             if deg == 1 {
                 try_implied_free_singleton(state, col, &mut tallies)?;
-            } else {
-                try_substitute_free_col(state, col, &mut tallies)?;
+            } else if fill_budget > 0 {
+                try_substitute_free_col(state, col, &mut fill_budget, &mut tallies)?;
             }
         }
+        state.set_pass_cursor(2, (start + 1) % var_count);
         Ok(ControlFlow::Continue(tallies))
     }
 }
@@ -157,6 +166,7 @@ struct SubstCandidate {
 fn try_substitute_free_col(
     state: &mut PresolveState,
     col: LpCol,
+    fill_budget: &mut usize,
     tallies: &mut PassStats,
 ) -> Result<(), Error> {
     let col_iv = state.var_bounds(col)?;
@@ -167,7 +177,7 @@ fn try_substitute_free_col(
     if col_entries.len() < 2 {
         return Ok(());
     }
-    let mut chosen: Option<SubstCandidate> = None;
+    let mut chosen: Option<(SubstCandidate, usize)> = None;
     for &(row, coeff) in &col_entries {
         if coeff.abs() != 1 {
             continue;
@@ -180,30 +190,36 @@ fn try_substitute_free_col(
         if lo != hi {
             continue;
         }
-        let row_entries: Vec<(LpCol, Coeff)> = state
+        let mut row_entries: Vec<(LpCol, Coeff)> = state
             .active_row_entries(row)?
             .into_iter()
             .filter(|&(c, _)| c != col)
             .collect();
-        if row_entries.len() > MAX_SUBST_ROW_LEN {
-            continue;
-        }
         let other_rows = col_entries.len().saturating_sub(1);
-        if other_rows.saturating_mul(row_entries.len()) > MAX_SUBST_FILL_IN {
+        let fill_est = other_rows.saturating_mul(row_entries.len());
+        if fill_est > *fill_budget {
             continue;
         }
-        chosen = Some(SubstCandidate {
-            row,
-            coeff,
-            rhs: lo,
-            row_entries,
-        });
-        break;
+        row_entries.sort_unstable_by_key(|&(c, _)| c);
+        if chosen.as_ref().is_none_or(|(_, best)| fill_est < *best) {
+            chosen = Some((
+                SubstCandidate {
+                    row,
+                    coeff,
+                    rhs: lo,
+                    row_entries,
+                },
+                fill_est,
+            ));
+        }
     }
-    let Some(cand) = chosen else {
+    let Some((cand, fill_est)) = chosen else {
         return Ok(());
     };
-    commit_substitution(state, col, cand, col_entries, tallies)
+    if commit_substitution(state, col, cand, col_entries, tallies)? {
+        *fill_budget = fill_budget.saturating_sub(fill_est);
+    }
+    Ok(())
 }
 
 fn commit_substitution(
@@ -212,7 +228,7 @@ fn commit_substitution(
     cand: SubstCandidate,
     col_entries: Vec<(LpRow, Coeff)>,
     tallies: &mut PassStats,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let SubstCandidate {
         row: pivot_row,
         coeff,
@@ -233,7 +249,7 @@ fn commit_substitution(
         let delta = Wide::from_i128(i128::from(min_obj_col.get()) * sign * i128::from(a_k.get()));
         let cur = Wide::from_i64(state.min_obj(k)?.get());
         let Some(next) = cur.checked_sub(&delta).and_then(wide_to_coeff) else {
-            return Ok(());
+            return Ok(false);
         };
         new_costs.push((k, next));
     }
@@ -243,22 +259,23 @@ fn commit_substitution(
     for &(other_row, a_ij) in &col_other_entries {
         let shift = i128::from(a_ij.get()) * sign * i128::from(rhs.get());
         let Some(next_iv) = state.can_shift_row(other_row, shift)? else {
-            return Ok(());
+            return Ok(false);
         };
-        let other_entries = state.active_row_entries(other_row)?;
+        let mut other_entries = state.active_row_entries(other_row)?;
+        other_entries.sort_unstable_by_key(|&(c, _)| c);
         let Some(finalized) = merge_substituted_row(
             &other_entries,
             col,
             &pivot_entries,
             i128::from(a_ij.get()) * sign,
         ) else {
-            return Ok(());
+            return Ok(false);
         };
         row_updates.push((other_row, next_iv, finalized));
     }
 
     if !state.add_obj_offset(obj_shift) {
-        return Ok(());
+        return Ok(false);
     }
     state.deactivate_row(pivot_row)?;
     state.deactivate_col(col)?;
@@ -281,7 +298,7 @@ fn commit_substitution(
     });
     tallies.rows_removed = tallies.rows_removed.saturating_add(1);
     tallies.cols_removed = tallies.cols_removed.saturating_add(1);
-    Ok(())
+    Ok(true)
 }
 
 /// Linear two-pointer merge of sorted `other_entries` (skipping `skip_col`) with
