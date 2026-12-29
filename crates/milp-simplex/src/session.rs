@@ -3,12 +3,9 @@
 
 mod active_problem;
 mod certify;
-mod certify_basis;
 mod concurrent;
-mod dispatch;
 mod presolve_run;
 mod recovery;
-mod recovery_diag;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -21,7 +18,7 @@ use milp_core::exec::Execution;
 
 use self::active_problem::ActiveProblem;
 use self::certify::{CertResolution, certify_phase_outcome};
-use self::dispatch::{LpProfile, SimplexEngine, SolvePlan};
+use self::concurrent::{LpProfile, SimplexEngine, SolvePlan};
 use self::recovery::{ProblemFrame, RecoveryRunner, RecoveryStart, RecoveryTrigger, run_engine};
 use self::view::sense_oriented_dual_bound;
 pub use self::view::{
@@ -448,7 +445,7 @@ impl Session {
     ) -> Result<LpOutcome, Error> {
         self.problem
             .ensure_materialized(&mut self.warm, &self.policy)?;
-        match dispatch::plan(self.profile(), &self.policy, exec.workers()) {
+        match self::concurrent::plan(self.profile(), &self.policy, exec.workers()) {
             SolvePlan::Single(engine) => {
                 self.last_stats.engine = Some(match engine {
                     SimplexEngine::Primal => EngineKind::Primal,

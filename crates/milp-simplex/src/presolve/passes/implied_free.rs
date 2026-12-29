@@ -11,7 +11,7 @@ use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
-use super::singleton_col::try_elim_col_in_eq_row;
+use super::singletons::try_elim_col_in_eq_row;
 use crate::error::Error;
 use crate::presolve::ops::RecoveryOp;
 use crate::presolve::state::PresolveState;

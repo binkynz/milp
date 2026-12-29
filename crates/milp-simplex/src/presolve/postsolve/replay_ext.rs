@@ -6,7 +6,7 @@ use milp_core::domain::{Coeff, Endpoint, Interval};
 use milp_core::index::IndexVec;
 use milp_core::util::{f64_max, f64_min, i64_to_f64};
 
-use super::ops::RecoveryOp;
+use super::super::ops::RecoveryOp;
 use super::replay::{DualMode, recover_substituted_primal, reduced_cost_of};
 use crate::cert::CertScalar;
 use crate::error::{Error, Stage};

@@ -7,7 +7,7 @@ use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
 use milp_exact::dyadic::mul_pow2;
 
-use super::certify::{nonbasic_exact_value, reconstruct_vec};
+use super::{nonbasic_exact_value, reconstruct_vec};
 use crate::basis::{NonbasicStatus, Partition, Status};
 use crate::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
@@ -160,7 +160,7 @@ pub(super) fn solve_basis_farkas(
     Ok(None)
 }
 
-pub(super) fn solve_basis_unbounded(
+pub(crate) fn solve_basis_unbounded(
     view: WorkingView<'_>,
     partition: &Partition,
     ray_hint: Option<&[(LpCol, f64)]>,
@@ -295,7 +295,7 @@ fn probe_logical_unbounded(
     Ok(None)
 }
 
-pub(super) fn try_exact_dual_bound(
+pub(crate) fn try_exact_dual_bound(
     view: WorkingView<'_>,
     scaling: &Scaling,
     state: &EngineState,

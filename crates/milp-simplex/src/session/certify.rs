@@ -11,9 +11,10 @@ use milp_core::index::{IndexVec, Key};
 use milp_exact::dyadic::mul_pow2;
 
 use super::LpOutcome;
-use super::certify_basis::{
-    solve_basis_farkas, solve_basis_optimal, solve_basis_unbounded, try_exact_dual_bound,
-};
+mod basis;
+
+use self::basis::{solve_basis_farkas, solve_basis_optimal};
+pub(super) use self::basis::{solve_basis_unbounded, try_exact_dual_bound};
 use crate::basis::{NonbasicStatus, Status};
 use crate::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,

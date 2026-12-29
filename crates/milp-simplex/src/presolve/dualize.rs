@@ -20,7 +20,7 @@ use super::{
     Orientation, PresolveResult, PresolvedLp, PrimalDualPair, RawFarkas, RawRay, RawSolution,
 };
 use crate::cert::{CertScalar, CertValue};
-use crate::error::{BoundError, CertError, Error};
+use crate::error::{CertError, Error};
 use crate::lp::Model;
 use crate::policy::{Policy, SolveStrategy};
 
@@ -76,6 +76,35 @@ impl DualizedModel {
         dual_ray: &[(LpCol, S)],
     ) -> Result<Vec<(LpRow, S)>, Error> {
         uncrush_farkas_pairs(self.orig_row_count(), dual_ray, S::is_zero)
+    }
+
+    pub(super) fn presolve(
+        self,
+        model: &Model,
+        control: &mut RunControl<'_>,
+    ) -> Result<PresolveResult, Error> {
+        match super::presolve_primal(self.model(), control)? {
+            PresolveResult::Reduced(lp) => {
+                let mut stats = lp.stats;
+                stats.orig_vars = model.var_count();
+                stats.orig_rows = model.row_count();
+                Ok(PresolveResult::Reduced(Box::new(PresolvedLp {
+                    model: lp.model,
+                    postsolve: lp.postsolve.with_dualized(self),
+                    stats,
+                    orientation: Orientation::Dualized,
+                })))
+            }
+            PresolveResult::Solved(raw) => {
+                Ok(PresolveResult::Solved(self.uncrush_raw_solution(&raw)?))
+            }
+            PresolveResult::Unbounded(ray) => {
+                Ok(PresolveResult::Infeasible(self.uncrush_raw_farkas(&ray)?))
+            }
+            // Dual infeasibility allows either primal unboundedness or infeasibility.
+            PresolveResult::Infeasible(_) => super::presolve_primal(model, control),
+            PresolveResult::Stopped(kind) => Ok(PresolveResult::Stopped(kind)),
+        }
     }
 
     pub(super) fn uncrush_raw_solution(&self, raw: &RawSolution) -> Result<RawSolution, Error> {
@@ -145,94 +174,111 @@ fn uncrush_farkas_pairs<T: Clone>(
     Ok(out)
 }
 
-fn meter_step(control: &mut Option<&mut RunControl<'_>>, ops: u64) -> Option<StopKind> {
-    let ctrl = control.as_deref_mut()?;
-    if let Some(stop) = ctrl.check_stop() {
-        return Some(stop);
+struct ScanMeter<'a, 'b> {
+    control: Option<&'a mut RunControl<'b>>,
+    pending: u64,
+}
+
+impl<'a, 'b> ScanMeter<'a, 'b> {
+    fn new(control: Option<&'a mut RunControl<'b>>) -> Self {
+        Self {
+            control,
+            pending: 0,
+        }
     }
-    let _ = ctrl.record(CounterFamily::Scan, Ops::new(ops));
-    None
+
+    fn tick(&mut self, ops: u64) -> Option<StopKind> {
+        self.pending = self.pending.saturating_add(ops);
+        if self.pending >= 1024 {
+            return self.flush();
+        }
+        None
+    }
+
+    fn flush(&mut self) -> Option<StopKind> {
+        if self.pending == 0 {
+            return None;
+        }
+        let charge = self.pending;
+        self.pending = 0;
+        let ctrl = self.control.as_deref_mut()?;
+        if let Some(stop) = ctrl.check_stop() {
+            return Some(stop);
+        }
+        let _ = ctrl.record(CounterFamily::Scan, Ops::new(charge));
+        None
+    }
+
+    fn step_now(&mut self, ops: u64) -> Option<StopKind> {
+        let ctrl = self.control.as_deref_mut()?;
+        if let Some(stop) = ctrl.check_stop() {
+            return Some(stop);
+        }
+        let _ = ctrl.record(CounterFamily::Scan, Ops::new(ops));
+        None
+    }
 }
 
 /// Returns `true` when `model` satisfies the zero-slack exact dualization preconditions.
-fn can_dualize(model: &Model, control: &mut Option<&mut RunControl<'_>>) -> Result<bool, Error> {
+fn can_dualize(model: &Model, meter: &mut ScanMeter<'_, '_>) -> Result<bool, Error> {
     if model.row_count() == 0 || model.var_count() == 0 {
         return Ok(false);
     }
-    let mut ops = 0_u64;
-    let flush = |pending: &mut u64, ctrl: &mut Option<&mut RunControl<'_>>| -> Result<(), Error> {
-        if *pending > 0 {
-            let charge = *pending;
-            *pending = 0;
-            if let Some(stop) = meter_step(ctrl, charge) {
-                return Err(Error::LimitReached(stop));
-            }
-        }
-        Ok(())
-    };
     for row in model.all_row_bounds().keys() {
-        ops = ops.saturating_add(1);
-        if ops >= 1024 {
-            flush(&mut ops, control)?;
+        if let Some(stop) = meter.tick(1) {
+            return Err(Error::LimitReached(stop));
         }
         let Some(iv) = model.row_bounds(row) else {
-            flush(&mut ops, control)?;
+            if let Some(stop) = meter.flush() {
+                return Err(Error::LimitReached(stop));
+            }
             return Ok(false);
         };
-        if matches!(
-            (*iv.lower(), *iv.upper()),
-            (Endpoint::Finite(l), Endpoint::Finite(u)) if l != u
-        ) {
-            flush(&mut ops, control)?;
+        if dual_var_spec(iv).is_none() {
+            if let Some(stop) = meter.flush() {
+                return Err(Error::LimitReached(stop));
+            }
             return Ok(false);
         }
     }
     for col in model.all_var_bounds().keys() {
-        ops = ops.saturating_add(1);
-        if ops >= 1024 {
-            flush(&mut ops, control)?;
+        if let Some(stop) = meter.tick(1) {
+            return Err(Error::LimitReached(stop));
         }
         let Some(iv) = model.var_bounds(col) else {
-            flush(&mut ops, control)?;
+            if let Some(stop) = meter.flush() {
+                return Err(Error::LimitReached(stop));
+            }
             return Ok(false);
         };
-        let ok = match (*iv.lower(), *iv.upper()) {
-            (Endpoint::Finite(l), Endpoint::Unbounded) => l.is_zero(),
-            (Endpoint::Unbounded, Endpoint::Finite(u)) => u.is_zero(),
-            (Endpoint::Unbounded, Endpoint::Unbounded) => true,
-            (Endpoint::Finite(l), Endpoint::Finite(u)) => l.is_zero() && u.is_zero(),
-        };
-        if !ok {
-            flush(&mut ops, control)?;
+        if dual_row_spec(iv, Coeff::ZERO).is_none() {
+            if let Some(stop) = meter.flush() {
+                return Err(Error::LimitReached(stop));
+            }
             return Ok(false);
         }
     }
-    flush(&mut ops, control)?;
+    if let Some(stop) = meter.flush() {
+        return Err(Error::LimitReached(stop));
+    }
     Ok(true)
 }
 
 /// Normal-equation clique cost `sum d*(d-1)/2` over an iterator of line degrees.
 fn clique_cost(
     degrees: impl Iterator<Item = usize>,
-    control: &mut Option<&mut RunControl<'_>>,
+    meter: &mut ScanMeter<'_, '_>,
 ) -> Result<u128, Error> {
     let mut acc = 0_u128;
-    let mut ops = 0_u64;
     for d in degrees {
-        ops = ops.saturating_add(1);
-        if ops >= 1024 {
-            if let Some(stop) = meter_step(control, ops) {
-                return Err(Error::LimitReached(stop));
-            }
-            ops = 0;
+        if let Some(stop) = meter.tick(1) {
+            return Err(Error::LimitReached(stop));
         }
         let d128 = d as u128;
         let term = d128.saturating_mul(d128.saturating_sub(1)) / 2;
         acc = acc.saturating_add(term);
     }
-    if ops > 0
-        && let Some(stop) = meter_step(control, ops)
-    {
+    if let Some(stop) = meter.flush() {
         return Err(Error::LimitReached(stop));
     }
     Ok(acc)
@@ -241,9 +287,10 @@ fn clique_cost(
 fn select_orientation_inner(
     model: &Model,
     policy: &Policy,
-    control: &mut Option<&mut RunControl<'_>>,
+    control: Option<&mut RunControl<'_>>,
 ) -> Result<Orientation, Error> {
-    if !can_dualize(model, control)? {
+    let mut meter = ScanMeter::new(control);
+    if !can_dualize(model, &mut meter)? {
         return Ok(Orientation::Primal);
     }
     let strategy = policy.strategy();
@@ -261,14 +308,14 @@ fn select_orientation_inner(
             .all_row_bounds()
             .keys()
             .map(|r| model.row(r).map_or(0, |(cols, _)| cols.len())),
-        control,
+        &mut meter,
     )?;
     let s_aat = clique_cost(
         model
             .all_var_bounds()
             .keys()
             .map(|c| model.col(c).map_or(0, |(rows, _)| rows.len())),
-        control,
+        &mut meter,
     )?;
     let dualize = match strategy {
         SolveStrategy::Barrier => s_ata < s_aat,
@@ -290,7 +337,7 @@ pub(crate) fn select_orientation(
     policy: &Policy,
     control: &mut RunControl<'_>,
 ) -> Result<Orientation, Error> {
-    select_orientation_inner(model, policy, &mut Some(control))
+    select_orientation_inner(model, policy, Some(control))
 }
 
 /// Attempts exact zero-slack integer dualization of `model`.
@@ -319,8 +366,9 @@ pub(super) fn build_dual_model(
 
 fn build_dual_model_inner(
     model: &Model,
-    mut control: Option<&mut RunControl<'_>>,
+    control: Option<&mut RunControl<'_>>,
 ) -> Result<DualBuild, Error> {
+    let mut meter = ScanMeter::new(control);
     let orig_row_count = model.row_count();
     let mut builder = Model::builder().with_sense(ObjSense::Maximize);
     builder.set_obj_offset_coeff(model.min_obj_offset());
@@ -328,11 +376,11 @@ fn build_dual_model_inner(
     // Original rows become dual variables.
     let mut dual_cols = Vec::with_capacity(orig_row_count);
     for row in model.all_row_bounds().keys() {
-        if let Some(stop) = meter_step(&mut control, 1) {
+        if let Some(stop) = meter.step_now(1) {
             return Ok(DualBuild::Stopped(stop));
         }
         let iv = model.row_bounds(row).ok_or(Error::DimensionMismatch)?;
-        let Some((dual_bounds, dual_obj)) = dual_var_spec(iv)? else {
+        let Some((dual_bounds, dual_obj)) = dual_var_spec(iv) else {
             return Ok(DualBuild::Unsupported);
         };
         dual_cols.push(builder.add_var_coeff(dual_bounds, dual_obj)?);
@@ -340,7 +388,7 @@ fn build_dual_model_inner(
 
     // Original columns become dual constraints with exact transposed entries.
     for col in model.all_var_bounds().keys() {
-        if let Some(stop) = meter_step(&mut control, 1) {
+        if let Some(stop) = meter.step_now(1) {
             return Ok(DualBuild::Stopped(stop));
         }
         let iv = model.var_bounds(col).ok_or(Error::DimensionMismatch)?;
@@ -349,13 +397,13 @@ fn build_dual_model_inner(
             ObjSense::Minimize => raw_c,
             ObjSense::Maximize => -raw_c,
         };
-        let Some(dual_row_bounds) = dual_row_spec(iv, min_c)? else {
+        let Some(dual_row_bounds) = dual_row_spec(iv, min_c) else {
             return Ok(DualBuild::Unsupported);
         };
         let (rows, coeffs) = model.col(col).ok_or(Error::DimensionMismatch)?;
         let mut entries = Vec::with_capacity(rows.len());
         for (&orig_row, &coeff) in rows.iter().zip(coeffs) {
-            if let Some(stop) = meter_step(&mut control, 1) {
+            if let Some(stop) = meter.step_now(1) {
                 return Ok(DualBuild::Stopped(stop));
             }
             if !coeff.is_zero() {
@@ -373,74 +421,31 @@ fn build_dual_model_inner(
     })))
 }
 
-fn half_bounded(lower: Endpoint<Coeff>, upper: Endpoint<Coeff>) -> Result<Interval<Coeff>, Error> {
-    Interval::new(lower, upper).map_err(|_| Error::InvalidBound(BoundError::InvalidHalfBounded))
-}
-
-fn dual_var_spec(row_iv: Interval<Coeff>) -> Result<Option<(Interval<Coeff>, Coeff)>, Error> {
+fn dual_var_spec(row_iv: Interval<Coeff>) -> Option<(Interval<Coeff>, Coeff)> {
     match (*row_iv.lower(), *row_iv.upper()) {
-        (Endpoint::Finite(b), Endpoint::Unbounded) => Ok(Some((
-            half_bounded(Endpoint::Finite(Coeff::ZERO), Endpoint::Unbounded)?,
-            b,
-        ))),
-        (Endpoint::Unbounded, Endpoint::Finite(b)) => Ok(Some((
-            half_bounded(Endpoint::Unbounded, Endpoint::Finite(Coeff::ZERO))?,
-            b,
-        ))),
-        (Endpoint::Finite(l), Endpoint::Finite(u)) if l == u => {
-            Ok(Some((Interval::unbounded(), l)))
+        (Endpoint::Finite(b), Endpoint::Unbounded) => Some((Interval::at_least(Coeff::ZERO), b)),
+        (Endpoint::Unbounded, Endpoint::Finite(b)) => Some((Interval::at_most(Coeff::ZERO), b)),
+        (Endpoint::Finite(l), Endpoint::Finite(u)) if l.get() == u.get() => {
+            Some((Interval::unbounded(), l))
         }
         (Endpoint::Unbounded, Endpoint::Unbounded) => {
-            Ok(Some((Interval::point(Coeff::ZERO), Coeff::ZERO)))
+            Some((Interval::point(Coeff::ZERO), Coeff::ZERO))
         }
         // Ranged rows require auxiliary dual slack variables; defer to primal presolve.
-        (Endpoint::Finite(_), Endpoint::Finite(_)) => Ok(None),
+        (Endpoint::Finite(_), Endpoint::Finite(_)) => None,
     }
 }
 
-fn dual_row_spec(var_iv: Interval<Coeff>, min_c: Coeff) -> Result<Option<Interval<Coeff>>, Error> {
+fn dual_row_spec(var_iv: Interval<Coeff>, min_c: Coeff) -> Option<Interval<Coeff>> {
     match (*var_iv.lower(), *var_iv.upper()) {
-        (Endpoint::Finite(l), Endpoint::Unbounded) if l.is_zero() => Ok(Some(half_bounded(
-            Endpoint::Unbounded,
-            Endpoint::Finite(min_c),
-        )?)),
-        (Endpoint::Unbounded, Endpoint::Finite(u)) if u.is_zero() => Ok(Some(half_bounded(
-            Endpoint::Finite(min_c),
-            Endpoint::Unbounded,
-        )?)),
-        (Endpoint::Unbounded, Endpoint::Unbounded) => Ok(Some(Interval::point(min_c))),
+        (Endpoint::Finite(l), Endpoint::Unbounded) if l.is_zero() => Some(Interval::at_most(min_c)),
+        (Endpoint::Unbounded, Endpoint::Finite(u)) if u.is_zero() => {
+            Some(Interval::at_least(min_c))
+        }
+        (Endpoint::Unbounded, Endpoint::Unbounded) => Some(Interval::point(min_c)),
         (Endpoint::Finite(l), Endpoint::Finite(u)) if l.is_zero() && u.is_zero() => {
-            Ok(Some(Interval::unbounded()))
+            Some(Interval::unbounded())
         }
-        _ => Ok(None),
-    }
-}
-
-pub(super) fn presolve_dualized(
-    model: &Model,
-    dualized: DualizedModel,
-    control: &mut RunControl<'_>,
-) -> Result<PresolveResult, Error> {
-    match super::presolve_primal(dualized.model(), control)? {
-        PresolveResult::Reduced(lp) => {
-            let mut stats = lp.stats;
-            stats.orig_vars = model.var_count();
-            stats.orig_rows = model.row_count();
-            Ok(PresolveResult::Reduced(Box::new(PresolvedLp {
-                model: lp.model,
-                postsolve: lp.postsolve.with_dualized(dualized),
-                stats,
-                orientation: Orientation::Dualized,
-            })))
-        }
-        PresolveResult::Solved(raw) => {
-            Ok(PresolveResult::Solved(dualized.uncrush_raw_solution(&raw)?))
-        }
-        PresolveResult::Unbounded(ray) => Ok(PresolveResult::Infeasible(
-            dualized.uncrush_raw_farkas(&ray)?,
-        )),
-        // Dual infeasibility allows either primal unboundedness or infeasibility.
-        PresolveResult::Infeasible(_) => super::presolve_primal(model, control),
-        PresolveResult::Stopped(kind) => Ok(PresolveResult::Stopped(kind)),
+        _ => None,
     }
 }

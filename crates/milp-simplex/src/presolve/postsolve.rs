@@ -8,8 +8,11 @@ use milp_core::index::{BitSet, IndexVec, TableKind};
 use super::basis_map::BasisMap;
 use super::dualize::DualizedModel;
 use super::ops::RecoveryOp;
-use super::replay::{apply_farkas_op, apply_primal_dual_op, map_cert_vec};
-use super::replay_ext::{apply_f64_primal_all, apply_unbounded_all};
+mod replay;
+mod replay_ext;
+
+use self::replay::{apply_farkas_op, apply_primal_dual_op, map_cert_vec};
+use self::replay_ext::{apply_f64_primal_all, apply_unbounded_all};
 use crate::cert::{self as value, CertScalar, CertValue};
 use crate::error::{CertError, Error};
 

@@ -7,12 +7,13 @@ use milp_core::index::{IndexVec, Key};
 use milp_exact::Rational;
 use milp_exact::value::Value;
 
-use super::ops::{ForcedVar, RecoveryOp};
+use super::super::ops::{ForcedVar, RecoveryOp};
+use super::super::{RawFarkas, RawRay, RawSolution};
+use super::Postsolve;
 use super::replay_ext::{
     apply_doubleton_dual, apply_parallel_rows_dual, recover_doubleton_primal,
     split_parallel_col_exact,
 };
-use super::{Postsolve, RawFarkas, RawRay, RawSolution};
 use crate::cert::{self as value, CertScalar, CertValue};
 use crate::error::Error;
 
@@ -317,7 +318,7 @@ pub(super) fn map_cert_vec<K: Key, S: CertScalar>(
 }
 
 impl Postsolve {
-    pub(super) fn postsolve_terminal_solution(&self) -> Result<RawSolution, Error> {
+    pub(crate) fn postsolve_terminal_solution(&self) -> Result<RawSolution, Error> {
         value::escalate(
             || Ok(Some(self.terminal_solution_with::<Value>())),
             #[cfg(feature = "bigint")]
@@ -333,7 +334,7 @@ impl Postsolve {
         })
     }
 
-    pub(super) fn postsolve_terminal_farkas(
+    pub(crate) fn postsolve_terminal_farkas(
         &self,
         orig_ray: &[(LpRow, i64)],
     ) -> Result<RawFarkas, Error> {
@@ -362,7 +363,7 @@ impl Postsolve {
         })
     }
 
-    pub(super) fn postsolve_terminal_unbounded(
+    pub(crate) fn postsolve_terminal_unbounded(
         &self,
         orig_base: &IndexVec<LpCol, i64>,
         col: LpCol,

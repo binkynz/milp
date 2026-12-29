@@ -12,12 +12,12 @@ use milp_core::invariant::{self, Origin};
 use milp_exact::value::Value;
 use milp_exact::wide::Wide;
 
-use super::certify::CertResolution;
-use super::certify_basis::{solve_basis_unbounded, try_exact_dual_bound};
+use super::certify::{CertResolution, solve_basis_unbounded, try_exact_dual_bound};
 #[cfg(feature = "threads")]
 use super::concurrent::solve_concurrent;
-use super::concurrent::{reduce_reports, worker_roster};
-use super::dispatch::{AUTO_CONCURRENT_WORK, LpProfile, SimplexEngine, SolvePlan, plan};
+use super::concurrent::{
+    AUTO_CONCURRENT_WORK, LpProfile, SimplexEngine, SolvePlan, plan, reduce_reports, worker_roster,
+};
 use super::presolve_run::{WarmFallbackTarget, warm_fallback_or_stop};
 use super::recovery::{
     ProblemFrame, RecoveryRung, RecoveryRunner, RecoveryStart, RecoveryTracker, RecoveryTrigger,
@@ -751,7 +751,7 @@ fn three_worker_concurrent_race_includes_barrier_and_is_deterministic() {
 
 #[test]
 fn worker_roster_always_pairs_dual_and_barrier_for_two_workers() {
-    use super::dispatch::EngineChoice;
+    use super::concurrent::EngineChoice;
 
     let w1 = WorkerCount::ONE;
     let w2 = WorkerCount::new(2).expect("w2");

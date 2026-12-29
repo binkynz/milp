@@ -4,7 +4,7 @@
 use milp_core::clock::RunControl;
 use milp_core::index::TableKind;
 
-use super::dispatch::SimplexEngine;
+use super::concurrent::SimplexEngine;
 use crate::basis::{
     Basis, BasisSnapshot, CrashMode, FactorPrecision, Partition, build_crash_basis_metered,
 };
@@ -139,7 +139,7 @@ impl WarmEngine {
         policy: &Policy,
     ) -> Result<(), Error> {
         let mut partition = Partition::from_snapshot(snapshot)?;
-        sanitize_partition(&mut partition, lp)?;
+        partition.sanitize_nonbasic_statuses(lp)?;
         let mut next_iterate = self.engine.iterate.clone();
         next_iterate.sync_all_nonbasic(lp, &partition)?;
         self.engine.basis = Basis::from_partition(partition, policy);
@@ -295,8 +295,4 @@ fn fresh_weights(
         EdgeWeightEngine::new(policy.pricing(), row_count, col_u32, floor)?,
         EdgeWeightEngine::new(policy.pricing(), col_count, col_u32, floor)?,
     ))
-}
-
-pub(super) fn sanitize_partition(partition: &mut Partition, lp: &ScaledLp) -> Result<(), Error> {
-    partition.sanitize_nonbasic_statuses(lp)
 }
