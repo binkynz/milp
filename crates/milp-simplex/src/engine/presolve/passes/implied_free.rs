@@ -14,55 +14,49 @@ use super::singleton_col::try_elim_col_in_eq_row;
 use crate::engine::presolve::activity::wide_to_coeff;
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::state::PresolveState;
-use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
+use crate::engine::presolve::{PassStats, PresolveTerminal};
 use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Eliminates implied-free equality singletons and fill-budgeted free equality variables.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ImpliedFree;
-
-impl PresolvePass for ImpliedFree {
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
-        let mut tallies = PassStats::default();
-        let var_count = state.orig_var_count();
-        if var_count == 0 {
-            return Ok(ControlFlow::Continue(tallies));
-        }
-        let start = state.pass_cursor(2) % var_count;
-        let mut fill_budget = state.active_nnz() / 8 + 64;
-        for off in 0..var_count {
-            let idx = (start + off) % var_count;
-            if let Some(stop) = control.check_stop() {
-                state.set_pass_cursor(2, idx);
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
-            if !state.is_col_active(col) {
-                continue;
-            }
-            let deg = state.col_degree(col)?;
-            if deg == 0 {
-                continue;
-            }
-            if let Err(stop) =
-                control.charge_ops_or_stop(CounterFamily::Propagation, Ops::new(usize_to_u64(deg)))
-            {
-                state.set_pass_cursor(2, idx);
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            if deg == 1 {
-                try_implied_free_singleton(state, col, &mut tallies)?;
-            } else if fill_budget > 0 {
-                try_substitute_free_col(state, col, &mut fill_budget, &mut tallies)?;
-            }
-        }
-        state.set_pass_cursor(2, (start + 1) % var_count);
-        Ok(ControlFlow::Continue(tallies))
+pub(super) fn run(
+    state: &mut PresolveState,
+    control: &mut RunControl<'_>,
+) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
+    let mut tallies = PassStats::default();
+    let var_count = state.orig_var_count();
+    if var_count == 0 {
+        return Ok(ControlFlow::Continue(tallies));
     }
+    let start = state.implied_free_cursor % var_count;
+    let mut fill_budget = state.active_nnz() / 8 + 64;
+    for off in 0..var_count {
+        let idx = (start + off) % var_count;
+        if let Some(stop) = control.check_stop() {
+            state.implied_free_cursor = idx;
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
+        if !state.is_col_active(col) {
+            continue;
+        }
+        let deg = state.col_degree(col)?;
+        if deg == 0 {
+            continue;
+        }
+        if let Err(stop) =
+            control.charge_ops_or_stop(CounterFamily::Propagation, Ops::new(usize_to_u64(deg)))
+        {
+            state.implied_free_cursor = idx;
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        if deg == 1 {
+            try_implied_free_singleton(state, col, &mut tallies)?;
+        } else if fill_budget > 0 {
+            try_substitute_free_col(state, col, &mut fill_budget, &mut tallies)?;
+        }
+    }
+    state.implied_free_cursor = (start + 1) % var_count;
+    Ok(ControlFlow::Continue(tallies))
 }
 
 /// Returns `true` when equality row `row` implies both finite bounds of `col` via activity bounds.

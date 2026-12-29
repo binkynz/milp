@@ -9,7 +9,6 @@ use milp_core::index::IndexVec;
 use milp_core::util::{f64_max, u64_to_f64};
 
 use super::pricing::{effective_primal_tol, endpoint_value};
-use super::schedule::ShiftState;
 use crate::engine::lp::{ScaledLp, ScaledRange};
 use crate::engine::types::{Col, Error, ModelError};
 
@@ -67,16 +66,6 @@ impl PerturbOverlay {
     #[must_use]
     pub(super) const fn is_shifted(&self) -> bool {
         self.active_count > 0
-    }
-
-    /// Current perturbation state as a closed enum.
-    #[must_use]
-    pub(super) const fn shift_state(&self) -> ShiftState {
-        if self.active_count > 0 {
-            ShiftState::Shifted
-        } else {
-            ShiftState::Unshifted
-        }
     }
 
     /// Removes all active cost and bound shifts, releasing lazy shift storage.

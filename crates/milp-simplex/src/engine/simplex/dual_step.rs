@@ -15,7 +15,7 @@ use crate::engine::simplex::pricing::{
 };
 use crate::engine::simplex::ratio::DualCandidate;
 use crate::engine::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
-use crate::engine::simplex::schedule::{LoopSchedule, PricingRule};
+use crate::engine::simplex::schedule::PricingRule;
 use crate::engine::simplex::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
 use crate::engine::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::engine::types::{Error, Position, RunControl, Stage, checked_u32};
@@ -369,23 +369,16 @@ pub(super) struct DualCommitReq {
     pub(super) prep: PreparedDualPivot,
 }
 
-/// Bundled mutable dual control state passed to [`commit_dual_pivot`].
-pub(super) struct DualCtrlState<'a> {
-    pub(super) overlay: &'a mut PerturbOverlay,
-    pub(super) schedule: &'a mut LoopSchedule,
-}
-
 /// Executes the prepared dual pivot via [`apply_pivot_tx`] and applies any deferred entering
 /// cost shift only after the transaction succeeds. Returns `None` on `SingularSlot`.
 pub(super) fn commit_dual_pivot(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
-    ctrl_state: DualCtrlState<'_>,
+    overlay: &mut PerturbOverlay,
     req: DualCommitReq,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<Option<CommittedDualPivot>, Error> {
-    let DualCtrlState { overlay, schedule } = ctrl_state;
     let DualCommitReq {
         aux_bounds,
         leaving,
@@ -411,7 +404,6 @@ pub(super) fn commit_dual_pivot(
             if let Some(shift) = prep.entering_rc_shift {
                 let col_count = state.basis.partition().col_count();
                 overlay.add_cost_shift(col_count, sel.entering.col, shift)?;
-                schedule.set_shift_state(overlay.shift_state());
             }
             Ok(Some(CommittedDualPivot {
                 pivot: WeightPivot {

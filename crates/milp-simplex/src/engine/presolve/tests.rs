@@ -11,8 +11,8 @@ use proptest::prelude::*;
 use super::basis_map::BasisMap;
 use super::dualize::try_dualize_model;
 use super::ops::RecoveryOp;
-use super::passes::{Dominance, Doubleton, ForcingRow, ParallelCols, ParallelRows};
-use super::{Orientation, PresolvePass, PresolveResult, PresolveState, presolve};
+use super::passes::{PresolvePassId, PresolveWorkspace};
+use super::{Orientation, PresolveResult, PresolveState, presolve};
 use crate::engine::basis::{NonbasicStatus, Partition, Status};
 use crate::engine::cert::{CertValue, FarkasCertificate, OptimalityCertificate, value};
 use crate::engine::lp::{Model, WorkingView};
@@ -721,7 +721,11 @@ fn forcing_row_skips_non_fixing_implied_bounds() {
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
     let mut ps = PresolveState::from_model(&model).unwrap();
-    let pass_stats = match ForcingRow.run(&mut ps, &mut ctrl).unwrap() {
+    let mut ws = PresolveWorkspace::new(ps.orig_row_count().try_into().unwrap());
+    let pass_stats = match PresolvePassId::ForcingRow
+        .run(&mut ps, &mut ws, &mut ctrl)
+        .unwrap()
+    {
         std::ops::ControlFlow::Continue(s) => s,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
@@ -1395,7 +1399,11 @@ fn doubleton_substitutes_and_preserves_unboxed_endpoints() {
     let mut ps = PresolveState::from_model(&m_unb).unwrap();
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let pass_stats = match Doubleton.run(&mut ps, &mut ctrl).unwrap() {
+    let mut ws = PresolveWorkspace::new(ps.orig_row_count().try_into().unwrap());
+    let pass_stats = match PresolvePassId::Doubleton
+        .run(&mut ps, &mut ws, &mut ctrl)
+        .unwrap()
+    {
         std::ops::ControlFlow::Continue(res) => res,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
@@ -1455,7 +1463,11 @@ fn parallel_rows_merges_tightens_and_certifies_farkas() {
     let mut ps = PresolveState::from_model(&m_opt).unwrap();
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let pass_stats = match ParallelRows.run(&mut ps, &mut ctrl).unwrap() {
+    let mut ws = PresolveWorkspace::new(ps.orig_row_count().try_into().unwrap());
+    let pass_stats = match PresolvePassId::ParallelRows
+        .run(&mut ps, &mut ws, &mut ctrl)
+        .unwrap()
+    {
         std::ops::ControlFlow::Continue(res) => res,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
@@ -1498,7 +1510,11 @@ fn parallel_cols_merges_sums_bounds_and_splits_solution_and_ray() {
     let mut ps = PresolveState::from_model(&m_opt).unwrap();
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let pass_stats = match ParallelCols.run(&mut ps, &mut ctrl).unwrap() {
+    let mut ws = PresolveWorkspace::new(ps.orig_row_count().try_into().unwrap());
+    let pass_stats = match PresolvePassId::ParallelCols
+        .run(&mut ps, &mut ws, &mut ctrl)
+        .unwrap()
+    {
         std::ops::ControlFlow::Continue(res) => res,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
@@ -1538,7 +1554,11 @@ fn dominance_fixes_dominated_column_with_exact_dual_and_farkas() {
     let mut ps = PresolveState::from_model(&model).unwrap();
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let pass_stats = match Dominance.run(&mut ps, &mut ctrl).unwrap() {
+    let mut ws = PresolveWorkspace::new(ps.orig_row_count().try_into().unwrap());
+    let pass_stats = match PresolvePassId::Dominance
+        .run(&mut ps, &mut ws, &mut ctrl)
+        .unwrap()
+    {
         std::ops::ControlFlow::Continue(res) => res,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };

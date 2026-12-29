@@ -11,51 +11,45 @@ use milp_exact::wide::Wide;
 use crate::engine::presolve::activity::{exact_div_i128_coeff, wide_to_coeff};
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::state::PresolveState;
-use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
+use crate::engine::presolve::{PassStats, PresolveTerminal};
 use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Eliminates fixed/empty columns and free singleton columns in equality rows.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SingletonCol;
-
-impl PresolvePass for SingletonCol {
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
-        let mut tallies = PassStats::default();
-        let var_count = state.orig_var_count();
-        for idx in 0..var_count {
-            if let Some(stop) = control.check_stop() {
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
-            if !state.is_col_active(col) {
-                continue;
-            }
-            let iv = state.var_bounds(col)?;
-            // Always eliminate already-fixed active variables first.
-            if let (Endpoint::Finite(lo), Endpoint::Finite(hi)) = (*iv.lower(), *iv.upper())
-                && lo == hi
-            {
-                let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
-                if state.try_fix_col(col, lo)? {
-                    tallies.cols_removed = tallies.cols_removed.saturating_add(1);
-                }
-                continue;
-            }
-            let deg = state.col_degree(col)?;
-            if deg == 0 {
-                let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
-                handle_empty_col(state, col, &mut tallies)?;
-            } else if deg == 1 {
-                let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(deg)));
-                try_eliminate_free_singleton_col(state, col, &mut tallies)?;
-            }
+pub(super) fn run(
+    state: &mut PresolveState,
+    control: &mut RunControl<'_>,
+) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
+    let mut tallies = PassStats::default();
+    let var_count = state.orig_var_count();
+    for idx in 0..var_count {
+        if let Some(stop) = control.check_stop() {
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
         }
-        Ok(ControlFlow::Continue(tallies))
+        let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
+        if !state.is_col_active(col) {
+            continue;
+        }
+        let iv = state.var_bounds(col)?;
+        // Always eliminate already-fixed active variables first.
+        if let (Endpoint::Finite(lo), Endpoint::Finite(hi)) = (*iv.lower(), *iv.upper())
+            && lo == hi
+        {
+            let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
+            if state.try_fix_col(col, lo)? {
+                tallies.cols_removed = tallies.cols_removed.saturating_add(1);
+            }
+            continue;
+        }
+        let deg = state.col_degree(col)?;
+        if deg == 0 {
+            let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(1)));
+            handle_empty_col(state, col, &mut tallies)?;
+        } else if deg == 1 {
+            let _ = control.record(CounterFamily::Propagation, Ops::new(usize_to_u64(deg)));
+            try_eliminate_free_singleton_col(state, col, &mut tallies)?;
+        }
     }
+    Ok(ControlFlow::Continue(tallies))
 }
 
 fn handle_empty_col(

@@ -57,14 +57,14 @@ pub(super) enum StandardResult {
 pub(super) struct StandardForm {
     pub(super) row_count: usize,
     pub(super) matrix: Matrix<LpRow, StdCol, f64>,
-    pub(super) rhs: Vec<f64>,
-    pub(super) costs: Vec<f64>,
-    pub(super) kinds: Vec<VarKind>,
+    pub(super) rhs: IndexVec<LpRow, f64>,
+    pub(super) costs: IndexVec<StdCol, f64>,
+    pub(super) kinds: IndexVec<StdCol, VarKind>,
     pub(super) boxed_cols: Vec<usize>,
     pub(super) boxed_upper: Vec<f64>,
     pub(super) obj_offset: f64,
-    pub(super) orig_map: Vec<OrigColMap>,
-    pub(super) std_to_orig: Vec<(Col, f64)>,
+    pub(super) orig_map: IndexVec<Col, OrigColMap>,
+    pub(super) std_to_orig: IndexVec<StdCol, (Col, f64)>,
     pub(super) b_norm: f64,
     pub(super) c_norm: f64,
     pub(super) u_norm: f64,
@@ -96,13 +96,13 @@ impl StandardForm {
         }
 
         let mut by_col = Lines::with_capacity(row_u32, total, lp.by_col().nnz() + row_count);
-        let mut rhs = vec![0.0_f64; row_count];
-        let mut costs = Vec::with_capacity(total);
-        let mut kinds = Vec::with_capacity(total);
+        let mut rhs: IndexVec<LpRow, f64> = IndexVec::try_constant(row_count, 0.0_f64)?;
+        let mut costs: IndexVec<StdCol, f64> = IndexVec::with_capacity(total);
+        let mut kinds: IndexVec<StdCol, VarKind> = IndexVec::with_capacity(total);
         let mut boxed_cols = Vec::new();
         let mut boxed_upper = Vec::new();
-        let mut orig_map = Vec::with_capacity(total);
-        let mut std_to_orig = Vec::with_capacity(total);
+        let mut orig_map: IndexVec<Col, OrigColMap> = IndexVec::with_capacity(total);
+        let mut std_to_orig: IndexVec<StdCol, (Col, f64)> = IndexVec::with_capacity(total);
         let mut obj_offset = 0.0_f64;
 
         for var_idx in 0..var_count {
@@ -115,11 +115,11 @@ impl StandardForm {
             if range.is_fixed() {
                 let val = range.lower();
                 for (&r, &a) in rows.iter().zip(vals) {
-                    let slot = rhs.get_mut(r.index()).ok_or(Error::DimensionMismatch)?;
+                    let slot = rhs.get_mut(r).ok_or(Error::DimensionMismatch)?;
                     *slot -= a * val;
                 }
                 obj_offset += cost * val;
-                orig_map.push(OrigColMap::Fixed(val));
+                let _ = orig_map.push(OrigColMap::Fixed(val))?;
                 continue;
             }
 
@@ -127,7 +127,7 @@ impl StandardForm {
                 classify_range(range, kinds.len(), &mut boxed_cols, &mut boxed_upper)?;
             if shift.abs().total_cmp(&0.0).is_gt() {
                 for (&r, &a) in rows.iter().zip(vals) {
-                    let slot = rhs.get_mut(r.index()).ok_or(Error::DimensionMismatch)?;
+                    let slot = rhs.get_mut(r).ok_or(Error::DimensionMismatch)?;
                     *slot -= a * shift;
                 }
                 obj_offset += cost * shift;
@@ -142,10 +142,10 @@ impl StandardForm {
                 .collect();
             let _ = by_col.push_line(entries)?;
             let idx = kinds.len();
-            costs.push(cost * sign);
-            kinds.push(kind);
-            orig_map.push(OrigColMap::Std { idx, shift, sign });
-            std_to_orig.push((col, sign));
+            let _ = costs.push(cost * sign)?;
+            let _ = kinds.push(kind)?;
+            let _ = orig_map.push(OrigColMap::Std { idx, shift, sign })?;
+            let _ = std_to_orig.push((col, sign))?;
         }
 
         for row_idx in 0..row_count {
@@ -155,29 +155,29 @@ impl StandardForm {
 
             if range.is_fixed() {
                 let val = range.lower();
-                let slot = rhs.get_mut(row_idx).ok_or(Error::DimensionMismatch)?;
+                let slot = rhs.get_mut(lp_row).ok_or(Error::DimensionMismatch)?;
                 *slot += val;
-                orig_map.push(OrigColMap::Fixed(val));
+                let _ = orig_map.push(OrigColMap::Fixed(val))?;
                 continue;
             }
 
             let (shift, sign, kind) =
                 classify_range(range, kinds.len(), &mut boxed_cols, &mut boxed_upper)?;
             if shift.abs().total_cmp(&0.0).is_gt() {
-                let slot = rhs.get_mut(row_idx).ok_or(Error::DimensionMismatch)?;
+                let slot = rhs.get_mut(lp_row).ok_or(Error::DimensionMismatch)?;
                 *slot += shift;
             }
             let _ = by_col.push_line([(lp_row, -sign)])?;
             let idx = kinds.len();
-            costs.push(0.0);
-            kinds.push(kind);
-            orig_map.push(OrigColMap::Std { idx, shift, sign });
-            std_to_orig.push((col, sign));
+            let _ = costs.push(0.0)?;
+            let _ = kinds.push(kind)?;
+            let _ = orig_map.push(OrigColMap::Std { idx, shift, sign })?;
+            let _ = std_to_orig.push((col, sign))?;
         }
 
         if !obj_offset.is_finite()
-            || rhs.iter().any(|v| !v.is_finite())
-            || costs.iter().any(|v| !v.is_finite())
+            || rhs.as_slice().iter().any(|v| !v.is_finite())
+            || costs.as_slice().iter().any(|v| !v.is_finite())
         {
             return Err(Error::NumericalFailure {
                 stage: Stage::Barrier,
@@ -190,7 +190,7 @@ impl StandardForm {
             let lp_row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
             let (cols, _) = matrix.row(lp_row).ok_or(Error::DimensionMismatch)?;
             if cols.is_empty() {
-                let b = *rhs.get(row_idx).ok_or(Error::DimensionMismatch)?;
+                let b = *rhs.get(lp_row).ok_or(Error::DimensionMismatch)?;
                 if b.abs().total_cmp(&feas_tol).is_gt() {
                     let sign = if b.total_cmp(&0.0).is_gt() { 1.0 } else { -1.0 };
                     return Ok(StandardResult::PrimalInfeasible {
@@ -200,8 +200,8 @@ impl StandardForm {
             }
         }
 
-        let b_norm = max_finite_abs(&rhs);
-        let c_norm = max_finite_abs(&costs);
+        let b_norm = max_finite_abs(rhs.as_slice());
+        let c_norm = max_finite_abs(costs.as_slice());
         let u_norm = max_finite_abs(&boxed_upper);
 
         Ok(StandardResult::Ready(Box::new(Self {
@@ -223,7 +223,7 @@ impl StandardForm {
 
     /// Number of columns in the transformed standard matrix.
     #[must_use]
-    pub(super) const fn col_count(&self) -> usize {
+    pub(super) fn col_count(&self) -> usize {
         self.kinds.len()
     }
 
@@ -279,7 +279,7 @@ impl StandardForm {
         }
 
         let mut primal = IndexVec::with_capacity(self.orig_map.len());
-        for &mapping in &self.orig_map {
+        for (_, &mapping) in self.orig_map.iter() {
             let val = match mapping {
                 OrigColMap::Fixed(v) => v,
                 OrigColMap::Std { idx, shift, sign } => {
@@ -380,7 +380,7 @@ impl StandardForm {
         }
 
         let mut std_obj = self.obj_offset;
-        for (&c, &xs) in self.costs.iter().zip(x_std) {
+        for (&c, &xs) in self.costs.as_slice().iter().zip(x_std) {
             std_obj += c * xs * inv_tau;
         }
         if !std_obj.is_finite() || !d_obj.is_finite() {

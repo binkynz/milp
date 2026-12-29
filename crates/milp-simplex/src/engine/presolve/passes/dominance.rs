@@ -10,107 +10,102 @@ use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 
 use super::parallel_rows::gcd_u128;
+use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
-use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
+use crate::engine::presolve::{PassStats, PresolveTerminal};
 use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Fixes variables strictly dominated by another variable that is unbounded in its compensating
 /// direction, guaranteeing exact dual and Farkas validity without changing multipliers.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Dominance;
+pub(super) fn run(
+    state: &mut PresolveState,
+    ws: &mut PresolveWorkspace,
+    control: &mut RunControl<'_>,
+) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
+    let mut tallies = PassStats::default();
+    let var_count = state.orig_var_count();
+    if var_count == 0 {
+        return Ok(ControlFlow::Continue(tallies));
+    }
+    let start = state.dominance_cursor % var_count;
+    let entries_d = &mut ws.col_buf;
+    let mut entries_k = Vec::new();
+    let lock_cols = &mut ws.row_buf;
 
-impl PresolvePass for Dominance {
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
-        let mut tallies = PassStats::default();
-        let var_count = state.orig_var_count();
-        if var_count == 0 {
-            return Ok(ControlFlow::Continue(tallies));
+    for off in 0..var_count {
+        let idx = (start + off) % var_count;
+        if let Some(stop) = control.check_stop() {
+            state.dominance_cursor = idx;
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
         }
-        let start = state.pass_cursor(1) % var_count;
-        let mut entries_d = Vec::new();
-        let mut entries_k = Vec::new();
-        let mut lock_cols = Vec::new();
+        let col_d = LpCol::new(checked_u32(idx, TableKind::Columns)?);
+        if !state.is_col_active(col_d) || state.col_degree(col_d)? == 0 {
+            continue;
+        }
+        let iv_d = state.var_bounds(col_d)?;
+        if iv_d.lower().is_finite() && iv_d.lower() == iv_d.upper() {
+            continue;
+        }
+        state.fill_col_entries(col_d, entries_d)?;
+        entries_d.sort_unstable_by_key(|&(r, _)| r);
+        let deg_d = entries_d.len();
+        let sort_d =
+            deg_d.saturating_mul(usize::BITS.saturating_sub(deg_d.leading_zeros()) as usize);
+        if let Err(stop) = control.charge_ops_or_stop(
+            CounterFamily::Scan,
+            Ops::new(usize_to_u64(deg_d.saturating_add(sort_d).max(1))),
+        ) {
+            state.dominance_cursor = idx;
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
 
-        for off in 0..var_count {
-            let idx = (start + off) % var_count;
-            if let Some(stop) = control.check_stop() {
-                state.set_pass_cursor(1, idx);
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let col_d = LpCol::new(checked_u32(idx, TableKind::Columns)?);
-            if !state.is_col_active(col_d) || state.col_degree(col_d)? == 0 {
+        for (side, bound_opt) in [
+            (BoundSide::Lower, iv_d.lower().as_finite().copied()),
+            (BoundSide::Upper, iv_d.upper().as_finite().copied()),
+        ] {
+            let Some(target) = bound_opt else {
                 continue;
-            }
-            let iv_d = state.var_bounds(col_d)?;
-            if iv_d.lower().is_finite() && iv_d.lower() == iv_d.upper() {
-                continue;
-            }
-            state.fill_col_entries(col_d, &mut entries_d)?;
-            entries_d.sort_unstable_by_key(|&(r, _)| r);
-            let deg_d = entries_d.len();
-            let sort_d =
-                deg_d.saturating_mul(usize::BITS.saturating_sub(deg_d.leading_zeros()) as usize);
-            if let Err(stop) = control.charge_ops_or_stop(
-                CounterFamily::Scan,
-                Ops::new(usize_to_u64(deg_d.saturating_add(sort_d).max(1))),
-            ) {
-                state.set_pass_cursor(1, idx);
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-
-            for (side, bound_opt) in [
-                (BoundSide::Lower, iv_d.lower().as_finite().copied()),
-                (BoundSide::Upper, iv_d.upper().as_finite().copied()),
-            ] {
-                let Some(target) = bound_opt else {
+            };
+            if let Some(lock_row) = shortest_locking_row(state, entries_d, side)? {
+                let row_deg = state.row_degree(lock_row)?;
+                if let Err(stop) = control
+                    .charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(row_deg.max(1))))
+                {
+                    state.dominance_cursor = idx;
+                    return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+                }
+                if row_deg < 2 {
+                    continue;
+                }
+                state.fill_row_entries(lock_row, lock_cols)?;
+                let Some(&(_, a_rd)) = entries_d.iter().find(|&&(r, _)| r == lock_row) else {
                     continue;
                 };
-                if let Some(lock_row) = shortest_locking_row(state, &entries_d, side)? {
-                    let row_deg = state.row_degree(lock_row)?;
-                    if let Err(stop) = control.charge_ops_or_stop(
-                        CounterFamily::Scan,
-                        Ops::new(usize_to_u64(row_deg.max(1))),
-                    ) {
-                        state.set_pass_cursor(1, idx);
+                let dom = DomTarget {
+                    col_d,
+                    side,
+                    target,
+                    a_rd,
+                    entries_d,
+                    lock_cols,
+                };
+                match try_dominate_from_row(state, dom, &mut entries_k, control) {
+                    Ok(true) => {
+                        tallies.cols_removed = tallies.cols_removed.saturating_add(1);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(Error::LimitReached(stop)) => {
+                        state.dominance_cursor = idx;
                         return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
                     }
-                    if row_deg < 2 {
-                        continue;
-                    }
-                    state.fill_row_entries(lock_row, &mut lock_cols)?;
-                    let Some(&(_, a_rd)) = entries_d.iter().find(|&&(r, _)| r == lock_row) else {
-                        continue;
-                    };
-                    let dom = DomTarget {
-                        col_d,
-                        side,
-                        target,
-                        a_rd,
-                        entries_d: &entries_d,
-                        lock_cols: &lock_cols,
-                    };
-                    match try_dominate_from_row(state, dom, &mut entries_k, control) {
-                        Ok(true) => {
-                            tallies.cols_removed = tallies.cols_removed.saturating_add(1);
-                            break;
-                        }
-                        Ok(false) => {}
-                        Err(Error::LimitReached(stop)) => {
-                            state.set_pass_cursor(1, idx);
-                            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-                        }
-                        Err(err) => return Err(err),
-                    }
+                    Err(err) => return Err(err),
                 }
             }
         }
-        state.set_pass_cursor(1, (start + 1) % var_count);
-        Ok(ControlFlow::Continue(tallies))
     }
+    state.dominance_cursor = (start + 1) % var_count;
+    Ok(ControlFlow::Continue(tallies))
 }
 
 fn shortest_locking_row(

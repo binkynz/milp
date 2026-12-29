@@ -25,15 +25,6 @@ use crate::engine::types::{
 
 type CoreHeap = BinaryHeap<(u8, Reverse<u32>, Reverse<LpRow>)>;
 
-struct SingletonTarget<'a> {
-    active: &'a mut ActiveSubmatrix,
-    partition: &'a mut Partition,
-    singletons: (
-        &'a mut SingletonQueues<LpRow>,
-        &'a mut SingletonQueues<LpCol>,
-    ),
-}
-
 struct CrashState<'a> {
     lp: &'a ScaledLp,
     var_count: usize,
@@ -242,12 +233,16 @@ impl<'a> CrashState<'a> {
         if r_class.is_excluded() {
             return Ok(0);
         }
-        let mut target = SingletonTarget {
-            active,
-            partition,
-            singletons: (row_q, col_q),
-        };
-        self.try_singleton_pivot(row, col, abs_a, &mut target)
+        let max_a = self
+            .col_max
+            .get(col)
+            .copied()
+            .ok_or(Error::DimensionMismatch)?;
+        if !is_good_pivot(abs_a, max_a) {
+            return Ok(0);
+        }
+        self.apply_pivot(row, col, partition)?;
+        self.deactivate_pair(row, col, active, Some((row_q, col_q)), None)
     }
 
     fn try_row_singleton(
@@ -271,21 +266,6 @@ impl<'a> CrashState<'a> {
         let Some((col, abs_a)) = unique_active_col(self.lp, row, active)? else {
             return Ok(0);
         };
-        let mut target = SingletonTarget {
-            active,
-            partition,
-            singletons: (row_q, col_q),
-        };
-        self.try_singleton_pivot(row, col, abs_a, &mut target)
-    }
-
-    fn try_singleton_pivot(
-        &self,
-        row: LpRow,
-        col: LpCol,
-        abs_a: f64,
-        target: &mut SingletonTarget<'_>,
-    ) -> Result<u64, Error> {
         let max_a = self
             .col_max
             .get(col)
@@ -294,14 +274,8 @@ impl<'a> CrashState<'a> {
         if !is_good_pivot(abs_a, max_a) {
             return Ok(0);
         }
-        self.apply_pivot(row, col, target.partition)?;
-        self.deactivate_pair(
-            row,
-            col,
-            target.active,
-            Some((target.singletons.0, target.singletons.1)),
-            None,
-        )
+        self.apply_pivot(row, col, partition)?;
+        self.deactivate_pair(row, col, active, Some((row_q, col_q)), None)
     }
 
     fn eliminate_core(

@@ -6,7 +6,7 @@ use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::util::u32_to_usize;
 
 use super::dd_refine::DdBasis;
-use super::dense::{DenseLimits, DenseSink, DenseStats, DenseTrailingLu, growth_abs_limit};
+use super::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu, growth_abs_limit};
 use super::eta::EtaArena;
 use super::lu_active::{Active, LoadScratch, SchurLimits};
 use super::lu_build::{
@@ -348,28 +348,30 @@ fn factorize_single_tier(
         if !has_singletons && DenseTrailingLu::should_switch(active_dim, work.active.live_nnz()) {
             work.dense
                 .load_from_active(&work.active, &mut work.load.col_map)?;
-            let mut record = |sp, pr, pc, pv| work.pivots.record_pivot(sp, pr, pc, pv);
+            let mut dense_pivots: Vec<DensePivot> = Vec::with_capacity(active_dim);
             let sink = DenseSink {
                 raw_lower: &mut work.raw_lower,
                 raw_upper: &mut work.raw_upper,
-                record_pivot: &mut record,
+                pivots: &mut dense_pivots,
             };
             let limits = DenseLimits {
+                base_step: step,
                 pivot_tol,
                 zero_tol,
                 max_initial,
                 growth_limit,
             };
-            if let Some(info) = work.dense.factorize_and_emit(
-                step,
+            let singular = work.dense.factorize_and_emit(
                 limits,
-                DenseStats {
-                    max_seen: &mut work.active.growth.max_seen,
-                    pending_flops,
-                },
+                &mut work.active.growth.max_seen,
+                pending_flops,
                 control,
                 sink,
-            )? {
+            )?;
+            for pv in dense_pivots {
+                work.pivots.record_pivot(pv.step, pv.row, pv.col, pv.diag)?;
+            }
+            if let Some(info) = singular {
                 return Ok(TierOutcome::Singular(info));
             }
             break;

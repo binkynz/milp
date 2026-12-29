@@ -11,47 +11,41 @@ use milp_exact::wide::Wide;
 use crate::engine::presolve::activity::exact_div_i128_coeff;
 use crate::engine::presolve::ops::RecoveryOp;
 use crate::engine::presolve::state::PresolveState;
-use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
+use crate::engine::presolve::{PassStats, PresolveTerminal};
 use crate::engine::types::{Coeff, Error, LpRow, RunControl, checked_u32};
 
 /// Eliminates empty rows and exact-divisible singleton rows.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SingletonRow;
-
-impl PresolvePass for SingletonRow {
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
-        let mut tallies = PassStats::default();
-        let row_count = state.orig_row_count();
-        for idx in 0..row_count {
-            if let Some(stop) = control.check_stop() {
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let row = LpRow::new(checked_u32(idx, TableKind::Rows)?);
-            if !state.is_row_active(row) {
-                continue;
-            }
-            let deg = state.row_degree(row)?;
-            if deg > 1 {
-                continue;
-            }
-            let _ = control.record(
-                CounterFamily::Propagation,
-                Ops::new(usize_to_u64(deg.max(1))),
-            );
-            if deg == 0 {
-                if let Some(term) = handle_empty_row(state, row, &mut tallies)? {
-                    return Ok(ControlFlow::Break(term));
-                }
-            } else if let Some(term) = handle_singleton_row(state, row, &mut tallies)? {
+pub(super) fn run(
+    state: &mut PresolveState,
+    control: &mut RunControl<'_>,
+) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
+    let mut tallies = PassStats::default();
+    let row_count = state.orig_row_count();
+    for idx in 0..row_count {
+        if let Some(stop) = control.check_stop() {
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        let row = LpRow::new(checked_u32(idx, TableKind::Rows)?);
+        if !state.is_row_active(row) {
+            continue;
+        }
+        let deg = state.row_degree(row)?;
+        if deg > 1 {
+            continue;
+        }
+        let _ = control.record(
+            CounterFamily::Propagation,
+            Ops::new(usize_to_u64(deg.max(1))),
+        );
+        if deg == 0 {
+            if let Some(term) = handle_empty_row(state, row, &mut tallies)? {
                 return Ok(ControlFlow::Break(term));
             }
+        } else if let Some(term) = handle_singleton_row(state, row, &mut tallies)? {
+            return Ok(ControlFlow::Break(term));
         }
-        Ok(ControlFlow::Continue(tallies))
     }
+    Ok(ControlFlow::Continue(tallies))
 }
 
 fn handle_empty_row(

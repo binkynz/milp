@@ -15,8 +15,8 @@ use super::dual_restore::{
     SelectLeavingEnv, enqueue_all_infeasible, reapply_cost_shifts, select_leaving_row,
 };
 use super::dual_step::{
-    DualCommitReq, DualCtrlState, DualPrepReq, collect_dual_candidates_with_floor,
-    commit_dual_pivot, prepare_dual_pivot, select_dual_with_retry,
+    DualCommitReq, DualPrepReq, collect_dual_candidates_with_floor, commit_dual_pivot,
+    prepare_dual_pivot, select_dual_with_retry,
 };
 use super::perturb::PerturbOverlay;
 use super::pivot::{self, PivotRequest, apply_pivot_tx};
@@ -29,7 +29,7 @@ use super::primal_pricing::{
 };
 use super::ratio::{DualCandidate, PrimalBreakpoint, RatioScratch};
 use super::row_heap::InfeasibleRowHeap;
-use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs, PricingRule, ShiftState};
+use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs, PricingRule};
 use super::weights::{
     DEFAULT_DEVEX_RESET_PERIOD, EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState,
 };
@@ -388,13 +388,15 @@ fn loop_schedule_guaranteed_termination_and_escalation() {
     assert_eq!(sched.pricing_rule(), PricingRule::Weighted);
 
     // Clean-up and singular caps strictly abort.
-    sched.set_shift_state(ShiftState::Shifted);
     let mut cleanups = 0_u32;
-    while matches!(sched.on_optimal_candidate(), LoopAction::UnperturbAndVerify) {
+    while matches!(
+        sched.on_optimal_candidate(true),
+        LoopAction::UnperturbAndVerify
+    ) {
         cleanups = cleanups.saturating_add(1);
     }
     assert_eq!(cleanups, 50);
-    assert_eq!(sched.on_optimal_candidate(), LoopAction::Abort);
+    assert_eq!(sched.on_optimal_candidate(true), LoopAction::Abort);
 
     let mut retries = 0_u32;
     while matches!(sched.on_singular(), LoopAction::RepairOrReset) {
@@ -1729,7 +1731,6 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
 
     // commit_dual_pivot executes the sub-pivot_tol eta update and applies the deferred rc shift.
     let mut overlay = PerturbOverlay::new(7);
-    let mut schedule = LoopSchedule::dual();
     let commit_req = DualCommitReq {
         aux_bounds: None,
         leaving,
@@ -1739,10 +1740,7 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
     let committed = commit_dual_pivot(
         ctx,
         &mut state,
-        DualCtrlState {
-            overlay: &mut overlay,
-            schedule: &mut schedule,
-        },
+        &mut overlay,
         commit_req,
         &mut ws,
         &mut ctrl,
@@ -1757,7 +1755,7 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
             .total_cmp(&policy.pivot_tol())
             .is_lt()
     );
-    assert!(schedule.is_shifted());
+    assert!(overlay.is_shifted());
     assert_eq!(
         state.basis.partition().basic_col(Position::new(1)),
         Some(structural_col(x2))

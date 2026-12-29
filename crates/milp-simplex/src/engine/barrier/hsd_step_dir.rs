@@ -145,8 +145,9 @@ pub(super) fn build_scaling(
 ) -> Result<(), Error> {
     for (j, ((&kind, &cj), (&xj, &zj))) in std_lp
         .kinds
+        .as_slice()
         .iter()
-        .zip(&std_lp.costs)
+        .zip(std_lp.costs.as_slice())
         .zip(pt.x.iter().zip(&pt.z))
         .enumerate()
     {
@@ -221,7 +222,7 @@ pub(super) fn compute_homog_denom(
     for &pr in p_vec {
         denom += reg_d * pr * pr;
     }
-    for (j, (&kind, &dxp)) in std_lp.kinds.iter().zip(d_xp).enumerate() {
+    for (j, (&kind, &dxp)) in std_lp.kinds.as_slice().iter().zip(d_xp).enumerate() {
         match kind {
             VarKind::Boxed { upper, box_idx } => {
                 let xj = *pt.x.get(j).ok_or(Error::DimensionMismatch)?;
@@ -237,7 +238,11 @@ pub(super) fn compute_homog_denom(
                 for (&r, &a) in rows.iter().zip(coeffs) {
                     atp += a * (*p_vec.get(r.index()).ok_or(Error::DimensionMismatch)?);
                 }
-                let cj = *std_lp.costs.get(j).ok_or(Error::DimensionMismatch)?;
+                let cj = *std_lp
+                    .costs
+                    .as_slice()
+                    .get(j)
+                    .ok_or(Error::DimensionMismatch)?;
                 denom += (atp - cj) * dxp;
             }
         }
@@ -255,6 +260,7 @@ pub(super) fn max_step_lengths(
     let mut ad = 1.0_f64;
     for ((&kind, (&xj, &zj)), (&dxj, &dzj)) in std_lp
         .kinds
+        .as_slice()
         .iter()
         .zip(pt.x.iter().zip(&pt.z))
         .zip(dir.dx.iter().zip(&dir.dz))
@@ -299,6 +305,7 @@ pub(super) fn projected_mu(
     let mut sum = f64_max(pt.tau + ap * dir.dtau, 0.0) * f64_max(pt.kappa + ad * dir.dkappa, 0.0);
     for ((&kind, (&xj, &zj)), (&dxj, &dzj)) in std_lp
         .kinds
+        .as_slice()
         .iter()
         .zip(pt.x.iter().zip(&pt.z))
         .zip(dir.dx.iter().zip(&dir.dz))
@@ -336,7 +343,7 @@ pub(super) fn apply_step(
         }
         *y = next_y;
     }
-    for ((z, &dz), &kind) in pt.z.iter_mut().zip(&dir.dz).zip(&std_lp.kinds) {
+    for ((z, &dz), &kind) in pt.z.iter_mut().zip(&dir.dz).zip(std_lp.kinds.as_slice()) {
         if !matches!(kind, VarKind::Free) {
             *z += ad * dz;
         }

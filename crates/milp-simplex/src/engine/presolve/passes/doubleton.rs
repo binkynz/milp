@@ -15,86 +15,82 @@ use milp_exact::wide::Wide;
 
 use crate::engine::presolve::activity::{exact_div_i128_coeff, wide_to_coeff};
 use crate::engine::presolve::ops::RecoveryOp;
+use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
-use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
+use crate::engine::presolve::{PassStats, PresolveTerminal};
 use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Substitutes degree-2 equality rows without creating artificial finite bounds.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Doubleton;
-
-impl PresolvePass for Doubleton {
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
-        let mut tallies = PassStats::default();
-        let row_count = state.orig_row_count();
-        if row_count == 0 {
-            return Ok(ControlFlow::Continue(tallies));
-        }
-        let start = state.pass_cursor(0) % row_count;
-        let mut row_buf = Vec::new();
-        for off in 0..row_count {
-            let idx = (start + off) % row_count;
-            if let Some(stop) = control.check_stop() {
-                state.set_pass_cursor(0, idx);
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let row = LpRow::new(checked_u32(idx, TableKind::Rows)?);
-            if !state.is_row_active(row) || state.row_degree(row)? != 2 {
-                continue;
-            }
-            let row_iv = state.row_bounds(row)?;
-            let (Endpoint::Finite(lo), Endpoint::Finite(hi)) = (*row_iv.lower(), *row_iv.upper())
-            else {
-                continue;
-            };
-            if lo != hi {
-                continue;
-            }
-            state.fill_row_entries(row, &mut row_buf)?;
-            let &[(c1, a1), (c2, a2)] = row_buf.as_slice() else {
-                continue;
-            };
-            let d1 = state.col_degree(c1)?;
-            let d2 = state.col_degree(c2)?;
-            if let Err(stop) = control.charge_ops_or_stop(
-                CounterFamily::Scan,
-                Ops::new(usize_to_u64(d1.saturating_add(d2).max(2))),
-            ) {
-                state.set_pass_cursor(0, idx);
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let order = if (d1, c1) <= (d2, c2) {
-                [(c1, a1, c2, a2), (c2, a2, c1, a1)]
-            } else {
-                [(c2, a2, c1, a1), (c1, a1, c2, a2)]
-            };
-            for (col_x, coeff_x, col_y, coeff_y) in order {
-                let spec = DoubletonRow {
-                    row,
-                    rhs: lo,
-                    col_x,
-                    coeff_x,
-                    col_y,
-                    coeff_y,
-                };
-                match try_substitute(state, spec, &mut tallies, control) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(Error::LimitReached(stop)) => {
-                        state.set_pass_cursor(0, idx);
-                        return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-        state.set_pass_cursor(0, (start + 1) % row_count);
-        Ok(ControlFlow::Continue(tallies))
+pub(super) fn run(
+    state: &mut PresolveState,
+    ws: &mut PresolveWorkspace,
+    control: &mut RunControl<'_>,
+) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
+    let mut tallies = PassStats::default();
+    let row_count = state.orig_row_count();
+    if row_count == 0 {
+        return Ok(ControlFlow::Continue(tallies));
     }
+    let start = state.doubleton_cursor % row_count;
+    let row_buf = &mut ws.row_buf;
+    for off in 0..row_count {
+        let idx = (start + off) % row_count;
+        if let Some(stop) = control.check_stop() {
+            state.doubleton_cursor = idx;
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        let row = LpRow::new(checked_u32(idx, TableKind::Rows)?);
+        if !state.is_row_active(row) || state.row_degree(row)? != 2 {
+            continue;
+        }
+        let row_iv = state.row_bounds(row)?;
+        let (Endpoint::Finite(lo), Endpoint::Finite(hi)) = (*row_iv.lower(), *row_iv.upper())
+        else {
+            continue;
+        };
+        if lo != hi {
+            continue;
+        }
+        state.fill_row_entries(row, row_buf)?;
+        let &[(c1, a1), (c2, a2)] = row_buf.as_slice() else {
+            continue;
+        };
+        let d1 = state.col_degree(c1)?;
+        let d2 = state.col_degree(c2)?;
+        if let Err(stop) = control.charge_ops_or_stop(
+            CounterFamily::Scan,
+            Ops::new(usize_to_u64(d1.saturating_add(d2).max(2))),
+        ) {
+            state.doubleton_cursor = idx;
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        let order = if (d1, c1) <= (d2, c2) {
+            [(c1, a1, c2, a2), (c2, a2, c1, a1)]
+        } else {
+            [(c2, a2, c1, a1), (c1, a1, c2, a2)]
+        };
+        for (col_x, coeff_x, col_y, coeff_y) in order {
+            let spec = DoubletonRow {
+                row,
+                rhs: lo,
+                col_x,
+                coeff_x,
+                col_y,
+                coeff_y,
+            };
+            match try_substitute(state, spec, &mut tallies, control) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(Error::LimitReached(stop)) => {
+                    state.doubleton_cursor = idx;
+                    return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    state.doubleton_cursor = (start + 1) % row_count;
+    Ok(ControlFlow::Continue(tallies))
 }
 
 struct BoundTransfer {

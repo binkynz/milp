@@ -1,4 +1,4 @@
-//! Activity-based exact variable bound tightening helper for [`super::forcing_row::ForcingRow`].
+//! Activity-based exact variable bound tightening helper for [`super::PresolvePassId::ForcingRow`].
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};

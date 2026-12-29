@@ -39,7 +39,7 @@ impl HsdPoint {
         let mut z = vec![0.0_f64; cols];
         let v = vec![scale_z; boxed];
 
-        for ((&kind, xj), zj) in std_lp.kinds.iter().zip(&mut x).zip(&mut z) {
+        for ((&kind, xj), zj) in std_lp.kinds.as_slice().iter().zip(&mut x).zip(&mut z) {
             match kind {
                 VarKind::Lower => {
                     *xj = scale_x;
@@ -79,6 +79,7 @@ impl HsdPoint {
     pub(super) fn comp_count(std_lp: &StandardForm) -> usize {
         let lb = std_lp
             .kinds
+            .as_slice()
             .iter()
             .filter(|k| !matches!(k, VarKind::Free))
             .count();
@@ -88,7 +89,12 @@ impl HsdPoint {
     /// Computes complementarity average `mu` and verifies all barrier variables are finite.
     pub(super) fn complementarity(&self, std_lp: &StandardForm) -> Result<f64, Error> {
         let mut sum = self.tau * self.kappa;
-        for (&kind, (&xj, &zj)) in std_lp.kinds.iter().zip(self.x.iter().zip(&self.z)) {
+        for (&kind, (&xj, &zj)) in std_lp
+            .kinds
+            .as_slice()
+            .iter()
+            .zip(self.x.iter().zip(&self.z))
+        {
             if !matches!(kind, VarKind::Free) {
                 sum += xj * zj;
             }
@@ -146,16 +152,16 @@ impl HsdResiduals {
         let tau = pt.tau;
 
         // r_p = tau * b - A * x
-        for (dst, &b) in self.r_p.iter_mut().zip(&std_lp.rhs) {
+        for (dst, &b) in self.r_p.iter_mut().zip(std_lp.rhs.as_slice()) {
             *dst = tau * b;
         }
         // r_d = tau * c - A^T * y - z (+ v for boxed)
         for (j, (((dst, &c), &zj), &kind)) in self
             .r_d
             .iter_mut()
-            .zip(&std_lp.costs)
+            .zip(std_lp.costs.as_slice())
             .zip(&pt.z)
-            .zip(&std_lp.kinds)
+            .zip(std_lp.kinds.as_slice())
             .enumerate()
         {
             let mut val = tau * c;
@@ -196,13 +202,17 @@ impl HsdResiduals {
 
         let mut p_peak = Peak::ZERO;
         let mut by_dot = 0.0_f64;
-        for (&rp, (&b, &y)) in self.r_p.iter().zip(std_lp.rhs.iter().zip(&pt.y)) {
+        for (&rp, (&b, &y)) in self.r_p.iter().zip(std_lp.rhs.as_slice().iter().zip(&pt.y)) {
             p_peak.raise(rp.abs());
             by_dot += b * y;
         }
         let mut d_peak = Peak::ZERO;
         let mut cx_dot = 0.0_f64;
-        for (&rd, (&c, &x)) in self.r_d.iter().zip(std_lp.costs.iter().zip(&pt.x)) {
+        for (&rd, (&c, &x)) in self
+            .r_d
+            .iter()
+            .zip(std_lp.costs.as_slice().iter().zip(&pt.x))
+        {
             d_peak.raise(rd.abs());
             cx_dot += c * x;
         }

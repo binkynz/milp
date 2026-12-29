@@ -32,11 +32,11 @@ pub(super) fn check_termination(
         let d_rel = res.d_norm / (tau * (1.0 + std_lp.c_norm));
 
         let mut cx = 0.0_f64;
-        for (&c, &x) in std_lp.costs.iter().zip(&pt.x) {
+        for (&c, &x) in std_lp.costs.as_slice().iter().zip(&pt.x) {
             cx += c * x;
         }
         let mut by = 0.0_f64;
-        for (&b, &y) in std_lp.rhs.iter().zip(&pt.y) {
+        for (&b, &y) in std_lp.rhs.as_slice().iter().zip(&pt.y) {
             by += b * y;
         }
         let mut uv = 0.0_f64;
@@ -86,7 +86,7 @@ pub(super) fn check_termination(
 
 fn dual_ray_residual(std_lp: &StandardForm, pt: &HsdPoint) -> Result<f64, Error> {
     let mut peak = Peak::ZERO;
-    for (j, (&zj, &kind)) in pt.z.iter().zip(&std_lp.kinds).enumerate() {
+    for (j, (&zj, &kind)) in pt.z.iter().zip(std_lp.kinds.as_slice()).enumerate() {
         let mut val = -zj;
         if let VarKind::Boxed { box_idx, .. } = kind {
             val += *pt.v.get(box_idx).ok_or(Error::DimensionMismatch)?;
@@ -154,7 +154,7 @@ fn build_primal_ray_hint(
     let var_count = lp.var_count();
     let row_count = lp.row_count();
     let mut peak = Peak::ZERO;
-    for (&x, &(orig_col, _)) in x_std.iter().zip(&std_lp.std_to_orig) {
+    for (&x, &(orig_col, _)) in x_std.iter().zip(std_lp.std_to_orig.as_slice()) {
         if !x.is_finite() {
             return None;
         }
@@ -170,7 +170,7 @@ fn build_primal_ray_hint(
         return None;
     }
     let mut ray = Vec::new();
-    for (&x, &(orig_col, sign)) in x_std.iter().zip(&std_lp.std_to_orig) {
+    for (&x, &(orig_col, sign)) in x_std.iter().zip(std_lp.std_to_orig.as_slice()) {
         if let Some(ColumnKind::Structural(lp_col)) = classify_col(var_count, row_count, orig_col) {
             let s = (sign * x) / norm;
             if s.abs().total_cmp(&RAY_ZERO_TOL).is_gt() {

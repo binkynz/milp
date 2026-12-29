@@ -104,7 +104,14 @@ impl StepState {
         };
 
         // 1. Affine-scaling predictor (eta = 1, pure Newton toward zero complementarity).
-        for (j, ((&kind, &xj), &zj)) in std_lp.kinds.iter().zip(&pt.x).zip(&pt.z).enumerate() {
+        for (j, ((&kind, &xj), &zj)) in std_lp
+            .kinds
+            .as_slice()
+            .iter()
+            .zip(&pt.x)
+            .zip(&pt.z)
+            .enumerate()
+        {
             *self.r_xz.get_mut(j).ok_or(Error::DimensionMismatch)? =
                 if matches!(kind, VarKind::Free) {
                     0.0
@@ -138,6 +145,7 @@ impl StepState {
         // 2. Mehrotra corrector (eta = 1 - sigma, second-order complementarity correction).
         for (j, ((&kind, (&xj, &zj)), (&dxa, &dza))) in std_lp
             .kinds
+            .as_slice()
             .iter()
             .zip(pt.x.iter().zip(&pt.z))
             .zip(self.aff.dx.iter().zip(&self.aff.dz))
@@ -246,7 +254,7 @@ impl StepState {
 
         assemble_normal_rhs(
             std_lp,
-            &std_lp.rhs,
+            std_lp.rhs.as_slice(),
             &self.diag_d,
             &self.c_dual_hat,
             &mut self.p_rhs,
@@ -327,6 +335,7 @@ impl StepState {
 
         for (j, ((&kind, &rd), (&xj, &rxz))) in std_lp
             .kinds
+            .as_slice()
             .iter()
             .zip(&res.r_d)
             .zip(pt.x.iter().zip(&self.r_xz))
@@ -374,11 +383,17 @@ impl StepState {
         )?;
 
         let mut btq = 0.0_f64;
-        for (&b, &q) in std_lp.rhs.iter().zip(&self.q_vec) {
+        for (&b, &q) in std_lp.rhs.as_slice().iter().zip(&self.q_vec) {
             btq += b * q;
         }
         let mut gap_ctdx = 0.0_f64;
-        for ((&kind, &cj), &dxq) in std_lp.kinds.iter().zip(&std_lp.costs).zip(&self.d_xq) {
+        for ((&kind, &cj), &dxq) in std_lp
+            .kinds
+            .as_slice()
+            .iter()
+            .zip(std_lp.costs.as_slice())
+            .zip(&self.d_xq)
+        {
             // Distinct sign from `c_dual_hat = c - (v / w) * u`: the gap equation uses `+ (v / w) * u`.
             let c_gap_hat = match kind {
                 VarKind::Boxed { upper, box_idx } => {
@@ -412,6 +427,7 @@ impl StepState {
             }
             *dst = dyj;
         }
+        let kinds = std_lp.kinds.as_slice();
         for (j, ((dst, &dxq), &dxp)) in dir
             .dx
             .iter_mut()
@@ -424,7 +440,7 @@ impl StepState {
                 return Ok(false);
             }
             *dst = dxj;
-            let kind = *std_lp.kinds.get(j).ok_or(Error::DimensionMismatch)?;
+            let kind = *kinds.get(j).ok_or(Error::DimensionMismatch)?;
             let dzj = if matches!(kind, VarKind::Free) {
                 0.0
             } else {

@@ -49,7 +49,9 @@ pub(crate) struct PresolveState {
     pub(super) cache: RowBoundsCache,
     pub(super) ops: Vec<RecoveryOp>,
     pub(super) scratch_col: Vec<(LpRow, Coeff)>,
-    pub(super) cursors: [usize; 3],
+    pub(super) doubleton_cursor: usize,
+    pub(super) dominance_cursor: usize,
+    pub(super) implied_free_cursor: usize,
 }
 
 impl PresolveState {
@@ -152,17 +154,10 @@ impl PresolveState {
             cache,
             ops: Vec::new(),
             scratch_col: Vec::new(),
-            cursors: [0; 3],
+            doubleton_cursor: 0,
+            dominance_cursor: 0,
+            implied_free_cursor: 0,
         })
-    }
-
-    pub(super) fn pass_cursor(&self, slot: usize) -> usize {
-        self.cursors.get(slot).copied().unwrap_or(0)
-    }
-    pub(super) fn set_pass_cursor(&mut self, slot: usize, next: usize) {
-        if let Some(c) = self.cursors.get_mut(slot) {
-            *c = next;
-        }
     }
 
     pub(super) const fn orig_var_count(&self) -> usize {

@@ -12,14 +12,12 @@ use milp_exact::wide::Wide;
 
 use crate::engine::presolve::activity::exact_div_i128_coeff;
 use crate::engine::presolve::ops::RecoveryOp;
+use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
-use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
+use crate::engine::presolve::{PassStats, PresolveTerminal};
 use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Merges duplicate or proportional rows with exact integer bound tightening or Farkas detection.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ParallelRows;
-
 struct RowSig {
     hash: u64,
     deg: usize,
@@ -27,120 +25,118 @@ struct RowSig {
     scale: i128,
 }
 
-impl PresolvePass for ParallelRows {
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
-        let mut tallies = PassStats::default();
-        let row_count = state.orig_row_count();
-        let mut sigs = Vec::new();
-        let mut buf = Vec::new();
-        for idx in 0..row_count {
-            if let Some(stop) = control.check_stop() {
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let row = LpRow::new(checked_u32(idx, TableKind::Rows)?);
-            if !state.is_row_active(row) {
-                continue;
-            }
-            let deg = state.row_degree(row)?;
-            if deg < 2 {
-                continue;
-            }
-            if let Err(stop) =
-                control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(deg)))
-            {
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            state.fill_row_entries(row, &mut buf)?;
-            let (hash, scale) = normalize_line_sig(&mut buf, LpCol::get);
-            sigs.push(RowSig {
-                hash,
-                deg,
-                row,
-                scale,
-            });
+pub(super) fn run(
+    state: &mut PresolveState,
+    ws: &mut PresolveWorkspace,
+    control: &mut RunControl<'_>,
+) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
+    let mut tallies = PassStats::default();
+    let row_count = state.orig_row_count();
+    let mut sigs = Vec::new();
+    let buf = &mut ws.row_buf;
+    for idx in 0..row_count {
+        if let Some(stop) = control.check_stop() {
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
         }
-        sigs.sort_unstable_by_key(|s| (s.hash, s.deg, s.row));
+        let row = LpRow::new(checked_u32(idx, TableKind::Rows)?);
+        if !state.is_row_active(row) {
+            continue;
+        }
+        let deg = state.row_degree(row)?;
+        if deg < 2 {
+            continue;
+        }
+        if let Err(stop) =
+            control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(deg)))
+        {
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        state.fill_row_entries(row, buf)?;
+        let (hash, scale) = normalize_line_sig(buf, LpCol::get);
+        sigs.push(RowSig {
+            hash,
+            deg,
+            row,
+            scale,
+        });
+    }
+    sigs.sort_unstable_by_key(|s| (s.hash, s.deg, s.row));
 
-        let mut buf_a = Vec::new();
-        let mut buf_b = Vec::new();
-        let mut start = 0_usize;
-        while start < sigs.len() {
-            if let Some(stop) = control.check_stop() {
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let Some(head) = sigs.get(start) else {
+    let mut buf_a = Vec::new();
+    let mut buf_b = Vec::new();
+    let mut start = 0_usize;
+    while start < sigs.len() {
+        if let Some(stop) = control.check_stop() {
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        let Some(head) = sigs.get(start) else {
+            break;
+        };
+        let mut end = start + 1;
+        while let Some(next) = sigs.get(end) {
+            if next.hash == head.hash && next.deg == head.deg {
+                end += 1;
+            } else {
                 break;
-            };
-            let mut end = start + 1;
-            while let Some(next) = sigs.get(end) {
-                if next.hash == head.hash && next.deg == head.deg {
-                    end += 1;
-                } else {
-                    break;
-                }
             }
-            if end - start >= 2 {
-                for i in start..end {
-                    if let Some(stop) = control.check_stop() {
-                        return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-                    }
-                    let Some(si) = sigs.get(i) else {
+        }
+        if end - start >= 2 {
+            for i in start..end {
+                if let Some(stop) = control.check_stop() {
+                    return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+                }
+                let Some(si) = sigs.get(i) else {
+                    continue;
+                };
+                if !state.is_row_active(si.row) {
+                    continue;
+                }
+                if let Err(stop) =
+                    control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(si.deg)))
+                {
+                    return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+                }
+                state.fill_row_entries(si.row, &mut buf_a)?;
+                let _ = normalize_line_sig(&mut buf_a, LpCol::get);
+                for j in (i + 1)..end {
+                    let Some(sj) = sigs.get(j) else {
                         continue;
                     };
-                    if !state.is_row_active(si.row) {
+                    if !state.is_row_active(sj.row) {
                         continue;
                     }
-                    if let Err(stop) = control
-                        .charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(si.deg)))
-                    {
+                    if let Err(stop) = control.charge_ops_or_stop(
+                        CounterFamily::Scan,
+                        Ops::new(usize_to_u64(sj.deg.max(1))),
+                    ) {
                         return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
                     }
-                    state.fill_row_entries(si.row, &mut buf_a)?;
-                    let _ = normalize_line_sig(&mut buf_a, LpCol::get);
-                    for j in (i + 1)..end {
-                        let Some(sj) = sigs.get(j) else {
-                            continue;
-                        };
-                        if !state.is_row_active(sj.row) {
-                            continue;
-                        }
-                        if let Err(stop) = control.charge_ops_or_stop(
-                            CounterFamily::Scan,
-                            Ops::new(usize_to_u64(sj.deg.max(1))),
-                        ) {
-                            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-                        }
-                        state.fill_row_entries(sj.row, &mut buf_b)?;
-                        let _ = normalize_line_sig(&mut buf_b, LpCol::get);
-                        if buf_a != buf_b {
-                            continue;
-                        }
-                        let prev_rows = tallies.rows_removed;
-                        if let Some(term) =
-                            try_merge_pair(state, si.row, si.scale, sj.row, sj.scale, &mut tallies)?
-                        {
-                            let _ = control
-                                .record(CounterFamily::Propagation, Ops::new(usize_to_u64(si.deg)));
-                            return Ok(ControlFlow::Break(term));
-                        }
-                        if tallies.rows_removed > prev_rows {
-                            let _ = control
-                                .record(CounterFamily::Propagation, Ops::new(usize_to_u64(si.deg)));
-                        }
-                        if !state.is_row_active(si.row) {
-                            break;
-                        }
+                    state.fill_row_entries(sj.row, &mut buf_b)?;
+                    let _ = normalize_line_sig(&mut buf_b, LpCol::get);
+                    if buf_a != buf_b {
+                        continue;
+                    }
+                    let prev_rows = tallies.rows_removed;
+                    if let Some(term) =
+                        try_merge_pair(state, si.row, si.scale, sj.row, sj.scale, &mut tallies)?
+                    {
+                        let _ = control
+                            .record(CounterFamily::Propagation, Ops::new(usize_to_u64(si.deg)));
+                        return Ok(ControlFlow::Break(term));
+                    }
+                    if tallies.rows_removed > prev_rows {
+                        let _ = control
+                            .record(CounterFamily::Propagation, Ops::new(usize_to_u64(si.deg)));
+                    }
+                    if !state.is_row_active(si.row) {
+                        break;
                     }
                 }
             }
-            start = end;
         }
-        Ok(ControlFlow::Continue(tallies))
+        start = end;
     }
+    Ok(ControlFlow::Continue(tallies))
 }
 
 pub(super) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {

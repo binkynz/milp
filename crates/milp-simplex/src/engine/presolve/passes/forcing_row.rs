@@ -6,7 +6,6 @@ use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
-use milp_core::index::TableKind;
 use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
@@ -14,49 +13,39 @@ use milp_exact::wide::Wide;
 use super::forcing_tighten::tighten_row_vars;
 use crate::engine::presolve::activity::{RowActivity, cmp_wide_coeff};
 use crate::engine::presolve::ops::{ForcedVar, RecoveryOp};
+use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
-use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
-use crate::engine::types::{BoundError, Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
+use crate::engine::presolve::{PassStats, PresolveTerminal};
+use crate::engine::types::{BoundError, Coeff, Error, LpCol, LpRow, RunControl};
 
 /// Detects infeasible, redundant, and forcing rows plus exact bound tightenings.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ForcingRow;
-
-impl PresolvePass for ForcingRow {
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
-        let mut tallies = PassStats::default();
-        let row_count = state.orig_row_count();
-        let row_u32 = checked_u32(row_count, TableKind::Rows)?;
-        let mut dirty = Vec::new();
-        state.drain_dirty_rows(&mut dirty);
-        dirty.sort_unstable();
-        let mut row_buf = Vec::new();
-        let mut col_buf = Vec::new();
-        let mut shifts: Scattered<LpRow, i128> = Scattered::new(row_u32);
-        let mut scratch = ForcingScratch {
-            shifts: &mut shifts,
-            row_buf: &mut row_buf,
-            col_buf: &mut col_buf,
-        };
-        for (pos, &row) in dirty.iter().enumerate() {
-            match process_dirty_row(state, row, &mut scratch, &mut tallies, control) {
-                Ok(None) => {}
-                Ok(Some(term)) => return Ok(ControlFlow::Break(term)),
-                Err(Error::LimitReached(stop)) => {
-                    for &rem in dirty.iter().skip(pos) {
-                        state.mark_row_dirty(rem);
-                    }
-                    return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+pub(super) fn run(
+    state: &mut PresolveState,
+    ws: &mut PresolveWorkspace,
+    control: &mut RunControl<'_>,
+) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
+    let mut tallies = PassStats::default();
+    state.drain_dirty_rows(&mut ws.dirty_rows);
+    ws.dirty_rows.sort_unstable();
+    let mut scratch = ForcingScratch {
+        shifts: &mut ws.shifts,
+        row_buf: &mut ws.row_buf,
+        col_buf: &mut ws.col_buf,
+    };
+    for (pos, &row) in ws.dirty_rows.iter().enumerate() {
+        match process_dirty_row(state, row, &mut scratch, &mut tallies, control) {
+            Ok(None) => {}
+            Ok(Some(term)) => return Ok(ControlFlow::Break(term)),
+            Err(Error::LimitReached(stop)) => {
+                for &rem in ws.dirty_rows.iter().skip(pos) {
+                    state.mark_row_dirty(rem);
                 }
-                Err(err) => return Err(err),
+                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
+            Err(err) => return Err(err),
         }
-        Ok(ControlFlow::Continue(tallies))
     }
+    Ok(ControlFlow::Continue(tallies))
 }
 
 fn process_dirty_row(

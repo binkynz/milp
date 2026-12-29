@@ -11,13 +11,13 @@ use super::dual_restore::{
     recompute_primals, refresh_dual_state, select_leaving_row, settle_dual,
 };
 use super::dual_step::{
-    DualCommitReq, DualCtrlState, DualPrepReq, FinishPivotIo, commit_dual_pivot, finish_dual_pivot,
+    DualCommitReq, DualPrepReq, FinishPivotIo, commit_dual_pivot, finish_dual_pivot,
     is_pivot_row_consistent, is_primal_consistent, prepare_dual_pivot, select_dual_with_retry,
 };
 use super::perturb::PerturbOverlay;
 use super::pricing::{effective_dual_tol, price_row_transpose};
 use super::row_heap::InfeasibleRowHeap;
-use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs, ShiftState};
+use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs};
 use super::weights::{EdgeWeightEngine, WeightPivot};
 use super::{
     EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, classify_error, handle_empty_rows,
@@ -151,7 +151,7 @@ impl DualDriver<'_> {
             return self.on_primal_feasible(control);
         };
         if !self.phase.is_phase_one()
-            && !self.schedule.is_shifted()
+            && !self.overlay.is_shifted()
             && self.schedule.pivots_since_recompute() == 0
             && self.state.basis.eta_count() == 0
             && let Some(stop) =
@@ -181,7 +181,7 @@ impl DualDriver<'_> {
             return self.on_blocked(leaving, margin, control);
         };
         let prep_req = DualPrepReq {
-            is_shifted: self.schedule.is_shifted(),
+            is_shifted: self.overlay.is_shifted(),
             leaving,
             selection: sel,
         };
@@ -219,10 +219,7 @@ impl DualDriver<'_> {
         let Some(committed) = commit_dual_pivot(
             self.ctx,
             self.state,
-            DualCtrlState {
-                overlay: &mut self.overlay,
-                schedule: &mut self.schedule,
-            },
+            &mut self.overlay,
             commit_req,
             self.ws,
             control,
@@ -317,7 +314,10 @@ impl DualDriver<'_> {
         &mut self,
         control: &mut RunControl<'_>,
     ) -> Result<Option<PhaseOutcome>, Error> {
-        match self.schedule.on_optimal_candidate() {
+        match self
+            .schedule
+            .on_optimal_candidate(self.overlay.is_shifted())
+        {
             LoopAction::UnperturbAndVerify => {
                 return self.settle(control).map(|()| None);
             }
@@ -387,14 +387,14 @@ impl DualDriver<'_> {
         margin: f64,
         control: &mut RunControl<'_>,
     ) -> Result<Option<PhaseOutcome>, Error> {
-        if self.schedule.is_shifted()
+        if self.overlay.is_shifted()
             || self.schedule.pivots_since_recompute() > 0
             || self.state.basis.eta_count() > 0
         {
             if !self.schedule.begin_clean_up() {
                 return Ok(Some(PhaseOutcome::Breakdown(Stage::Solve)));
             }
-            if self.schedule.is_shifted() {
+            if self.overlay.is_shifted() {
                 let _ = rebuild_dual_factor(self.ctx, self.state, self.weights, self.ws, control)?;
                 return self.settle(control).map(|()| None);
             }
@@ -489,7 +489,6 @@ impl DualDriver<'_> {
     fn restore_clean_on_stop(&mut self) {
         if self.overlay.is_shifted() {
             self.overlay.clear();
-            self.schedule.set_shift_state(ShiftState::Unshifted);
         }
     }
 }

@@ -13,7 +13,7 @@ use proptest::prelude::*;
 use super::api::check_refactor_trigger;
 use super::dd_refine::refine_ftran;
 use super::degree::DegreeList;
-use super::dense::{DenseLimits, DenseSink, DenseStats, DenseTrailingLu};
+use super::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu};
 use super::eta::{EtaArena, push_update};
 use super::lu::{FactorResult, Factorization, LuWork, factorize_basis_tiered};
 use super::lu_active::{Active, LoadScratch};
@@ -1990,35 +1990,29 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     let mut raw_u = RawLines::default();
     raw_l.reset(2, 4);
     raw_u.reset(2, 4);
-    let mut pivots = Vec::new();
-    let mut rec = |step, r, c, v| {
-        pivots.push((step, r, c, v));
-        Ok(())
-    };
+    let mut pivots: Vec<DensePivot> = Vec::new();
     let sing = dense
         .factorize_and_emit(
-            0,
             DenseLimits {
+                base_step: 0,
                 pivot_tol: policy.pivot_tol(),
                 zero_tol: policy.zero_tol(),
                 max_initial: 1e9,
                 growth_limit: policy.growth_limit(),
             },
-            DenseStats {
-                max_seen: &mut 1e9,
-                pending_flops: &mut 0_u64,
-            },
+            &mut 1e9,
+            &mut 0_u64,
             &mut RunControl::new(&mut make_clock(), RunLimits::unbounded()),
             DenseSink {
                 raw_lower: &mut raw_l,
                 raw_upper: &mut raw_u,
-                record_pivot: &mut rec,
+                pivots: &mut pivots,
             },
         )
         .expect("dense emit");
     assert!(sing.is_none());
     assert!(
-        (pivots.get(1).expect("p1").3 - (-1e-4)).abs() < 1e-12,
+        (pivots.get(1).expect("p1").diag - (-1e-4)).abs() < 1e-12,
         "piv={pivots:?}"
     );
     let (_, l_vals) = raw_l.line(0).expect("l0");

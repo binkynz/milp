@@ -10,14 +10,12 @@ use milp_core::util::usize_to_u64;
 
 use super::parallel_rows::{gcd_u128, normalize_line_sig};
 use crate::engine::presolve::ops::RecoveryOp;
+use crate::engine::presolve::passes::PresolveWorkspace;
 use crate::engine::presolve::state::PresolveState;
-use crate::engine::presolve::{PassStats, PresolvePass, PresolveTerminal};
+use crate::engine::presolve::{PassStats, PresolveTerminal};
 use crate::engine::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Merges proportional columns whose costs scale identically, preserving unboxed endpoints.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ParallelCols;
-
 struct ColSig {
     hash: u64,
     deg: usize,
@@ -25,125 +23,117 @@ struct ColSig {
     scale: i128,
 }
 
-impl PresolvePass for ParallelCols {
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
-        let mut tallies = PassStats::default();
-        let var_count = state.orig_var_count();
-        let mut sigs = Vec::new();
-        let mut buf = Vec::new();
-        for idx in 0..var_count {
-            if let Some(stop) = control.check_stop() {
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
-            if !state.is_col_active(col) {
-                continue;
-            }
-            let iv = state.var_bounds(col)?;
-            if iv.lower().is_finite() && iv.lower() == iv.upper() {
-                continue;
-            }
-            let deg = state.col_degree(col)?;
-            if deg < 2 {
-                continue;
-            }
-            if let Err(stop) =
-                control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(deg)))
-            {
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            state.fill_col_entries(col, &mut buf)?;
-            let (hash, scale) = normalize_line_sig(&mut buf, LpRow::get);
-            sigs.push(ColSig {
-                hash,
-                deg,
-                col,
-                scale,
-            });
+pub(super) fn run(
+    state: &mut PresolveState,
+    ws: &mut PresolveWorkspace,
+    control: &mut RunControl<'_>,
+) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
+    let mut tallies = PassStats::default();
+    let var_count = state.orig_var_count();
+    let mut sigs = Vec::new();
+    let buf = &mut ws.col_buf;
+    for idx in 0..var_count {
+        if let Some(stop) = control.check_stop() {
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
         }
-        sigs.sort_unstable_by_key(|s| (s.hash, s.deg, s.col));
+        let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
+        if !state.is_col_active(col) {
+            continue;
+        }
+        let iv = state.var_bounds(col)?;
+        if iv.lower().is_finite() && iv.lower() == iv.upper() {
+            continue;
+        }
+        let deg = state.col_degree(col)?;
+        if deg < 2 {
+            continue;
+        }
+        if let Err(stop) =
+            control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(deg)))
+        {
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        state.fill_col_entries(col, buf)?;
+        let (hash, scale) = normalize_line_sig(buf, LpRow::get);
+        sigs.push(ColSig {
+            hash,
+            deg,
+            col,
+            scale,
+        });
+    }
+    sigs.sort_unstable_by_key(|s| (s.hash, s.deg, s.col));
 
-        let mut buf_a = Vec::new();
-        let mut buf_b = Vec::new();
-        let mut start = 0_usize;
-        while start < sigs.len() {
-            if let Some(stop) = control.check_stop() {
-                return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-            }
-            let Some(head) = sigs.get(start) else {
+    let mut buf_a = Vec::new();
+    let mut buf_b = Vec::new();
+    let mut start = 0_usize;
+    while start < sigs.len() {
+        if let Some(stop) = control.check_stop() {
+            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+        }
+        let Some(head) = sigs.get(start) else {
+            break;
+        };
+        let mut end = start + 1;
+        while let Some(next) = sigs.get(end) {
+            if next.hash == head.hash && next.deg == head.deg {
+                end += 1;
+            } else {
                 break;
-            };
-            let mut end = start + 1;
-            while let Some(next) = sigs.get(end) {
-                if next.hash == head.hash && next.deg == head.deg {
-                    end += 1;
-                } else {
-                    break;
-                }
             }
-            if end - start >= 2 {
-                for i in start..end {
-                    if let Some(stop) = control.check_stop() {
-                        return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-                    }
-                    let Some(si) = sigs.get(i) else {
+        }
+        if end - start >= 2 {
+            for i in start..end {
+                if let Some(stop) = control.check_stop() {
+                    return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+                }
+                let Some(si) = sigs.get(i) else {
+                    continue;
+                };
+                if !state.is_col_active(si.col) {
+                    continue;
+                }
+                if let Err(stop) =
+                    control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(si.deg)))
+                {
+                    return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
+                }
+                state.fill_col_entries(si.col, &mut buf_a)?;
+                let _ = normalize_line_sig(&mut buf_a, LpRow::get);
+                for j in (i + 1)..end {
+                    let Some(sj) = sigs.get(j) else {
                         continue;
                     };
-                    if !state.is_col_active(si.col) {
+                    if !state.is_col_active(sj.col) {
                         continue;
                     }
-                    if let Err(stop) = control
-                        .charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(si.deg)))
-                    {
+                    if let Err(stop) = control.charge_ops_or_stop(
+                        CounterFamily::Scan,
+                        Ops::new(usize_to_u64(sj.deg.max(1))),
+                    ) {
                         return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
                     }
-                    state.fill_col_entries(si.col, &mut buf_a)?;
-                    let _ = normalize_line_sig(&mut buf_a, LpRow::get);
-                    for j in (i + 1)..end {
-                        let Some(sj) = sigs.get(j) else {
-                            continue;
-                        };
-                        if !state.is_col_active(sj.col) {
-                            continue;
-                        }
-                        if let Err(stop) = control.charge_ops_or_stop(
-                            CounterFamily::Scan,
-                            Ops::new(usize_to_u64(sj.deg.max(1))),
-                        ) {
-                            return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
-                        }
-                        state.fill_col_entries(sj.col, &mut buf_b)?;
-                        let _ = normalize_line_sig(&mut buf_b, LpRow::get);
-                        if buf_a != buf_b {
-                            continue;
-                        }
-                        let prev_cols = tallies.cols_removed;
-                        let _ = try_merge_cols(
-                            state,
-                            si.col,
-                            si.scale,
-                            sj.col,
-                            sj.scale,
-                            &mut tallies,
-                        )?;
-                        if tallies.cols_removed > prev_cols {
-                            let _ = control
-                                .record(CounterFamily::Propagation, Ops::new(usize_to_u64(si.deg)));
-                        }
-                        if !state.is_col_active(si.col) {
-                            break;
-                        }
+                    state.fill_col_entries(sj.col, &mut buf_b)?;
+                    let _ = normalize_line_sig(&mut buf_b, LpRow::get);
+                    if buf_a != buf_b {
+                        continue;
+                    }
+                    let prev_cols = tallies.cols_removed;
+                    let _ =
+                        try_merge_cols(state, si.col, si.scale, sj.col, sj.scale, &mut tallies)?;
+                    if tallies.cols_removed > prev_cols {
+                        let _ = control
+                            .record(CounterFamily::Propagation, Ops::new(usize_to_u64(si.deg)));
+                    }
+                    if !state.is_col_active(si.col) {
+                        break;
                     }
                 }
             }
-            start = end;
         }
-        Ok(ControlFlow::Continue(tallies))
+        start = end;
     }
+    Ok(ControlFlow::Continue(tallies))
 }
 
 fn sum_interval(

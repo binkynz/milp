@@ -19,7 +19,7 @@ use super::primal_pricing::{
     choose_primal_step, entering_travel, refine_reduced_cost, select_entering,
 };
 use super::ratio::PrimalBreakpoint;
-use super::schedule::{LoopAction, LoopSchedule, PivotObs, ShiftState};
+use super::schedule::{LoopAction, LoopSchedule, PivotObs};
 use super::weights::{EdgeWeightEngine, WeightPivot};
 use super::{
     EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, build_dual_ray_hint, classify_error,
@@ -337,7 +337,6 @@ impl PrimalDriver<'_> {
             LoopAction::Refactor(_) => self.rebuild(control),
             LoopAction::Perturb => {
                 apply_bound_perturbation(self.ctx, self.state, &mut self.overlay)?;
-                self.schedule.set_shift_state(self.overlay.shift_state());
                 self.rebuild(control)
             }
             LoopAction::UnperturbAndVerify => {
@@ -473,7 +472,6 @@ impl PrimalDriver<'_> {
     }
 
     fn restore_bounds(&mut self) -> Result<(), Error> {
-        self.schedule.set_shift_state(ShiftState::Unshifted);
         restore_nonbasic_bounds(self.ctx, self.state, &mut self.overlay)
     }
 

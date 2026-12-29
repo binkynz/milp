@@ -182,30 +182,7 @@ pub(crate) enum PresolveResult {
     Stopped(StopKind),
 }
 
-/// Single deterministic ZST presolve pass operating on [`PresolveState`].
-pub(crate) trait PresolvePass: Sync {
-    /// Executes one pass over `state`, charging work through `control`.
-    /// # Errors
-    /// Propagates structural or capacity errors; stops cleanly via [`PresolveTerminal::Stopped`].
-    fn run(
-        &self,
-        state: &mut PresolveState,
-        control: &mut RunControl<'_>,
-    ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error>;
-}
-
-/// Registered deterministic presolve passes executed in fixed-point rounds.
-pub(crate) const PASSES: &[&dyn PresolvePass] = &[
-    &passes::SingletonRow,
-    &passes::ForcingRow,
-    &passes::SingletonCol,
-    &passes::DualFix,
-    &passes::Doubleton,
-    &passes::ImpliedFree,
-    &passes::ParallelRows,
-    &passes::ParallelCols,
-    &passes::Dominance,
-];
+use self::passes::{PresolvePassId, PresolveWorkspace};
 
 /// Runs exact-recoverable fixed-point presolve on `model` under `orientation` and `control`.
 /// # Errors
@@ -242,6 +219,9 @@ pub(super) fn presolve_primal(
         Err(Error::LimitReached(kind)) => return Ok(PresolveResult::Stopped(kind)),
         Err(err) => return Err(err),
     };
+    let row_cap =
+        crate::engine::types::checked_u32(model.row_count(), milp_core::index::TableKind::Rows)?;
+    let mut ws = PresolveWorkspace::new(row_cap);
     let mut tallies = PresolveStats {
         orig_vars: model.var_count(),
         orig_rows: model.row_count(),
@@ -257,7 +237,7 @@ pub(super) fn presolve_primal(
         tallies.rounds = tallies.rounds.saturating_add(1);
         let mut round_changed = false;
 
-        for pass in PASSES {
+        for pass in PresolvePassId::ALL {
             if let Some(stop) = control.check_stop() {
                 stopped_early = Some(stop);
                 break 'rounds;
@@ -266,7 +246,7 @@ pub(super) fn presolve_primal(
                 CounterFamily::Scan,
                 Ops::new(usize_to_u64(state.active_row_count().max(1))),
             );
-            match pass.run(&mut state, control)? {
+            match pass.run(&mut state, &mut ws, control)? {
                 ControlFlow::Continue(pass_stats) => {
                     round_changed |= pass_stats.changed();
                     tallies.absorb(pass_stats);

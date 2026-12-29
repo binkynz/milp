@@ -12,7 +12,7 @@ use crate::engine::basis::{NonbasicStatus, RepairMode, Status};
 use crate::engine::simplex::perturb::PerturbOverlay;
 use crate::engine::simplex::pricing::{effective_dual_tol, price_row_transpose};
 use crate::engine::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
-use crate::engine::simplex::schedule::{LoopSchedule, PricingRule, ShiftState};
+use crate::engine::simplex::schedule::{LoopSchedule, PricingRule};
 use crate::engine::simplex::weights::EdgeWeightEngine;
 use crate::engine::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::engine::types::{Col, Error, Position, RunControl, checked_u32};
@@ -246,7 +246,7 @@ pub(super) fn refresh_dual_state(
     eng.state
         .iterate
         .recompute_duals(ctx.lp, &eng.state.basis, eng.ws, ctx.policy, control)?;
-    if phase.is_phase_one() && !loop_mut.schedule.is_shifted() {
+    if phase.is_phase_one() && !loop_mut.overlay.is_shifted() {
         if is_real_dual_feasible(ctx.lp, eng.state, ctx.policy.dual_tol())? {
             *phase = DualPhase::phase_two(ctx.lp);
         }
@@ -297,7 +297,6 @@ pub(super) fn settle_dual(
     loop_mut.overlay.clear();
     loop_mut.row_heap.clear_rejected();
     eng.ws.ratio.clear_entry_penalties();
-    loop_mut.schedule.set_shift_state(ShiftState::Unshifted);
     eng.state
         .iterate
         .recompute_duals(ctx.lp, &eng.state.basis, eng.ws, ctx.policy, control)?;
@@ -323,7 +322,7 @@ pub(super) fn apply_dual_perturbation(
     ctx: SolveContext<'_>,
     state: &EngineState,
     overlay: &mut PerturbOverlay,
-    schedule: &mut LoopSchedule,
+    _schedule: &mut LoopSchedule,
     cost_norm: f64,
 ) -> Result<(), Error> {
     let base_tol = ctx.policy.dual_tol();
@@ -352,7 +351,6 @@ pub(super) fn apply_dual_perturbation(
         }
     }
     overlay.escalate(PERTURB_ESCALATE_STEP);
-    schedule.set_shift_state(overlay.shift_state());
     Ok(())
 }
 
@@ -426,7 +424,7 @@ pub(super) fn shift_dual_violations(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &mut PerturbOverlay,
-    schedule: &mut LoopSchedule,
+    _schedule: &mut LoopSchedule,
     cost_norm: f64,
 ) -> Result<bool, Error> {
     let base_tol = ctx.policy.dual_tol();
@@ -465,7 +463,6 @@ pub(super) fn shift_dual_violations(
                 .reduced_costs
                 .get_mut(col)
                 .ok_or(Error::DimensionMismatch)? = 0.0;
-            schedule.set_shift_state(ShiftState::Shifted);
         }
     }
     Ok(true)

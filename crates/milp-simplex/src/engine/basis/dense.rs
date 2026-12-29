@@ -82,22 +82,26 @@ struct PanelStep {
     growth_abs_cap: f64,
 }
 
-/// Mutable growth peak and pending flop counter updated by [`DenseTrailingLu::factorize_and_emit`].
-pub(super) struct DenseStats<'a> {
-    pub(super) max_seen: &'a mut f64,
-    pub(super) pending_flops: &'a mut u64,
+/// Recorded pivot metadata emitted by [`DenseTrailingLu::factorize_and_emit`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DensePivot {
+    pub(super) step: Position,
+    pub(super) row: LpRow,
+    pub(super) col: Position,
+    pub(super) diag: f64,
 }
 
 /// Output factor destinations written by [`DenseTrailingLu::factorize_and_emit`].
 pub(super) struct DenseSink<'a> {
     pub(super) raw_lower: &'a mut RawLines<LpRow>,
     pub(super) raw_upper: &'a mut RawLines<Position>,
-    pub(super) record_pivot: &'a mut dyn FnMut(Position, LpRow, Position, f64) -> Result<(), Error>,
+    pub(super) pivots: &'a mut Vec<DensePivot>,
 }
 
 /// Numerical tolerances and growth bounds applied during dense trailing elimination.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DenseLimits {
+    pub(super) base_step: usize,
     pub(super) pivot_tol: f64,
     pub(super) zero_tol: f64,
     pub(super) max_initial: f64,
@@ -194,16 +198,13 @@ impl DenseTrailingLu {
     /// Returns `Ok(Some(info))` when a trailing block is rank-deficient.
     pub(super) fn factorize_and_emit(
         &mut self,
-        base_step: usize,
         limits: DenseLimits,
-        stats: DenseStats<'_>,
+        max_seen: &mut f64,
+        pending_flops: &mut u64,
         control: &mut RunControl<'_>,
         sink: DenseSink<'_>,
     ) -> Result<Option<SingularInfo>, Error> {
-        let DenseStats {
-            max_seen,
-            pending_flops,
-        } = stats;
+        let base_step = limits.base_step;
         let side = self.row_ids.len();
         let growth_cap = growth_abs_limit(limits.max_initial, limits.growth_limit);
         for p in 0..side {
@@ -413,7 +414,7 @@ impl DenseTrailingLu {
         let DenseSink {
             raw_lower,
             raw_upper,
-            record_pivot,
+            pivots,
         } = sink;
         let side = self.row_ids.len();
         for p in 0..side {
@@ -429,7 +430,12 @@ impl DenseTrailingLu {
                 .get(row_start..row_start.saturating_add(side))
                 .ok_or(Error::DimensionMismatch)?;
             let piv_val = *row_slice.get(p).ok_or(Error::DimensionMismatch)?;
-            record_pivot(Position::new(step_raw), piv_row, piv_col, piv_val)?;
+            pivots.push(DensePivot {
+                step: Position::new(step_raw),
+                row: piv_row,
+                col: piv_col,
+                diag: piv_val,
+            });
 
             self.emit_lower.clear();
             for (r, sub_row) in self.data.chunks_exact(side).enumerate().skip(next_idx) {

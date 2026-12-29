@@ -59,19 +59,11 @@ pub(super) enum PricingRule {
     Bland,
 }
 
-/// Whether tolerance-scaled perturbations are currently active.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ShiftState {
-    Unshifted,
-    Shifted,
-}
-
 /// Pure sans-IO scheduler guaranteeing bounded recovery and livelock-free termination.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LoopSchedule {
     limits: LoopLimits,
     rule: PricingRule,
-    shift_state: ShiftState,
     perturbations: u32,
     clean_ups: u32,
     singular_retries: u32,
@@ -98,7 +90,6 @@ impl LoopSchedule {
                 max_logical_resets: 2,
             },
             rule: PricingRule::Weighted,
-            shift_state: ShiftState::Unshifted,
             perturbations: 0,
             clean_ups: 0,
             singular_retries: 0,
@@ -125,7 +116,6 @@ impl LoopSchedule {
                 max_logical_resets: 3,
             },
             rule: PricingRule::Weighted,
-            shift_state: ShiftState::Unshifted,
             perturbations: 0,
             clean_ups: 0,
             singular_retries: 0,
@@ -178,8 +168,8 @@ impl LoopSchedule {
     }
 
     /// Evaluates what to do when the pricing or leaving-row rule detects an optimal candidate.
-    pub(super) const fn on_optimal_candidate(&mut self) -> LoopAction {
-        if matches!(self.shift_state, ShiftState::Shifted) {
+    pub(super) const fn on_optimal_candidate(&mut self, shifted: bool) -> LoopAction {
+        if shifted {
             self.clean_ups = self.clean_ups.saturating_add(1);
             if self.clean_ups <= self.limits.max_clean_ups {
                 LoopAction::UnperturbAndVerify
@@ -224,17 +214,6 @@ impl LoopSchedule {
     #[must_use]
     pub(super) const fn pricing_rule(&self) -> PricingRule {
         self.rule
-    }
-
-    /// Updates whether perturbations are currently active.
-    pub(super) const fn set_shift_state(&mut self, shift_state: ShiftState) {
-        self.shift_state = shift_state;
-    }
-
-    /// Returns `true` when perturbations are currently active.
-    #[must_use]
-    pub(super) const fn is_shifted(&self) -> bool {
-        matches!(self.shift_state, ShiftState::Shifted)
     }
 
     /// Resets the counter tracking pivots since the latest clean iterate recomputation.
