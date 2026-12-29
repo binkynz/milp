@@ -11,7 +11,7 @@ keywords = ["milp", "cli", "exact", "vipr", "optimization"]
 categories = ["command-line-utilities", "mathematics", "science"]
 
 [dependencies]
-milp = { workspace = true, features = ["threads", "fs", "mps", "vipr"] }
+milp = { workspace = true, features = ["threads"] }
 clap = { workspace = true }
 
 [package.metadata.docs.rs]

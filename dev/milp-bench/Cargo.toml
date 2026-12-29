@@ -12,7 +12,7 @@ description = "Internal benchmark and regression harness for the milp workspace"
 milp-core = { workspace = true, features = ["threads"] }
 milp-format = { workspace = true, features = ["fs", "mps", "vipr"] }
 milp-simplex = { workspace = true, features = ["threads", "bigint"] }
-milp = { workspace = true, features = ["threads", "fs", "mps", "vipr"] }
+milp = { workspace = true, features = ["threads"] }
 clap = { workspace = true }
 thiserror = { workspace = true }
 

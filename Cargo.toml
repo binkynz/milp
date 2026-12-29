@@ -25,7 +25,6 @@ milp-testkit = { version = "=0.1.0-dev", path = "dev/milp-testkit" }
 # External dependencies
 thiserror = "2.0.0"
 clap = { version = "4.5", features = ["derive"] }
-serde = { version = "1.0.228", features = ["derive"] }
 tracing = "0.1.41"
 num-bigint = "0.4.6"
 num-integer = "0.1.46"

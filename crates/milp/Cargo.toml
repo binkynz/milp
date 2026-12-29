@@ -12,19 +12,14 @@ categories = ["mathematics", "algorithms", "science"]
 
 [features]
 default = ["threads"]
-threads = ["milp-core/threads", "milp-simplex/threads"]
-simd = ["milp-core/simd", "milp-simplex/simd"]
-fs = ["milp-format?/fs"]
-mps = ["dep:milp-format", "milp-format/mps"]
-vipr = ["dep:milp-format", "milp-format/vipr"]
+threads = ["milp-core/threads"]
+simd = ["milp-core/simd"]
 tracing = ["milp-core/tracing"]
 
 [dependencies]
 milp-exact = { workspace = true }
 milp-core = { workspace = true }
-milp-simplex = { workspace = true }
 thiserror = { workspace = true }
-milp-format = { workspace = true, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

@@ -7,12 +7,9 @@
 //!
 //! # Feature Flags
 //!
-//! - `threads` *(default)*: parallel deterministic tree exploration via `milp-core`
-//!   and `milp-simplex`. Disable for single-threaded and WebAssembly targets.
-//! - `mps`: exact MPS instance parsing and writing through `milp-format`.
-//! - `vipr`: VIPR 1.0 proof emission and independent verification through
-//!   `milp-format`.
-//! - `fs`: enables filesystem path helpers on enabled `milp-format` codecs.
+//! - `threads` *(default)*: parallel deterministic tree exploration via `milp-core`.
+//!   Disable for single-threaded and WebAssembly targets.
+//! - `simd`: enables opt-in safe-SIMD leaf micro-kernels via `milp-core`.
 //! - `tracing`: enables structured diagnostic instrumentation via `milp-core`.
 
 #![deny(missing_docs)]
