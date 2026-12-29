@@ -49,6 +49,7 @@ pub(super) fn solve_with_presolve(
         PresolveResult::Infeasible(raw) => return certify_raw_farkas(model, raw),
         PresolveResult::Unbounded(raw) => return certify_raw_ray(model, raw),
         PresolveResult::Reduced(lp) => *lp,
+        PresolveResult::ReducedDualized(_) => return Ok(None),
     };
 
     if presolved.model.row_count() >= model.row_count()
@@ -78,6 +79,47 @@ fn opt_cert<T>(res: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
+fn has_basis_progress(snap: &BasisSnapshot, var_count: usize) -> bool {
+    snap.basic_cols()
+        .iter()
+        .any(|(_, &col)| col.index() < var_count)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WarmFallbackTarget<'a> {
+    pub(super) orig_model: &'a Model,
+    pub(super) policy: &'a Policy,
+    pub(super) exec: &'a Execution,
+    pub(super) post: &'a Postsolve,
+    pub(super) red_var_count: usize,
+}
+
+pub(super) fn warm_fallback_or_stop(
+    target: WarmFallbackTarget<'_>,
+    child_snap: &BasisSnapshot,
+    require_progress: bool,
+    control: &mut RunControl<'_>,
+) -> Result<Option<LpOutcome>, Error> {
+    if let Some(kind) = control.check_stop() {
+        return Ok(Some(LpOutcome::Stopped {
+            kind,
+            dual_bound: None,
+            primal: None,
+        }));
+    }
+    if require_progress && !has_basis_progress(child_snap, target.red_var_count) {
+        return Ok(None);
+    }
+    uncrush_warm_fallback(
+        target.orig_model,
+        target.policy,
+        target.exec,
+        target.post,
+        child_snap,
+        control,
+    )
+}
+
 fn solve_reduced_and_certify(
     orig_model: &Model,
     policy: &Policy,
@@ -85,26 +127,38 @@ fn solve_reduced_and_certify(
     presolved: PresolvedLp,
     control: &mut RunControl<'_>,
 ) -> Result<Option<LpOutcome>, Error> {
-    let mut child = Session::new(presolved.model, *policy)?;
-    let Some(red_outcome) = opt_cert(child.solve_unpresolved(exec, control))? else {
+    if presolved.orientation != Orientation::Primal {
         return Ok(None);
-    };
-
+    }
+    let red_var_count = presolved.model.var_count();
+    let mut child = Session::new(presolved.model, *policy)?;
     let post = &presolved.postsolve;
     let orig_view = WorkingView::from_model(orig_model);
+    let target = WarmFallbackTarget {
+        orig_model,
+        policy,
+        exec,
+        post,
+        red_var_count,
+    };
+
+    let red_outcome = match child.solve_unpresolved(exec, control) {
+        Ok(outcome) => outcome,
+        Err(ref err) if matches!(err, Error::NumericalFailure { .. } | Error::SingularBasis) => {
+            let child_snap = child.basis_snapshot();
+            return warm_fallback_or_stop(target, &child_snap, true, control);
+        }
+        Err(ref err) if is_recoverable_fallback(err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
     match red_outcome {
         LpOutcome::Optimal(cert) => {
             if let Some(orig_cert) = postsolve_and_verify_optimal(orig_view, post, &cert)? {
                 return Ok(Some(LpOutcome::Optimal(orig_cert)));
             }
-            uncrush_warm_fallback(
-                orig_model,
-                policy,
-                exec,
-                post,
-                &child.basis_snapshot(),
-                control,
-            )
+            let child_snap = child.basis_snapshot();
+            warm_fallback_or_stop(target, &child_snap, false, control)
         }
         LpOutcome::Infeasible(cert) => {
             Ok(postsolve_and_verify_farkas(orig_view, post, &cert)?.map(LpOutcome::Infeasible))
@@ -127,7 +181,10 @@ fn solve_reduced_and_certify(
                 primal: orig_primal,
             }))
         }
-        LpOutcome::DualInfeasible => Ok(None),
+        LpOutcome::DualInfeasible => {
+            let child_snap = child.basis_snapshot();
+            warm_fallback_or_stop(target, &child_snap, true, control)
+        }
     }
 }
 
@@ -147,31 +204,42 @@ fn uncrush_warm_fallback(
     opt_cert(warm_session.solve_unpresolved(exec, control))
 }
 
-fn exact_val_to_cert(val: &ExactVal) -> CertValue {
+#[cfg_attr(
+    feature = "bigint",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "without bigint, non-Value scalars return Error::ExactOverflow"
+    )
+)]
+fn exact_val_to_cert(val: &ExactVal) -> Result<CertValue, Error> {
     if let Some(small) = val.to_value() {
-        return CertValue::from_value(small);
+        return Ok(CertValue::from_value(small));
     }
     #[cfg(feature = "bigint")]
     {
-        CertValue::from_rational(val.to_rational())
+        Ok(CertValue::from_rational(val.to_rational()))
     }
     #[cfg(not(feature = "bigint"))]
     {
-        CertValue::ZERO
+        Err(Error::ExactOverflow)
     }
 }
 
 fn map_exact_to_cert<K: Key>(src: &IndexVec<K, ExactVal>) -> Result<IndexVec<K, CertValue>, Error> {
     let mut out = IndexVec::with_capacity(src.len());
     for (_, v) in src.iter() {
-        let _ = out.push(exact_val_to_cert(v))?;
+        let _ = out.push(exact_val_to_cert(v)?)?;
     }
     Ok(out)
 }
 
 fn certify_raw_solution(model: &Model, raw: &RawSolution) -> Result<Option<LpOutcome>, Error> {
-    let primal = map_exact_to_cert(&raw.primal)?;
-    let dual = map_exact_to_cert(&raw.dual)?;
+    let Some((primal, dual)) = opt_cert(
+        map_exact_to_cert(&raw.primal).and_then(|p| Ok((p, map_exact_to_cert(&raw.dual)?))),
+    )?
+    else {
+        return Ok(None);
+    };
     Ok(opt_cert(OptimalityCertificate::verify(
         WorkingView::from_model(model),
         primal,
@@ -181,11 +249,15 @@ fn certify_raw_solution(model: &Model, raw: &RawSolution) -> Result<Option<LpOut
 }
 
 fn certify_raw_farkas(model: &Model, raw: RawFarkas) -> Result<Option<LpOutcome>, Error> {
-    let ray: Vec<_> = raw
-        .dual_ray
-        .into_iter()
-        .map(|(r, v)| (r, exact_val_to_cert(&v)))
-        .collect();
+    let Some(ray) = opt_cert(
+        raw.dual_ray
+            .into_iter()
+            .map(|(r, v)| Ok((r, exact_val_to_cert(&v)?)))
+            .collect::<Result<Vec<_>, Error>>(),
+    )?
+    else {
+        return Ok(None);
+    };
     Ok(opt_cert(FarkasCertificate::verify(
         WorkingView::from_model(model),
         ray,
@@ -194,12 +266,17 @@ fn certify_raw_farkas(model: &Model, raw: RawFarkas) -> Result<Option<LpOutcome>
 }
 
 fn certify_raw_ray(model: &Model, raw: RawRay) -> Result<Option<LpOutcome>, Error> {
-    let base = map_exact_to_cert(&raw.base_point)?;
-    let ray: Vec<_> = raw
-        .ray
-        .into_iter()
-        .map(|(c, v)| (c, exact_val_to_cert(&v)))
-        .collect();
+    let Some((base, ray)) = opt_cert(map_exact_to_cert(&raw.base_point).and_then(|b| {
+        let r = raw
+            .ray
+            .into_iter()
+            .map(|(c, v)| Ok((c, exact_val_to_cert(&v)?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok((b, r))
+    }))?
+    else {
+        return Ok(None);
+    };
     Ok(opt_cert(UnboundedRayCertificate::verify(
         WorkingView::from_model(model),
         base,
@@ -208,7 +285,7 @@ fn certify_raw_ray(model: &Model, raw: RawRay) -> Result<Option<LpOutcome>, Erro
     .map(LpOutcome::Unbounded))
 }
 
-fn scalar_to_cert<S: PostsolveScalar>(v: S) -> CertValue {
+fn scalar_to_cert<S: PostsolveScalar>(v: S) -> Result<CertValue, Error> {
     exact_val_to_cert(&v.into_exact_val())
 }
 
@@ -217,7 +294,7 @@ fn map_scalar_vec<K: Key, S: PostsolveScalar>(
 ) -> Result<IndexVec<K, CertValue>, Error> {
     let mut out = IndexVec::with_capacity(src.len());
     for (_, v) in src.iter() {
-        let _ = out.push(scalar_to_cert(v.clone()))?;
+        let _ = out.push(scalar_to_cert(v.clone())?)?;
     }
     Ok(out)
 }
@@ -259,10 +336,15 @@ fn verify_farkas_with<S: PostsolveScalar>(
     let Some(orig_ray) = opt_cert(post.postsolve_farkas(ray))? else {
         return Ok(None);
     };
-    let mapped: Vec<_> = orig_ray
-        .into_iter()
-        .map(|(r, v)| (r, scalar_to_cert(v)))
-        .collect();
+    let Some(mapped) = opt_cert(
+        orig_ray
+            .into_iter()
+            .map(|(r, v)| Ok((r, scalar_to_cert(v)?)))
+            .collect::<Result<Vec<_>, Error>>(),
+    )?
+    else {
+        return Ok(None);
+    };
     opt_cert(FarkasCertificate::verify(orig_view, mapped))
 }
 
@@ -275,11 +357,16 @@ fn verify_unbounded_with<S: PostsolveScalar>(
     let Some((orig_base, orig_ray)) = opt_cert(post.postsolve_unbounded_ray(base, ray))? else {
         return Ok(None);
     };
-    let orig_base = map_scalar_vec(&orig_base)?;
-    let mapped_ray: Vec<_> = orig_ray
-        .into_iter()
-        .map(|(c, v)| (c, scalar_to_cert(v)))
-        .collect();
+    let Some((orig_base, mapped_ray)) = opt_cert(map_scalar_vec(&orig_base).and_then(|b| {
+        let r = orig_ray
+            .into_iter()
+            .map(|(c, v)| Ok((c, scalar_to_cert(v)?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok((b, r))
+    }))?
+    else {
+        return Ok(None);
+    };
     opt_cert(UnboundedRayCertificate::verify(
         orig_view, orig_base, mapped_ray,
     ))

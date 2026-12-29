@@ -7,6 +7,8 @@
 
 mod activity;
 mod basis_map;
+mod dualize;
+mod exact_val;
 mod ops;
 mod passes;
 mod postsolve;
@@ -20,12 +22,10 @@ use std::ops::ControlFlow;
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::IndexVec;
 use milp_core::util::usize_to_u64;
-use milp_exact::ExactScalar;
-#[cfg(feature = "bigint")]
-use milp_exact::Rational;
-use milp_exact::value::Value;
 
 pub use self::basis_map::BasisMap;
+pub use self::dualize::{DualizedModel, PresolvedDualLp, try_dualize_model};
+pub use self::exact_val::{ExactVal, PostsolveScalar};
 pub use self::ops::{ForcedVar, RecoveryOp};
 pub use self::postsolve::{Postsolve, PrimalDualPair, UnboundedPair};
 #[expect(
@@ -45,153 +45,13 @@ pub enum Orientation {
     /// Original primal LP orientation.
     #[default]
     Primal,
-}
-
-/// Opaque exact scalar returned by presolve terminal outcomes without depending on the
-/// certification tier.
-///
-/// The internal representation is private and always normalizes values fitting in 384-bit
-/// [`Value`] to the inline form, keeping [`Eq`], [`Ord`], and [`Hash`] strictly consistent.
-#[derive(Clone, Debug)]
-pub struct ExactVal(ExactValRepr);
-
-#[derive(Clone, Debug)]
-enum ExactValRepr {
-    Small(Value),
-    #[cfg(feature = "bigint")]
-    Big(Rational),
-}
-
-impl ExactVal {
-    /// Exact zero.
-    pub const ZERO: Self = Self(ExactValRepr::Small(Value::ZERO));
-    /// Exact one.
-    pub const ONE: Self = Self(ExactValRepr::Small(Value::ONE));
-
-    /// Wraps an `i64` exactly.
-    #[must_use]
-    pub fn from_i64(value: i64) -> Self {
-        Self(ExactValRepr::Small(Value::from_i64(value)))
-    }
-
-    /// Wraps a 384-bit [`Value`].
-    #[must_use]
-    pub const fn from_value(value: Value) -> Self {
-        Self(ExactValRepr::Small(value))
-    }
-
-    /// Wraps a [`Rational`], normalizing to the inline 384-bit form when it fits.
-    #[cfg(feature = "bigint")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
-    #[must_use]
-    pub fn from_rational(value: Rational) -> Self {
-        match Value::from_rational(&value) {
-            Some(small) => Self(ExactValRepr::Small(small)),
-            None => Self(ExactValRepr::Big(value)),
-        }
-    }
-
-    /// Converts back to [`Value`], returning `None` if outside 384-bit range.
-    #[must_use]
-    pub const fn to_value(&self) -> Option<Value> {
-        match self.0 {
-            ExactValRepr::Small(v) => Some(v),
-            #[cfg(feature = "bigint")]
-            ExactValRepr::Big(_) => None,
-        }
-    }
-
-    /// Converts losslessly to arbitrary-precision [`Rational`].
-    #[cfg(feature = "bigint")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
-    #[must_use]
-    pub fn to_rational(&self) -> Rational {
-        match &self.0 {
-            ExactValRepr::Small(v) => v.to_rational(),
-            ExactValRepr::Big(r) => r.clone(),
-        }
-    }
-
-    /// Returns `true` when `self == 0`.
-    #[must_use]
-    pub fn is_zero(&self) -> bool {
-        match &self.0 {
-            ExactValRepr::Small(v) => v.is_zero(),
-            #[cfg(feature = "bigint")]
-            ExactValRepr::Big(r) => r.is_zero(),
-        }
-    }
-}
-
-impl PartialEq for ExactVal {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for ExactVal {}
-
-impl PartialOrd for ExactVal {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ExactVal {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (&self.0, &other.0) {
-            (ExactValRepr::Small(a), ExactValRepr::Small(b)) => a.cmp(b),
-            #[cfg(feature = "bigint")]
-            _ => self.to_rational().cmp(&other.to_rational()),
-        }
-    }
-}
-
-impl std::hash::Hash for ExactVal {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match &self.0 {
-            ExactValRepr::Small(v) => {
-                0_u8.hash(state);
-                v.hash(state);
-            }
-            #[cfg(feature = "bigint")]
-            ExactValRepr::Big(r) => {
-                1_u8.hash(state);
-                r.hash(state);
-            }
-        }
-    }
-}
-
-/// Exact ordered scalar interface driving generic postsolve without duplicating `Value` vs
-/// `Rational` implementations.
-pub trait PostsolveScalar: ExactScalar + Ord {
-    /// Converts an `i64` exactly.
-    fn from_i64(value: i64) -> Self;
-    /// Converts `self` into [`ExactVal`].
-    fn into_exact_val(self) -> ExactVal;
-}
-
-impl PostsolveScalar for Value {
-    fn from_i64(value: i64) -> Self {
-        Self::from_i64(value)
-    }
-
-    fn into_exact_val(self) -> ExactVal {
-        ExactVal::from_value(self)
-    }
-}
-
-#[cfg(feature = "bigint")]
-#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
-impl PostsolveScalar for Rational {
-    fn from_i64(value: i64) -> Self {
-        Self::from(value)
-    }
-
-    fn into_exact_val(self) -> ExactVal {
-        ExactVal::from_rational(self)
-    }
+    /// Exact dual LP formulation when supported.
+    ///
+    /// Falls back to [`Self::Primal`] when dualization is unsupported (ranged rows or nonzero
+    /// finite variable bounds) or when dual presolve reports dual infeasibility. Reduced dual
+    /// models are returned via [`PresolveResult::ReducedDualized`] carrying their
+    /// [`DualizedModel`] transform so uncrushing cannot skip back to the wrong coordinates.
+    Dualized,
 }
 
 /// Per-pass reduction tallies.
@@ -331,8 +191,11 @@ pub struct PresolvedLp {
     reason = "canonical presolve result enum"
 )]
 pub enum PresolveResult {
-    /// Reduced model requiring downstream optimization and postsolve.
+    /// Reduced primal model requiring downstream optimization and postsolve.
     Reduced(Box<PresolvedLp>),
+    /// Reduced dual model carrying its [`DualizedModel`] transform for exact uncrushing back to
+    /// the original primal model.
+    ReducedDualized(Box<PresolvedDualLp>),
     /// Completely solved during presolve (postsolved to original coordinates).
     Solved(RawSolution),
     /// Proven primal-infeasible during presolve (postsolved to original coordinates).
@@ -377,6 +240,25 @@ pub const PASSES: &[&dyn PresolvePass] = &[
 pub fn presolve(
     model: &Model,
     orientation: Orientation,
+    control: &mut RunControl<'_>,
+) -> Result<PresolveResult, Error> {
+    if let Some(stop) = control.check_stop() {
+        return Ok(PresolveResult::Stopped(stop));
+    }
+    if matches!(orientation, Orientation::Dualized) {
+        match dualize::build_dual_model_metered(model, control)? {
+            dualize::DualBuild::Built(dualized) => {
+                return dualize::presolve_dualized(model, *dualized, control);
+            }
+            dualize::DualBuild::Stopped(kind) => return Ok(PresolveResult::Stopped(kind)),
+            dualize::DualBuild::Unsupported => {}
+        }
+    }
+    presolve_primal(model, control)
+}
+
+pub(super) fn presolve_primal(
+    model: &Model,
     control: &mut RunControl<'_>,
 ) -> Result<PresolveResult, Error> {
     if let Some(stop) = control.check_stop() {
@@ -431,7 +313,7 @@ pub fn presolve(
         model: reduced_model,
         postsolve,
         stats: tallies,
-        orientation,
+        orientation: Orientation::Primal,
     })))
 }
 
@@ -443,19 +325,14 @@ fn finalize_terminal(
         return Ok(PresolveResult::Stopped(kind));
     }
     let post = state.into_postsolve_for_terminal()?;
-    match terminal {
-        PresolveTerminal::Stopped(kind) => Ok(PresolveResult::Stopped(kind)),
-        PresolveTerminal::Solved => {
-            let sol = post.postsolve_terminal_solution()?;
-            Ok(PresolveResult::Solved(sol))
-        }
+    Ok(match terminal {
+        PresolveTerminal::Stopped(kind) => PresolveResult::Stopped(kind),
+        PresolveTerminal::Solved => PresolveResult::Solved(post.postsolve_terminal_solution()?),
         PresolveTerminal::Infeasible(ray) => {
-            let farkas = post.postsolve_terminal_farkas(&ray)?;
-            Ok(PresolveResult::Infeasible(farkas))
+            PresolveResult::Infeasible(post.postsolve_terminal_farkas(&ray)?)
         }
         PresolveTerminal::Unbounded { base, col, dir } => {
-            let unbounded = post.postsolve_terminal_unbounded(&base, col, dir)?;
-            Ok(PresolveResult::Unbounded(unbounded))
+            PresolveResult::Unbounded(post.postsolve_terminal_unbounded(&base, col, dir)?)
         }
-    }
+    })
 }

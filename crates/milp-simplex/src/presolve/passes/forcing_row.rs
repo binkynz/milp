@@ -61,8 +61,10 @@ impl PresolvePass for ForcingRow {
                 continue;
             }
             let deg = state.row_degree(row)?;
-            if (2..=MAX_TIGHTEN_ROW_LEN).contains(&deg) {
-                tighten_row_vars(state, row, row_iv, &mut tallies)?;
+            if (2..=MAX_TIGHTEN_ROW_LEN).contains(&deg)
+                && let Some(term) = tighten_row_vars(state, row, row_iv, &mut tallies)?
+            {
+                return Ok(ControlFlow::Break(term));
             }
         }
         Ok(ControlFlow::Continue(tallies))
@@ -218,107 +220,203 @@ fn try_apply_forcing_row(
     Ok(true)
 }
 
+fn finite_term(coeff: Coeff, ep: Endpoint<Coeff>) -> Option<Wide> {
+    ep.as_finite()
+        .map(|&v| Wide::from_i128(i128::from(coeff.get()) * i128::from(v.get())))
+}
+
+enum BoundTightenStep {
+    Infeasible(PresolveTerminal),
+    Tightened(Interval<Coeff>, (BoundSide, Coeff)),
+    Unchanged,
+}
+
+#[derive(Clone, Copy)]
+struct TightenBound {
+    row_bound: Endpoint<Coeff>,
+    excl_sum: Wide,
+    excl_inf: u32,
+    extreme_ep: Endpoint<Coeff>,
+    from_lower: bool,
+}
+
+fn try_tighten_from_row_bound(
+    row: LpRow,
+    coeff: Coeff,
+    next: Interval<Coeff>,
+    spec: TightenBound,
+) -> BoundTightenStep {
+    let Endpoint::Finite(r_val) = spec.row_bound else {
+        return BoundTightenStep::Unchanged;
+    };
+    if spec.excl_inf != 0 {
+        return BoundTightenStep::Unchanged;
+    }
+    let Some(rhs) = Wide::from_i64(r_val.get()).checked_sub(&spec.excl_sum) else {
+        return BoundTightenStep::Unchanged;
+    };
+    // Defense-in-depth after check_infeasible in ForcingRow::run.
+    if let Some(term) = finite_term(coeff, spec.extreme_ep) {
+        let violated = if spec.from_lower {
+            term < rhs
+        } else {
+            term > rhs
+        };
+        if violated {
+            let ray_sign = if spec.from_lower { 1 } else { -1 };
+            return BoundTightenStep::Infeasible(PresolveTerminal::Infeasible(vec![(
+                row, ray_sign,
+            )]));
+        }
+    }
+    let Some(bound) = exact_div_coeff(rhs, coeff) else {
+        return BoundTightenStep::Unchanged;
+    };
+    let side = match (spec.from_lower, coeff.get() > 0) {
+        (true, true) | (false, false) => BoundSide::Lower,
+        (true, false) | (false, true) => BoundSide::Upper,
+    };
+    match PresolveState::tighten_interval_side(next, side, bound) {
+        Some((cand, true)) => BoundTightenStep::Tightened(cand, (side, bound)),
+        _ => BoundTightenStep::Unchanged,
+    }
+}
+
 fn tighten_row_vars(
     state: &mut PresolveState,
     row: LpRow,
     row_iv: Interval<Coeff>,
     tallies: &mut PassStats,
-) -> Result<(), Error> {
+) -> Result<Option<PresolveTerminal>, Error> {
     let entries = state.active_row_entries(row)?;
     for &(col, coeff) in &entries {
         let col_iv = state.var_bounds(col)?;
-        let Some(excl) = state.activity_excluding(row, coeff, col_iv) else {
+        if col_iv.lower() == col_iv.upper() {
             continue;
-        };
-        // Implied from row_lo: a * x >= row_lo - excl.hi (when excl.hi_inf == 0).
-        if excl.hi_inf == 0
-            && let Endpoint::Finite(lo) = *row_iv.lower()
-            && let Some(rhs) = Wide::from_i64(lo.get()).checked_sub(&excl.hi)
-            && let Some(bound) = exact_div_coeff(rhs, coeff)
-        {
-            let side = if coeff.get() > 0 {
-                BoundSide::Lower
-            } else {
-                BoundSide::Upper
-            };
-            apply_tightening(
-                state,
-                TightenSpec {
-                    row,
-                    col,
-                    coeff,
-                    side,
-                    bound,
-                },
-                tallies,
-            )?;
         }
-        // Implied from row_hi: a * x <= row_hi - excl.lo (when excl.lo_inf == 0).
-        let col_iv = state.var_bounds(col)?;
         let Some(excl) = state.activity_excluding(row, coeff, col_iv) else {
             continue;
         };
-        if excl.lo_inf == 0
-            && let Endpoint::Finite(hi) = *row_iv.upper()
-            && let Some(rhs) = Wide::from_i64(hi.get()).checked_sub(&excl.lo)
-            && let Some(bound) = exact_div_coeff(rhs, coeff)
-        {
-            let side = if coeff.get() > 0 {
-                BoundSide::Upper
-            } else {
-                BoundSide::Lower
+        let (min_ep, max_ep) = if coeff.get() > 0 {
+            (*col_iv.lower(), *col_iv.upper())
+        } else {
+            (*col_iv.upper(), *col_iv.lower())
+        };
+        let mut next = col_iv;
+        let lo_fix = match try_tighten_from_row_bound(
+            row,
+            coeff,
+            next,
+            TightenBound {
+                row_bound: *row_iv.lower(),
+                excl_sum: excl.hi,
+                excl_inf: excl.hi_inf,
+                extreme_ep: max_ep,
+                from_lower: true,
+            },
+        ) {
+            BoundTightenStep::Infeasible(term) => return Ok(Some(term)),
+            BoundTightenStep::Tightened(cand, fix) => {
+                next = cand;
+                Some(fix)
+            }
+            BoundTightenStep::Unchanged => None,
+        };
+        let hi_fix = match try_tighten_from_row_bound(
+            row,
+            coeff,
+            next,
+            TightenBound {
+                row_bound: *row_iv.upper(),
+                excl_sum: excl.lo,
+                excl_inf: excl.lo_inf,
+                extreme_ep: min_ep,
+                from_lower: false,
+            },
+        ) {
+            BoundTightenStep::Infeasible(term) => return Ok(Some(term)),
+            BoundTightenStep::Tightened(cand, fix) => {
+                next = cand;
+                Some(fix)
+            }
+            BoundTightenStep::Unchanged => None,
+        };
+
+        // In LP presolve, turning an unbounded endpoint into a finite implied bound from an
+        // active row creates redundant boxed breakpoints that trigger BFRT churn. Commit when
+        // the variable is fixed, or only for sides that were already finite.
+        let is_fixed = next.lower() == next.upper();
+        let (keep_lo, keep_hi) = if is_fixed {
+            (lo_fix, hi_fix)
+        } else {
+            let keep = |fix: Option<(BoundSide, Coeff)>| match fix {
+                Some((BoundSide::Lower, b)) if col_iv.lower().is_finite() => {
+                    Some((BoundSide::Lower, b))
+                }
+                Some((BoundSide::Upper, b)) if col_iv.upper().is_finite() => {
+                    Some((BoundSide::Upper, b))
+                }
+                Some(_) | None => None,
             };
-            apply_tightening(
+            (keep(lo_fix), keep(hi_fix))
+        };
+        if keep_lo.is_some() || keep_hi.is_some() {
+            let mut commit_iv = col_iv;
+            for &(side, b) in [keep_lo, keep_hi].iter().flatten() {
+                if let Some((cand, _)) = PresolveState::tighten_interval_side(commit_iv, side, b) {
+                    commit_iv = cand;
+                }
+            }
+            commit_row_fixing(
                 state,
-                TightenSpec {
+                RowFixing {
                     row,
                     col,
                     coeff,
-                    side,
-                    bound,
+                    next: commit_iv,
+                    lo_fix: keep_lo,
+                    hi_fix: keep_hi,
                 },
                 tallies,
             )?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[derive(Clone, Copy)]
-struct TightenSpec {
+struct RowFixing {
     row: LpRow,
     col: LpCol,
     coeff: Coeff,
-    side: BoundSide,
-    bound: Coeff,
+    next: Interval<Coeff>,
+    lo_fix: Option<(BoundSide, Coeff)>,
+    hi_fix: Option<(BoundSide, Coeff)>,
 }
 
-fn apply_tightening(
+fn commit_row_fixing(
     state: &mut PresolveState,
-    spec: TightenSpec,
+    fix: RowFixing,
     tallies: &mut PassStats,
 ) -> Result<(), Error> {
-    let old = state.var_bounds(spec.col)?;
-    let Some((next, true)) = PresolveState::tighten_interval_side(old, spec.side, spec.bound)
-    else {
-        return Ok(());
-    };
-    let min_obj = state.min_obj(spec.col)?;
+    let min_obj = state.min_obj(fix.col)?;
     let other_entries: Vec<_> = state
-        .active_col_entries(spec.col)?
+        .active_col_entries(fix.col)?
         .into_iter()
-        .filter(|&(r, _)| r != spec.row)
+        .filter(|&(r, _)| r != fix.row)
         .collect();
-    state.set_var_bounds(spec.col, next)?;
-    state.record_op(RecoveryOp::TightenByRow {
-        row: spec.row,
-        col: spec.col,
-        coeff: spec.coeff,
-        side: spec.side,
-        new_bound: spec.bound,
-        min_obj,
-        other_entries,
-    });
-    tallies.bounds_tightened = tallies.bounds_tightened.saturating_add(1);
+    state.set_var_bounds(fix.col, fix.next)?;
+    for &(side, new_bound) in [fix.lo_fix, fix.hi_fix].iter().flatten() {
+        state.record_op(RecoveryOp::TightenByRow {
+            row: fix.row,
+            col: fix.col,
+            coeff: fix.coeff,
+            side,
+            new_bound,
+            min_obj,
+            other_entries: other_entries.clone(),
+        });
+        tallies.bounds_tightened = tallies.bounds_tightened.saturating_add(1);
+    }
     Ok(())
 }

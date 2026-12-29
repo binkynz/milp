@@ -1012,3 +1012,87 @@ fn recovery_scaled_unscaled_polish_retains_dd() {
     assert_eq!(state.basis.precision(), FactorPrecision::Dd);
     assert!(state.basis.has_factor());
 }
+
+#[test]
+fn presolve_warm_fallback_respects_stop_and_basis_progress() {
+    let mut b = Model::builder();
+    let fx = b.add_var(iv(Some(2), Some(2)), 3).expect("fx");
+    let x = b.add_var(iv(Some(0), Some(10)), 1).expect("x");
+    let y = b.add_var(iv(Some(0), Some(10)), 2).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(12)), &[(fx, 1), (x, 1), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(3), None), &[(x, 1), (y, 2)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let policy = Policy::new();
+    let exec = Execution::Inline;
+
+    let mut clk = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clk);
+    let crate::presolve::PresolveResult::Reduced(red) =
+        crate::presolve::presolve(&model, crate::presolve::Orientation::Primal, &mut ctrl)
+            .expect("presolve")
+    else {
+        panic!("expected reduced LP");
+    };
+    let red_var_count = red.model.var_count();
+    let mut child = Session::new(red.model.clone(), policy).expect("child");
+    let logical_snap = child.basis_snapshot();
+
+    let target = super::presolve_run::WarmFallbackTarget {
+        orig_model: &model,
+        policy: &policy,
+        exec: &exec,
+        post: &red.postsolve,
+        red_var_count,
+    };
+
+    // Stop deadline triggers Stopped immediately.
+    let mut c_stop = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl_stop = RunControl::new(
+        &mut c_stop,
+        RunLimits::unbounded().with_stop_deadline(milp_core::clock::Deadline::at(
+            milp_core::clock::WorkMark::new(0),
+        )),
+    );
+    assert!(matches!(
+        super::presolve_run::warm_fallback_or_stop(target, &logical_snap, true, &mut ctrl_stop)
+            .expect("stopped fallback"),
+        Some(LpOutcome::Stopped { .. })
+    ));
+
+    // Logical basis has no basic structural columns: require_progress skips fallback.
+    let mut c_skip = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl_skip = run_control_unbounded(&mut c_skip);
+    assert!(
+        super::presolve_run::warm_fallback_or_stop(target, &logical_snap, true, &mut ctrl_skip)
+            .expect("skip fallback")
+            .is_none()
+    );
+
+    // Without require_progress, even the logical basis proceeds to warm fallback.
+    let mut c_force = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl_force = run_control_unbounded(&mut c_force);
+    assert!(matches!(
+        super::presolve_run::warm_fallback_or_stop(target, &logical_snap, false, &mut ctrl_force)
+            .expect("forced fallback"),
+        Some(LpOutcome::Optimal(_))
+    ));
+
+    // After solving child, its snapshot has basic structural progress and warms the original LP.
+    let mut c_solve = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl_solve = run_control_unbounded(&mut c_solve);
+    let _ = child
+        .solve_unpresolved(&exec, &mut ctrl_solve)
+        .expect("child solve");
+    let solved_snap = child.basis_snapshot();
+    let mut c_warm = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl_warm = run_control_unbounded(&mut c_warm);
+    assert!(matches!(
+        super::presolve_run::warm_fallback_or_stop(target, &solved_snap, true, &mut ctrl_warm)
+            .expect("progressed fallback"),
+        Some(LpOutcome::Optimal(_))
+    ));
+}

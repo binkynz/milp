@@ -148,7 +148,8 @@ fn singleton_and_implied_free_col_elimination() {
             assert!(reduced.stats.cols_removed >= 1 && reduced.stats.rows_removed >= 1);
         }
         PresolveResult::Solved(_) => {}
-        other @ (PresolveResult::Infeasible(_)
+        other @ (PresolveResult::ReducedDualized(_)
+        | PresolveResult::Infeasible(_)
         | PresolveResult::Unbounded(_)
         | PresolveResult::Stopped(_)) => panic!("unexpected presolve result: {other:?}"),
     }
@@ -728,6 +729,643 @@ fn presolve_respects_cancel_and_postsolve_f64_primal() {
     assert!((*orig_p.get(vy).unwrap() - 1.5).abs() < 1e-12);
 }
 
+#[test]
+fn forcing_row_skips_non_fixing_implied_bounds() {
+    // Models the semi-infinite equality pattern: x >= 0, y in [0, 1], x + y == 1 implies x <= 1,
+    // which is mathematically redundant while the row stays active and must NOT box x.
+    let mut builder = Model::builder();
+    let vx = builder.add_var(ge(0), 1).unwrap();
+    let vy = builder.add_var(fin(0, 1), 2).unwrap();
+    let vz = builder.add_var(ge(0), 3).unwrap();
+    let _ = builder
+        .add_row_with_entries(fin(1, 1), &[(vx, 1), (vy, 1)])
+        .unwrap();
+    let _ = builder
+        .add_row_with_entries(ge(2), &[(vx, 1), (vz, 1)])
+        .unwrap();
+    let _ = builder
+        .add_row_with_entries(le(3), &[(vy, 1), (vz, 1)])
+        .unwrap();
+    let model = builder.build().unwrap();
+
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    let PresolveResult::Reduced(red) = presolve(&model, Orientation::Primal, &mut ctrl).unwrap()
+    else {
+        panic!("expected reduced LP");
+    };
+    assert_eq!(red.stats.bounds_tightened, 0);
+    let red_x = red.postsolve.basis_map().red_col(vx).unwrap();
+    let red_x_bounds = red.model.var_bounds(red_x).unwrap();
+    assert!(
+        red_x_bounds.upper().is_unbounded(),
+        "redundant implied upper bound must not box semi-infinite variable"
+    );
+    assert_presolve_matches_off(&model);
+}
+
+#[test]
+fn dualize_rejects_ranged_and_shifted_bounds() {
+    let mut b_ranged = Model::builder();
+    let x = b_ranged.add_var(ge(0), 1).unwrap();
+    let _ = b_ranged.add_row_with_entries(fin(1, 5), &[(x, 1)]).unwrap();
+    let m_ranged = b_ranged.build().unwrap();
+    assert!(super::try_dualize_model(&m_ranged).unwrap().is_none());
+
+    let mut c1 = clock();
+    let mut ctrl1 = RunControl::new(&mut c1, RunLimits::unbounded());
+    if let PresolveResult::Reduced(lp) =
+        presolve(&m_ranged, Orientation::Dualized, &mut ctrl1).unwrap()
+    {
+        assert_eq!(lp.orientation, Orientation::Primal);
+    }
+
+    let mut b_shifted = Model::builder();
+    let y = b_shifted.add_var(fin(1, 5), 2).unwrap();
+    let _ = b_shifted.add_row_with_entries(ge(3), &[(y, 1)]).unwrap();
+    let m_shifted = b_shifted.build().unwrap();
+    assert!(super::try_dualize_model(&m_shifted).unwrap().is_none());
+}
+
+fn check_dualize_exact_roundtrip(model: &Model) {
+    let dualized = super::try_dualize_model(model)
+        .unwrap()
+        .expect("canonical model must dualize");
+    assert_eq!(dualized.orig_var_count(), model.var_count());
+    assert_eq!(dualized.orig_row_count(), model.row_count());
+
+    let mut c_orig = clock();
+    let mut ctrl_orig = RunControl::new(&mut c_orig, RunLimits::unbounded());
+    let off_pol = Policy::new().with_presolve(PresolveMode::Off);
+    let LpOutcome::Optimal(orig_cert) =
+        solve(model, &off_pol, &exec_single(), &mut ctrl_orig).unwrap()
+    else {
+        panic!("expected optimal original LP");
+    };
+
+    let mut c_dual = clock();
+    let mut ctrl_dual = RunControl::new(&mut c_dual, RunLimits::unbounded());
+    let LpOutcome::Optimal(dual_cert) =
+        solve(dualized.model(), &off_pol, &exec_single(), &mut ctrl_dual).unwrap()
+    else {
+        panic!("expected optimal dual LP");
+    };
+
+    let red_p = crate::cert::narrow_vec(dual_cert.primal())
+        .unwrap()
+        .unwrap();
+    let red_d = crate::cert::narrow_vec(dual_cert.dual()).unwrap().unwrap();
+    let (uncrushed_p, uncrushed_d) = dualized
+        .uncrush_primal_dual::<Value>(&red_p, &red_d)
+        .unwrap();
+    let mut cert_p = IndexVec::with_capacity(uncrushed_p.len());
+    for (_, &v) in uncrushed_p.iter() {
+        let _ = cert_p.push(crate::cert::CertValue::from_value(v)).unwrap();
+    }
+    let mut cert_d = IndexVec::with_capacity(uncrushed_d.len());
+    for (_, &v) in uncrushed_d.iter() {
+        let _ = cert_d.push(crate::cert::CertValue::from_value(v)).unwrap();
+    }
+    let verified = crate::cert::OptimalityCertificate::verify(
+        crate::lp::WorkingView::from_model(model),
+        cert_p,
+        cert_d,
+    )
+    .unwrap();
+    assert_eq!(verified.objective(), orig_cert.objective());
+}
+
+fn verify_raw_solution_on_model(
+    model: &Model,
+    raw: &super::RawSolution,
+) -> crate::cert::OptimalityCertificate {
+    let mut cp = IndexVec::with_capacity(raw.primal.len());
+    for (_, v) in raw.primal.iter() {
+        let _ = cp
+            .push(crate::cert::CertValue::from_value(v.to_value().unwrap()))
+            .unwrap();
+    }
+    let mut cd = IndexVec::with_capacity(raw.dual.len());
+    for (_, v) in raw.dual.iter() {
+        let _ = cd
+            .push(crate::cert::CertValue::from_value(v.to_value().unwrap()))
+            .unwrap();
+    }
+    crate::cert::OptimalityCertificate::verify(crate::lp::WorkingView::from_model(model), cp, cd)
+        .unwrap()
+}
+
+fn verify_raw_farkas_on_model(
+    model: &Model,
+    raw: super::RawFarkas,
+) -> crate::cert::FarkasCertificate {
+    let ray: Vec<_> = raw
+        .dual_ray
+        .into_iter()
+        .map(|(r, v)| (r, crate::cert::CertValue::from_value(v.to_value().unwrap())))
+        .collect();
+    crate::cert::FarkasCertificate::verify(crate::lp::WorkingView::from_model(model), ray).unwrap()
+}
+
+fn verify_value_solution_on_model(
+    model: &Model,
+    primal: &IndexVec<crate::types::LpCol, Value>,
+    dual: &IndexVec<crate::types::LpRow, Value>,
+) -> crate::cert::OptimalityCertificate {
+    let mut cert_p = IndexVec::with_capacity(primal.len());
+    for (_, &v) in primal.iter() {
+        let _ = cert_p.push(crate::cert::CertValue::from_value(v)).unwrap();
+    }
+    let mut cert_d = IndexVec::with_capacity(dual.len());
+    for (_, &v) in dual.iter() {
+        let _ = cert_d.push(crate::cert::CertValue::from_value(v)).unwrap();
+    }
+    crate::cert::OptimalityCertificate::verify(
+        crate::lp::WorkingView::from_model(model),
+        cert_p,
+        cert_d,
+    )
+    .unwrap()
+}
+
+fn solve_and_verify_reduced_dualized(model: &Model, dp: &super::PresolvedDualLp) {
+    assert_eq!(dp.stats.orig_vars, model.var_count());
+    assert_eq!(dp.stats.orig_rows, model.row_count());
+    assert_eq!(dp.dualized.orig_var_count(), model.var_count());
+    assert_eq!(dp.dualized.orig_row_count(), model.row_count());
+
+    let off_pol = Policy::new().with_presolve(PresolveMode::Off);
+    let mut c_orig = clock();
+    let mut ctrl_orig = RunControl::new(&mut c_orig, RunLimits::unbounded());
+    let orig_out = solve(model, &off_pol, &exec_single(), &mut ctrl_orig).unwrap();
+
+    let mut c_red = clock();
+    let mut ctrl_red = RunControl::new(&mut c_red, RunLimits::unbounded());
+    let red_out = solve(&dp.model, &off_pol, &exec_single(), &mut ctrl_red).unwrap();
+
+    match (orig_out, red_out) {
+        (LpOutcome::Optimal(orig_cert), LpOutcome::Optimal(red_cert)) => {
+            let red_p = crate::cert::narrow_vec(red_cert.primal()).unwrap().unwrap();
+            let red_d = crate::cert::narrow_vec(red_cert.dual()).unwrap().unwrap();
+            let (orig_p, orig_d) = dp.uncrush_primal_dual::<Value>(&red_p, &red_d).unwrap();
+            let verified = verify_value_solution_on_model(model, &orig_p, &orig_d);
+            assert_eq!(verified.objective(), orig_cert.objective());
+        }
+        (LpOutcome::Infeasible(_), LpOutcome::Unbounded(red_unb)) => {
+            let red_base = crate::cert::narrow_vec(red_unb.base_point())
+                .unwrap()
+                .unwrap();
+            let red_ray = crate::cert::narrow_pairs(red_unb.ray()).unwrap();
+            let farkas = dp
+                .uncrush_unbounded_to_farkas::<Value>(&red_base, &red_ray)
+                .unwrap();
+            let cert_farkas: Vec<_> = farkas
+                .into_iter()
+                .map(|(r, v)| (r, crate::cert::CertValue::from_value(v)))
+                .collect();
+            let _ = crate::cert::FarkasCertificate::verify(
+                crate::lp::WorkingView::from_model(model),
+                cert_farkas,
+            )
+            .unwrap();
+        }
+        (o, r) => panic!("unexpected (orig, reduced-dual) outcomes: ({o:?}, {r:?})"),
+    }
+}
+
+#[test]
+fn dualize_wide_lp_reduces_and_recovers_exact_primal_dual() {
+    // Canonical wide LP covering >=, <=, ==, free row and >=0, <=0, free, ==0 vars with offset.
+    let cases = [
+        (ObjSense::Minimize, 7_i64, [2_i64, -3, 1, 5, 4, 6]),
+        (ObjSense::Maximize, -7_i64, [-2_i64, 1, -1, 5, -3, -3]),
+    ];
+    for (sense, offset, coeffs) in cases {
+        let mut b = Model::builder().with_sense(sense);
+        b.set_obj_offset(offset).unwrap();
+        let x0 = b.add_var(ge(0), coeffs[0]).unwrap();
+        let x1 = b.add_var(le(0), coeffs[1]).unwrap();
+        let x2 = b.add_var(free(), coeffs[2]).unwrap();
+        let x3 = b.add_var(fin(0, 0), coeffs[3]).unwrap();
+        let x4 = b.add_var(ge(0), coeffs[4]).unwrap();
+        let x5 = b.add_var(ge(0), coeffs[5]).unwrap();
+        let _ = b
+            .add_row_with_entries(ge(5), &[(x0, 1), (x1, -1), (x2, 1), (x4, 1)])
+            .unwrap();
+        let _ = b
+            .add_row_with_entries(le(8), &[(x0, 2), (x2, -1), (x3, 1), (x5, 1)])
+            .unwrap();
+        let _ = b
+            .add_row_with_entries(fin(3, 3), &[(x0, 1), (x2, 1), (x4, -1), (x5, 1)])
+            .unwrap();
+        let _ = b.add_row_with_entries(free(), &[(x0, 1), (x4, 1)]).unwrap();
+        let model = b.build().unwrap();
+
+        check_dualize_exact_roundtrip(&model);
+
+        let mut c = clock();
+        let mut ctrl = RunControl::new(&mut c, RunLimits::unbounded());
+        match presolve(&model, Orientation::Dualized, &mut ctrl).unwrap() {
+            PresolveResult::ReducedDualized(dp) => {
+                assert!(
+                    dp.stats.rows_removed > 0 || dp.stats.cols_removed > 0,
+                    "expected dual presolve to reduce the free-row/fixed-col dual"
+                );
+                solve_and_verify_reduced_dualized(&model, &dp);
+            }
+            PresolveResult::Solved(raw) => {
+                let _ = verify_raw_solution_on_model(&model, &raw);
+            }
+            other @ (PresolveResult::Reduced(_)
+            | PresolveResult::Infeasible(_)
+            | PresolveResult::Unbounded(_)
+            | PresolveResult::Stopped(_)) => panic!("unexpected dualized presolve: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn dualize_reduced_infeasible_uncrushes_farkas_and_respects_work_budget() {
+    // ReducedDualized on an infeasible LP with a free row that dual presolve drops.
+    let mut b_inf = Model::builder();
+    let x0 = b_inf.add_var(ge(0), 1).unwrap();
+    let x1 = b_inf.add_var(ge(0), 2).unwrap();
+    let x2 = b_inf.add_var(fin(0, 0), 3).unwrap();
+    let _ = b_inf
+        .add_row_with_entries(ge(5), &[(x0, 1), (x1, 1)])
+        .unwrap();
+    let _ = b_inf
+        .add_row_with_entries(le(2), &[(x0, 1), (x1, 1), (x2, 1)])
+        .unwrap();
+    let _ = b_inf.add_row_with_entries(ge(1), &[(x0, 1)]).unwrap();
+    let _ = b_inf.add_row_with_entries(free(), &[(x1, 1)]).unwrap();
+    let m_inf = b_inf.build().unwrap();
+
+    let mut c = clock();
+    let mut ctrl = RunControl::new(&mut c, RunLimits::unbounded());
+    match presolve(&m_inf, Orientation::Dualized, &mut ctrl).unwrap() {
+        PresolveResult::ReducedDualized(dp) => {
+            solve_and_verify_reduced_dualized(&m_inf, &dp);
+        }
+        PresolveResult::Infeasible(raw) => {
+            let _ = verify_raw_farkas_on_model(&m_inf, raw);
+        }
+        other @ (PresolveResult::Reduced(_)
+        | PresolveResult::Solved(_)
+        | PresolveResult::Unbounded(_)
+        | PresolveResult::Stopped(_)) => {
+            panic!("unexpected dualized infeasible outcome: {other:?}")
+        }
+    }
+
+    // Cooperative stopping during dual model construction itself.
+    let mut c_stop = clock();
+    let stop_limits = RunLimits::unbounded().with_stop_deadline(milp_core::clock::Deadline::at(
+        milp_core::clock::WorkMark::new(2),
+    ));
+    let mut ctrl_stop = RunControl::new(&mut c_stop, stop_limits);
+    assert!(matches!(
+        presolve(&m_inf, Orientation::Dualized, &mut ctrl_stop).unwrap(),
+        PresolveResult::Stopped(_)
+    ));
+    assert!(
+        c_stop
+            .stack()
+            .stats()
+            .get(milp_core::clock::CounterFamily::Scan)
+            .get()
+            > 0,
+        "dualize must meter CounterFamily::Scan ops"
+    );
+}
+
+#[test]
+fn dualize_maximize_empty_rows_cols_and_extreme_offsets() {
+    // 1. Maximize solved directly in dual presolve.
+    let mut b_sol = Model::builder().with_sense(ObjSense::Maximize);
+    let x1 = b_sol.add_var(ge(0), -2).unwrap();
+    let x2 = b_sol.add_var(ge(0), -3).unwrap();
+    let _ = b_sol.add_row_with_entries(ge(4), &[(x1, 1)]).unwrap();
+    let _ = b_sol.add_row_with_entries(ge(1), &[(x2, 1)]).unwrap();
+    let m_sol = b_sol.build().unwrap();
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    match presolve(&m_sol, Orientation::Dualized, &mut ctrl).unwrap() {
+        PresolveResult::Solved(raw) => {
+            let cert = verify_raw_solution_on_model(&m_sol, &raw);
+            assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(-11));
+        }
+        PresolveResult::ReducedDualized(dp) => solve_and_verify_reduced_dualized(&m_sol, &dp),
+        other @ (PresolveResult::Reduced(_)
+        | PresolveResult::Infeasible(_)
+        | PresolveResult::Unbounded(_)
+        | PresolveResult::Stopped(_)) => panic!("unexpected maximize solved outcome: {other:?}"),
+    }
+
+    // 2. Maximize infeasible.
+    let mut b_inf = Model::builder().with_sense(ObjSense::Maximize);
+    let va = b_inf.add_var(ge(0), 1).unwrap();
+    let _ = b_inf.add_row_with_entries(ge(5), &[(va, 1)]).unwrap();
+    let _ = b_inf.add_row_with_entries(le(2), &[(va, 1)]).unwrap();
+    let m_inf = b_inf.build().unwrap();
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    match presolve(&m_inf, Orientation::Dualized, &mut ctrl).unwrap() {
+        PresolveResult::Infeasible(raw) => {
+            let _ = verify_raw_farkas_on_model(&m_inf, raw);
+        }
+        PresolveResult::ReducedDualized(dp) => solve_and_verify_reduced_dualized(&m_inf, &dp),
+        other @ (PresolveResult::Reduced(_)
+        | PresolveResult::Solved(_)
+        | PresolveResult::Unbounded(_)
+        | PresolveResult::Stopped(_)) => {
+            panic!("unexpected maximize infeasible outcome: {other:?}")
+        }
+    }
+
+    // 3. Maximize unbounded -> falls back to primal presolve.
+    let mut b_unb = Model::builder().with_sense(ObjSense::Maximize);
+    let vu = b_unb.add_var(ge(0), 1).unwrap();
+    let vv = b_unb.add_var(ge(0), 1).unwrap();
+    let _ = b_unb
+        .add_row_with_entries(fin(1, 1), &[(vu, 1), (vv, -1)])
+        .unwrap();
+    let m_unb = b_unb.build().unwrap();
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    assert!(matches!(
+        presolve(&m_unb, Orientation::Dualized, &mut ctrl).unwrap(),
+        PresolveResult::Unbounded(_)
+    ));
+
+    // 4. Empty feasible rows (0 >= -5, 0 <= 5, free) and empty columns across all 4 domains.
+    let mut b_empty = Model::builder();
+    let _ = b_empty.add_var(ge(0), 1).unwrap();
+    let _ = b_empty.add_var(le(0), -1).unwrap();
+    let _ = b_empty.add_var(free(), 0).unwrap();
+    let _ = b_empty.add_var(fin(0, 0), 7).unwrap();
+    let _ = b_empty.add_row_with_entries(ge(-5), &[]).unwrap();
+    let _ = b_empty.add_row_with_entries(le(5), &[]).unwrap();
+    let _ = b_empty.add_row_with_entries(free(), &[]).unwrap();
+    let m_empty = b_empty.build().unwrap();
+    let mut clk = clock();
+    let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+    match presolve(&m_empty, Orientation::Dualized, &mut ctrl).unwrap() {
+        PresolveResult::Solved(raw) => {
+            let cert = verify_raw_solution_on_model(&m_empty, &raw);
+            assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(0));
+        }
+        PresolveResult::ReducedDualized(dp) => solve_and_verify_reduced_dualized(&m_empty, &dp),
+        other @ (PresolveResult::Reduced(_)
+        | PresolveResult::Infeasible(_)
+        | PresolveResult::Unbounded(_)
+        | PresolveResult::Stopped(_)) => {
+            panic!("unexpected empty-row/col dualized outcome: {other:?}")
+        }
+    }
+
+    // 5. Empty infeasible rows: 0 <= -5 and 0 == 5.
+    for row_iv in [le(-5), fin(5, 5)] {
+        let mut builder = Model::builder();
+        let _ = builder.add_var(ge(0), 1).unwrap();
+        let _ = builder.add_row_with_entries(row_iv, &[]).unwrap();
+        let model = builder.build().unwrap();
+        let mut clk = clock();
+        let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+        let PresolveResult::Infeasible(raw) =
+            presolve(&model, Orientation::Dualized, &mut ctrl).unwrap()
+        else {
+            panic!("expected infeasibility for empty row {row_iv:?}");
+        };
+        let _ = verify_raw_farkas_on_model(&model, raw);
+    }
+
+    // 6. Extreme obj_offset values (i64::MIN + 1, i64::MAX).
+    for offset in [i64::MIN + 1, i64::MAX] {
+        let mut builder = Model::builder();
+        builder.set_obj_offset(offset).unwrap();
+        let vx = builder.add_var(ge(0), 2).unwrap();
+        let _ = builder.add_row_with_entries(ge(0), &[(vx, 1)]).unwrap();
+        let model = builder.build().unwrap();
+        let mut clk = clock();
+        let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+        match presolve(&model, Orientation::Dualized, &mut ctrl).unwrap() {
+            PresolveResult::Solved(raw) => {
+                let cert = verify_raw_solution_on_model(&model, &raw);
+                assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(offset));
+            }
+            PresolveResult::ReducedDualized(dp) => solve_and_verify_reduced_dualized(&model, &dp),
+            other @ (PresolveResult::Reduced(_)
+            | PresolveResult::Infeasible(_)
+            | PresolveResult::Unbounded(_)
+            | PresolveResult::Stopped(_)) => {
+                panic!("unexpected extreme offset outcome: {other:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn forcing_row_tighten_commits_fixings_and_handles_wide_overflow() {
+    // When try_apply_forcing_row declines because shifting y into r_ovf overflows i64,
+    // tighten_row_vars must commit the exact variable fixings via both row_lo (+coeff)
+    // and row_hi (-coeff) and recover exact optimality certificates.
+    let big = i64::MAX / 2;
+    let cases = [
+        // (row_iv, x_coeff, y_coeff): row_lo with +coeff and row_hi with -coeff.
+        (ge(10), 1_i64, 1_i64),
+        (le(-10), -1_i64, -1_i64),
+    ];
+    for (row_iv, ax, ay) in cases {
+        let mut builder = Model::builder();
+        let vx = builder.add_var(fin(0, 5), 2).unwrap();
+        let vy = builder.add_var(fin(0, 5), 3).unwrap();
+        let vw = builder.add_var(fin(0, 5), 1).unwrap();
+        let vz = builder.add_var(fin(0, 10), 1).unwrap();
+        let _ = builder
+            .add_row_with_entries(row_iv, &[(vx, ax), (vy, ay)])
+            .unwrap();
+        // Shift for y = 5 is -5 * big; i64::MAX - (-5 * big) overflows i64 in can_shift_row.
+        // Feasible at (x=5, y=5, w=0, z=0), non-redundant because 5 * big + 10 > i64::MAX.
+        let _ = builder
+            .add_row_with_entries(le(i64::MAX), &[(vy, -big), (vw, big), (vz, 1)])
+            .unwrap();
+        let _ = builder
+            .add_row_with_entries(ge(1), &[(vx, 1), (vz, 1)])
+            .unwrap();
+        let model = builder.build().unwrap();
+
+        let mut clk = clock();
+        let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
+        match presolve(&model, Orientation::Primal, &mut ctrl).unwrap() {
+            PresolveResult::Reduced(red) => {
+                assert!(
+                    red.stats.bounds_tightened > 0,
+                    "expected tighten_row_vars to commit exact fixing when forcing row declines"
+                );
+            }
+            PresolveResult::Solved(_) => {}
+            other @ (PresolveResult::ReducedDualized(_)
+            | PresolveResult::Infeasible(_)
+            | PresolveResult::Unbounded(_)
+            | PresolveResult::Stopped(_)) => {
+                panic!("unexpected forcing/tighten outcome: {other:?}")
+            }
+        }
+        assert_presolve_matches_off(&model);
+    }
+
+    // Same overflow-decline path when the forced y = 5 makes the LP infeasible: verify Farkas.
+    let mut b_inf = Model::builder();
+    let x = b_inf.add_var(fin(0, 5), 2).unwrap();
+    let y = b_inf.add_var(fin(0, 5), 3).unwrap();
+    let z = b_inf.add_var(fin(0, 10), 1).unwrap();
+    let _ = b_inf
+        .add_row_with_entries(ge(10), &[(x, 1), (y, 1)])
+        .unwrap();
+    let _ = b_inf
+        .add_row_with_entries(le(i64::MAX), &[(y, big), (z, 1)])
+        .unwrap();
+    let m_inf = b_inf.build().unwrap();
+    let mut c_inf = clock();
+    let mut ctrl_inf = RunControl::new(&mut c_inf, RunLimits::unbounded());
+    let PresolveResult::Infeasible(raw_farkas) =
+        presolve(&m_inf, Orientation::Primal, &mut ctrl_inf).unwrap()
+    else {
+        panic!("expected infeasible outcome from overflow-decline tighten_row_vars");
+    };
+    let _ = verify_raw_farkas_on_model(&m_inf, raw_farkas);
+
+    // Extreme i64::MIN + 1 / i64::MAX bounds and i128-overflowing activities: no panic, sound.
+    let mut b_ext = Model::builder();
+    let e0 = b_ext.add_var(fin(i64::MIN + 1, i64::MAX), 1).unwrap();
+    let e1 = b_ext.add_var(fin(i64::MIN + 1, i64::MAX), 1).unwrap();
+    let e2 = b_ext.add_var(fin(0, 10), 1).unwrap();
+    let _ = b_ext
+        .add_row_with_entries(le(0), &[(e0, i64::MAX), (e1, i64::MAX), (e2, 1)])
+        .unwrap();
+    let _ = b_ext
+        .add_row_with_entries(ge(0), &[(e0, 1), (e1, 1), (e2, 1)])
+        .unwrap();
+    let m_ext = b_ext.build().unwrap();
+    let mut c_ext = clock();
+    let mut ctrl_ext = RunControl::new(&mut c_ext, RunLimits::unbounded());
+    let res = presolve(&m_ext, Orientation::Primal, &mut ctrl_ext).unwrap();
+    assert!(!matches!(res, PresolveResult::Infeasible(_)));
+}
+
+#[test]
+fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
+    // Dual unbounded in presolve (empty infeasible row) -> primal infeasible with verified Farkas.
+    let mut b_empty_inf = Model::builder();
+    let _x0 = b_empty_inf.add_var(ge(0), 1).unwrap();
+    let _ = b_empty_inf.add_row_with_entries(ge(5), &[]).unwrap();
+    let m_empty_inf = b_empty_inf.build().unwrap();
+    let mut empty_clk = clock();
+    let mut empty_ctrl = RunControl::new(&mut empty_clk, RunLimits::unbounded());
+    let PresolveResult::Infeasible(raw_farkas) =
+        presolve(&m_empty_inf, Orientation::Dualized, &mut empty_ctrl).unwrap()
+    else {
+        panic!("expected dualized presolve to prove primal infeasibility");
+    };
+    let ray: Vec<_> = raw_farkas
+        .dual_ray
+        .into_iter()
+        .map(|(r, v)| (r, crate::cert::CertValue::from_value(v.to_value().unwrap())))
+        .collect();
+    let _ = crate::cert::FarkasCertificate::verify(
+        crate::lp::WorkingView::from_model(&m_empty_inf),
+        ray,
+    )
+    .unwrap();
+
+    // Non-empty infeasible LP -> solving dualized model yields unbounded ray uncrushed to Farkas.
+    let mut b_inf = Model::builder();
+    let x = b_inf.add_var(ge(0), 1).unwrap();
+    let _ = b_inf.add_row_with_entries(ge(5), &[(x, 1)]).unwrap();
+    let _ = b_inf.add_row_with_entries(le(2), &[(x, 1)]).unwrap();
+    let m_inf = b_inf.build().unwrap();
+    let d_inf = super::try_dualize_model(&m_inf).unwrap().unwrap();
+    let mut dual_clk = clock();
+    let mut dual_ctrl = RunControl::new(&mut dual_clk, RunLimits::unbounded());
+    let LpOutcome::Unbounded(dual_unb) = solve(
+        d_inf.model(),
+        &Policy::new().with_presolve(PresolveMode::Off),
+        &exec_single(),
+        &mut dual_ctrl,
+    )
+    .unwrap() else {
+        panic!("expected dual of infeasible LP to be unbounded");
+    };
+    let ray_vals = crate::cert::narrow_pairs(dual_unb.ray()).unwrap();
+    let orig_farkas = d_inf.uncrush_farkas::<Value>(&ray_vals).unwrap();
+    let cert_farkas: Vec<_> = orig_farkas
+        .into_iter()
+        .map(|(r, v)| (r, crate::cert::CertValue::from_value(v)))
+        .collect();
+    let _ = crate::cert::FarkasCertificate::verify(
+        crate::lp::WorkingView::from_model(&m_inf),
+        cert_farkas,
+    )
+    .unwrap();
+
+    // Dual solved directly -> primal solved with verified optimality cert on original model.
+    let mut b_sol = Model::builder();
+    let x1 = b_sol.add_var(ge(0), 2).unwrap();
+    let x2 = b_sol.add_var(ge(0), 3).unwrap();
+    let _ = b_sol.add_row_with_entries(ge(4), &[(x1, 1)]).unwrap();
+    let _ = b_sol.add_row_with_entries(ge(1), &[(x2, 1)]).unwrap();
+    let m_sol = b_sol.build().unwrap();
+    let mut c_sol = clock();
+    let mut ctrl_sol = RunControl::new(&mut c_sol, RunLimits::unbounded());
+    let PresolveResult::Solved(raw_sol) =
+        presolve(&m_sol, Orientation::Dualized, &mut ctrl_sol).unwrap()
+    else {
+        panic!("expected dualized presolve to solve LP directly");
+    };
+    let mut cp = IndexVec::with_capacity(raw_sol.primal.len());
+    for (_, v) in raw_sol.primal.iter() {
+        let _ = cp
+            .push(crate::cert::CertValue::from_value(v.to_value().unwrap()))
+            .unwrap();
+    }
+    let mut cd = IndexVec::with_capacity(raw_sol.dual.len());
+    for (_, v) in raw_sol.dual.iter() {
+        let _ = cd
+            .push(crate::cert::CertValue::from_value(v.to_value().unwrap()))
+            .unwrap();
+    }
+    let cert = crate::cert::OptimalityCertificate::verify(
+        crate::lp::WorkingView::from_model(&m_sol),
+        cp,
+        cd,
+    )
+    .unwrap();
+    assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(11));
+
+    // Primal unbounded (dual infeasible) -> falls back seamlessly to primal presolve.
+    let mut b_unb = Model::builder();
+    let u = b_unb.add_var(ge(0), -1).unwrap();
+    let v = b_unb.add_var(ge(0), -1).unwrap();
+    let _ = b_unb
+        .add_row_with_entries(fin(1, 1), &[(u, 1), (v, -1)])
+        .unwrap();
+    let m_unb = b_unb.build().unwrap();
+    let mut c_unb = clock();
+    let mut ctrl_unb = RunControl::new(&mut c_unb, RunLimits::unbounded());
+    let res_unb = presolve(&m_unb, Orientation::Dualized, &mut ctrl_unb).unwrap();
+    assert!(matches!(res_unb, PresolveResult::Unbounded(_)));
+
+    // Duplicate dual column rejected by uncrush_farkas.
+    let col0 = crate::types::LpCol::new(0);
+    assert_eq!(
+        d_inf
+            .uncrush_farkas(&[(col0, Value::ONE), (col0, Value::ONE)])
+            .unwrap_err(),
+        crate::types::Error::InvalidCertificate("duplicate row in Farkas ray")
+    );
+}
+
 #[cfg(feature = "bigint")]
 #[test]
 fn exact_val_normalization_and_bigint_postsolve_escalation() {
@@ -759,7 +1397,8 @@ fn exact_val_normalization_and_bigint_postsolve_escalation() {
             let map = super::BasisMap::empty(2, 1).unwrap();
             super::Postsolve::new(map, Vec::new())
         }
-        other @ (PresolveResult::Infeasible(_)
+        other @ (PresolveResult::ReducedDualized(_)
+        | PresolveResult::Infeasible(_)
         | PresolveResult::Unbounded(_)
         | PresolveResult::Stopped(_)) => panic!("unexpected presolve result: {other:?}"),
     };

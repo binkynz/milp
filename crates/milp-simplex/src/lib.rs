@@ -38,8 +38,9 @@ pub use self::lp::{
     SharedLpCore, TrailMark, WorkingView,
 };
 pub use self::presolve::{
-    BasisMap, ExactVal, Orientation, PASSES, Postsolve, PostsolveScalar, PresolvePass,
-    PresolveResult, PresolveStats, PresolvedLp, RecoveryOp, presolve,
+    BasisMap, DualizedModel, ExactVal, Orientation, PASSES, Postsolve, PostsolveScalar,
+    PresolvePass, PresolveResult, PresolveStats, PresolvedDualLp, PresolvedLp, RecoveryOp,
+    presolve,
 };
 pub use self::session::{LpOutcome, ProbeCheckpoint, Session, TableauView, solve};
 pub use self::simplex::{
