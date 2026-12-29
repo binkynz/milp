@@ -5,6 +5,7 @@ use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::sparse::{Lines, Scattered};
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
+use super::dd_refine::DdRefineScratch;
 use super::eta::{EtaArena, RowEta};
 use super::lu::Factorization;
 use super::peer::PeerMatrix;
@@ -105,6 +106,7 @@ pub struct SolveScratch {
     pub(super) marks_row: Scattered<LpRow, f64>,
     pub(super) unit_rhs: Scattered<Position, f64>,
     pub(super) tab_keep: Vec<(Col, f64)>,
+    pub(super) dd_refine: DdRefineScratch,
 }
 
 impl Default for SolveScratch {
@@ -125,6 +127,7 @@ impl SolveScratch {
             marks_row: Scattered::new(0),
             unit_rhs: Scattered::new(0),
             tab_keep: Vec::new(),
+            dd_refine: DdRefineScratch::default(),
         }
     }
 

@@ -6,11 +6,13 @@ use std::collections::BinaryHeap;
 use milp_core::index::{CapacityError, IndexVec, TableKind, define_index_id};
 use milp_core::sparse::Scattered;
 
+use super::api::FactorPrecision;
+use super::dd_refine::refine_btran;
 use super::lu::{Factorization, ORDER_TOMBSTONE};
 use super::partition::Partition;
 use super::solve::{Adjacency, SolveScratch, UpperCols, UpperRows, btran_core};
 use crate::lp::ScaledLp;
-use crate::types::{Col, Error, Position, logical_col, structural_col};
+use crate::types::{Col, Error, Position, RunControl, logical_col, structural_col};
 
 define_index_id! {
     /// Typed rank position in `upper.order` during Forrest-Tomlin row elimination.
@@ -200,9 +202,11 @@ pub(super) fn extract_tableau_row_impl(
     lp: &ScaledLp,
     partition: &Partition,
     pos: Position,
+    precision: FactorPrecision,
     zero_tol: f64,
     out: &mut Scattered<Col, f64>,
     scratch: &mut SolveScratch,
+    control: &mut RunControl<'_>,
 ) -> Result<(), Error> {
     let dim = factor.dim();
     let var_count = lp.var_count();
@@ -235,6 +239,9 @@ pub(super) fn extract_tableau_row_impl(
             &mut scratch.work,
             &mut scratch.dfs,
         )?;
+        if precision == FactorPrecision::Dd {
+            refine_btran(factor, &unit_rhs, &mut pi, zero_tol, scratch, control)?;
+        }
         out.ensure_len(col_u32);
         out.clear();
         for &row in pi.touched() {

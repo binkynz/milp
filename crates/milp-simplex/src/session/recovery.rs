@@ -7,7 +7,7 @@ use milp_exact::dyadic::mul_pow2;
 use super::LpOutcome;
 use super::certify::{CertResolution, certify_phase_outcome};
 use super::dispatch::SimplexEngine;
-use crate::basis::Basis;
+use crate::basis::{Basis, FactorPrecision};
 use crate::lp::{ScaledLp, Scaling, WorkingView};
 use crate::simplex::{
     EngineState, Iterate, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual, solve_primal,
@@ -38,6 +38,8 @@ pub(super) enum RecoveryRung {
     TightenDualTol(FiniteF64),
     /// Refactorize and re-solve with a tighter Markowitz threshold factor.
     EscalateMarkowitz(FiniteF64),
+    /// Enable portable double-double iterative refinement while preserving the warm partition.
+    EscalatePrecisionDd,
     /// Polish the current warm partition in unscaled (`Scaling::identity`) space.
     UnscaledWarmPolish,
     /// Switch between dual and primal simplex while preserving the active partition.
@@ -50,9 +52,11 @@ const OPTIMAL_CERT_LADDER: &[RecoveryRung] = &[
     RecoveryRung::TightenDualTol(DUAL_TOL_TIGHT),
     RecoveryRung::EscalateMarkowitz(MARKOWITZ_MID),
     RecoveryRung::TightenDualTol(DUAL_TOL_ULTRA_TIGHT),
+    RecoveryRung::EscalatePrecisionDd,
     RecoveryRung::UnscaledWarmPolish,
     RecoveryRung::EscalateMarkowitz(MARKOWITZ_HIGH),
     RecoveryRung::AlternateSimplex,
+    RecoveryRung::ColdAlternateSimplex,
 ];
 
 const DUAL_INFEAS_LADDER: &[RecoveryRung] = &[
@@ -67,6 +71,7 @@ const DUAL_INFEAS_LADDER: &[RecoveryRung] = &[
 const BREAKDOWN_LADDER: &[RecoveryRung] = &[
     RecoveryRung::EscalateMarkowitz(MARKOWITZ_MID),
     RecoveryRung::TightenDualTol(DUAL_TOL_TIGHT),
+    RecoveryRung::EscalatePrecisionDd,
     RecoveryRung::UnscaledWarmPolish,
     RecoveryRung::AlternateSimplex,
     RecoveryRung::EscalateMarkowitz(MARKOWITZ_HIGH),
@@ -208,6 +213,12 @@ pub(super) fn recover_warm(
                     SolveContext::new(ctx.lp, ctx.view, &active_policy).with_cost_exp(ctx.cost_exp);
                 run_escalated_markowitz(next_ctx, scaling, active_engine, warm, ws, control)?
             }
+            RecoveryRung::EscalatePrecisionDd => {
+                warm.state.basis.set_precision(FactorPrecision::Dd);
+                let next_ctx =
+                    SolveContext::new(ctx.lp, ctx.view, &active_policy).with_cost_exp(ctx.cost_exp);
+                run_certified(active_engine, next_ctx, scaling, warm, ws, control)?
+            }
             RecoveryRung::UnscaledWarmPolish => {
                 let next_ctx =
                     SolveContext::new(ctx.lp, ctx.view, &active_policy).with_cost_exp(ctx.cost_exp);
@@ -271,7 +282,7 @@ fn fresh_edge_weights(
     ))
 }
 
-fn run_escalated_markowitz(
+pub(super) fn run_escalated_markowitz(
     ctx: SolveContext<'_>,
     scaling: &Scaling,
     engine: SimplexEngine,
@@ -280,8 +291,11 @@ fn run_escalated_markowitz(
     control: &mut RunControl<'_>,
 ) -> Result<CertResolution, Error> {
     let snap = warm.state.basis.snapshot();
-    warm.state.basis =
+    let prev_precision = warm.state.basis.precision();
+    let mut next_basis =
         Basis::from_partition(crate::basis::Partition::from_snapshot(&snap)?, ctx.policy);
+    next_basis.set_precision(prev_precision);
+    warm.state.basis = next_basis;
     run_certified(engine, ctx, scaling, warm, ws, control)
 }
 
@@ -297,7 +311,9 @@ fn run_certified(
     certify_phase_outcome(ctx.view, scaling, warm.state, phase, control)
 }
 
-fn run_cold_alternate(
+/// Restarts from a fresh logical basis in [`FactorPrecision::F64`] as a clean last-resort run
+/// (unlike [`run_escalated_markowitz`] and [`run_unscaled_polish`], which preserve `precision()`).
+pub(super) fn run_cold_alternate(
     ctx: SolveContext<'_>,
     scaling: &Scaling,
     engine: SimplexEngine,
@@ -397,7 +413,7 @@ fn transform_iterate(
     Ok(())
 }
 
-fn run_unscaled_polish(
+pub(super) fn run_unscaled_polish(
     ctx: SolveContext<'_>,
     scaling: &Scaling,
     engine: SimplexEngine,
@@ -409,8 +425,9 @@ fn run_unscaled_polish(
     let id_scaling = Scaling::identity(model.var_count(), model.row_count())?;
     let id_lp = ScaledLp::materialize(ctx.view, &id_scaling)?;
     let snap = warm.state.basis.snapshot();
-    let polish_basis =
+    let mut polish_basis =
         Basis::from_partition(crate::basis::Partition::from_snapshot(&snap)?, ctx.policy);
+    polish_basis.set_precision(warm.state.basis.precision());
     let mut polish_state = EngineState::from_basis(polish_basis)?;
     transform_iterate(
         ctx.view,

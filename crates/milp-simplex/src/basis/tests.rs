@@ -1405,3 +1405,412 @@ fn peer_matrix_compaction_and_dfs_reprobe() {
     }
     assert!(!dfs.should_skip_dfs(), "expected re-probe after 16 skips");
 }
+
+#[test]
+fn dd_exact_transformations_and_guards() {
+    use milp_exact::dyadic::mul_pow2;
+
+    use super::dd::Dd;
+
+    // Knuth two_sum preserves 1e-16 lost in IEEE-754 f64 addition.
+    let s = Dd::two_sum(1.0, 1e-16);
+    assert!(s.hi().total_cmp(&1.0).is_eq());
+    assert!((s.lo() - 1e-16).abs() < 1e-31);
+    assert!((s.sub(Dd::from_f64(1.0)).to_f64() - 1e-16).abs() < 1e-31);
+
+    // quick_two_sum matches when |a| >= |b|.
+    let qs = Dd::quick_two_sum(1.0, 1e-16);
+    assert!(qs.hi().total_cmp(&s.hi()).is_eq());
+    assert!(qs.lo().total_cmp(&s.lo()).is_eq());
+
+    // Exact cancellation recovers the small tail term cleanly.
+    let big = Dd::from_f64(1e10).add(Dd::from_f64(1e-6));
+    assert!(
+        big.sub(Dd::from_f64(1e10))
+            .to_f64()
+            .total_cmp(&1e-6)
+            .is_eq()
+    );
+
+    // two_prod captures the exact rounding error of (1 + 2^-27)^2 = 1 + 2^-26 + 2^-54.
+    let x = 1.0 + mul_pow2(1.0, -27);
+    let p = Dd::two_prod(x, x);
+    let exact_tail = mul_pow2(1.0, -54);
+    assert!(p.lo().total_cmp(&exact_tail).is_eq());
+    assert!(p.to_f64().total_cmp(&(x * x)).is_eq());
+
+    // mul_f64 preserves low-order bits across scalar multiplication.
+    let m = Dd::two_sum(1.0, 1e-16).mul_f64(3.0);
+    assert!((m.sub(Dd::from_f64(3.0)).to_f64() - 3e-16).abs() < 1e-30);
+
+    // Non-finite inputs are flagged rather than turned into 0.0.
+    assert!(!Dd::two_sum(f64::INFINITY, 1.0).is_finite());
+    assert!(!Dd::two_sum(f64::NEG_INFINITY, 1.0).is_finite());
+    assert!(!Dd::two_prod(f64::MAX, 2.0).is_finite());
+    assert!(!Dd::from_f64(f64::NAN).is_finite());
+
+    // Signed zero, subnormals, and large finite values behave cleanly without Veltkamp overflow.
+    assert!(Dd::two_sum(-0.0, 0.0).is_zero());
+    assert!(Dd::from_f64(f64::MIN_POSITIVE * 0.5).to_f64().is_finite());
+    let big_sum = Dd::two_sum(1e200, 1e180);
+    assert!(big_sum.is_finite());
+    assert!(big_sum.sub(Dd::from_f64(1e200)).to_f64().is_finite());
+    let big_prod = Dd::two_prod(1e150, 1e150);
+    assert!(big_prod.is_finite());
+    assert!(big_prod.hi().total_cmp(&(1e150_f64 * 1e150_f64)).is_eq());
+    assert!(Dd::from_f64(1e200).mul_f64(1e100).is_finite());
+    assert!(Dd::from_f64(1e200).add(Dd::from_f64(-1e200)).is_zero());
+}
+
+fn build_hilbert_basis(n: usize, scale: i64) -> (Model, Partition) {
+    let mut builder = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Unbounded).expect("iv");
+    let vars: Vec<LpCol> = (0..n)
+        .map(|_| builder.add_var(iv, 1).expect("var"))
+        .collect();
+    for i in 0..n {
+        let mut entries = Vec::with_capacity(n);
+        let mut row_sum = 0_i64;
+        for (j, &var) in vars.iter().enumerate() {
+            let denom = i64::try_from(i + j + 1).expect("denom");
+            let coeff = scale / denom;
+            entries.push((var, coeff));
+            row_sum += coeff;
+        }
+        let _ = builder
+            .add_row_with_entries(
+                Interval::new(Endpoint::Finite(row_sum), Endpoint::Finite(row_sum)).expect("row"),
+                &entries,
+            )
+            .expect("add row");
+    }
+    let model = builder.build().expect("model");
+    let mut part = Partition::logical(n, n).expect("part");
+    for (i, &var) in vars.iter().enumerate() {
+        let pos = Position::new(u32::try_from(i).expect("u32"));
+        let _ = part
+            .swap(pos, structural_col(var), Status::AtLower)
+            .expect("swap");
+    }
+    (model, part)
+}
+
+fn hilbert_entry(scale: i64, row: usize, col: usize) -> f64 {
+    f64::from(i32::try_from(scale / i64::try_from(row + col + 1).expect("d")).expect("c"))
+}
+
+#[test]
+fn dd_refinement_improves_ill_conditioned_ftran_and_btran() {
+    use super::FactorPrecision;
+    use super::dd::Dd;
+
+    // Exact integer-scaled 8x8 Hilbert matrix: H_ij = lcm(1..=15) / (i + j + 1).
+    let n: usize = 8;
+    let scale: i64 = 360_360;
+    let (model, part) = build_hilbert_basis(n, scale);
+    let view = WorkingView::from_model(&model);
+    let scaling = Scaling::identity(n, n).expect("scaling");
+    let lp = ScaledLp::materialize(view, &scaling).expect("lp");
+    let policy = Policy::new();
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut lu_work = LuWork::new();
+    let mut scratch = SolveScratch::new();
+
+    // Right-hand side b = e_0 so ||B|| * ||x|| >> ||b||, making f64 LU residual >> 1e-14.
+    let n_u32 = u32::try_from(n).expect("n_u32");
+    let mut rhs_fwd = Scattered::<LpRow, f64>::new(n_u32);
+    let mut rhs_adj = Scattered::<Position, f64>::new(n_u32);
+    rhs_fwd.set(LpRow::new(0), 1.0).expect("set");
+    rhs_adj.set(Position::new(0), 1.0).expect("set");
+
+    let fwd_residual = |x: &Scattered<Position, f64>| -> f64 {
+        (0..n).fold(0.0_f64, |max_r, i| {
+            let r_i = rhs_fwd
+                .get(LpRow::new(u32::try_from(i).expect("r")))
+                .expect("rhs");
+            let acc = (0..n).fold(Dd::from_f64(r_i), |sum, j| {
+                let xj = x
+                    .get(Position::new(u32::try_from(j).expect("p")))
+                    .expect("x");
+                sum.sub(Dd::from_f64(xj).mul_f64(hilbert_entry(scale, i, j)))
+            });
+            f64_max(max_r, acc.to_f64().abs())
+        })
+    };
+    let adj_residual = |y: &Scattered<LpRow, f64>| -> f64 {
+        (0..n).fold(0.0_f64, |max_r, j| {
+            let r_j = rhs_adj
+                .get(Position::new(u32::try_from(j).expect("p")))
+                .expect("rhs");
+            let acc = (0..n).fold(Dd::from_f64(r_j), |sum, i| {
+                let yi = y.get(LpRow::new(u32::try_from(i).expect("r"))).expect("y");
+                sum.sub(Dd::from_f64(yi).mul_f64(hilbert_entry(scale, i, j)))
+            });
+            f64_max(max_r, acc.to_f64().abs())
+        })
+    };
+
+    let mut basis_f64 = Basis::from_partition(part, &policy);
+    basis_f64
+        .refactorize_with(&lp, &policy, &mut lu_work, &mut control)
+        .expect("fac64");
+    let mut x64 = Scattered::<Position, f64>::new(n_u32);
+    let mut y64 = Scattered::<LpRow, f64>::new(n_u32);
+    basis_f64
+        .ftran_with(&rhs_fwd, &mut x64, &policy, &mut scratch, &mut control)
+        .expect("f64");
+    basis_f64
+        .btran_with(&rhs_adj, &mut y64, &policy, &mut scratch, &mut control)
+        .expect("b64");
+    let (fwd_f64, adj_f64) = (fwd_residual(&x64), adj_residual(&y64));
+
+    // Switching an already-factored F64 basis to Dd clears the stale factor and keeps the partition.
+    let mut basis_dd = basis_f64;
+    basis_dd.set_precision(FactorPrecision::Dd);
+    assert_eq!(basis_dd.precision(), FactorPrecision::Dd);
+    assert!(!basis_dd.has_factor());
+    basis_dd
+        .refactorize_with(&lp, &policy, &mut lu_work, &mut control)
+        .expect("facdd");
+    let mut xdd = Scattered::<Position, f64>::new(n_u32);
+    let mut ydd = Scattered::<LpRow, f64>::new(n_u32);
+    basis_dd
+        .ftran_with(&rhs_fwd, &mut xdd, &policy, &mut scratch, &mut control)
+        .expect("fdd");
+    basis_dd
+        .btran_with(&rhs_adj, &mut ydd, &policy, &mut scratch, &mut control)
+        .expect("bdd");
+    let (fwd_dd, adj_dd) = (fwd_residual(&xdd), adj_residual(&ydd));
+
+    assert!(
+        fwd_dd < fwd_f64,
+        "Dd FTRAN ({fwd_dd:e}) >= F64 ({fwd_f64:e})"
+    );
+    assert!(
+        adj_dd < adj_f64,
+        "Dd BTRAN ({adj_dd:e}) >= F64 ({adj_f64:e})"
+    );
+    let mat_norm = (0..n).fold(0.0_f64, |m, i| {
+        f64_max(m, (0..n).map(|j| hilbert_entry(scale, i, j).abs()).sum())
+    });
+    let x_norm = (0..n).fold(0.0_f64, |m, j| {
+        f64_max(
+            m,
+            xdd.get(Position::new(u32::try_from(j).expect("p")))
+                .expect("x")
+                .abs(),
+        )
+    });
+    let y_norm = (0..n).fold(0.0_f64, |m, i| {
+        f64_max(
+            m,
+            ydd.get(LpRow::new(u32::try_from(i).expect("r")))
+                .expect("y")
+                .abs(),
+        )
+    });
+    assert!(fwd_dd < 1e-13 * f64_max(1.0, mat_norm * x_norm));
+    assert!(adj_dd < 1e-13 * f64_max(1.0, mat_norm * y_norm));
+
+    // Non-finite RHS is rejected cleanly without mutating into zeroed output.
+    let mut bad_rhs = Scattered::<LpRow, f64>::new(n_u32);
+    bad_rhs.set(LpRow::new(0), f64::INFINITY).expect("inf");
+    assert!(matches!(
+        basis_dd.ftran_with(&bad_rhs, &mut xdd, &policy, &mut scratch, &mut control),
+        Err(Error::NumericalFailure {
+            stage: Stage::Solve
+        })
+    ));
+
+    // Tiny RHS (norm << 1e-14) still scales its refinement target relative to rhs_norm.
+    let mut tiny_rhs = Scattered::<LpRow, f64>::new(n_u32);
+    tiny_rhs.set(LpRow::new(0), 1e-20).expect("tiny");
+    let mut x_tiny = Scattered::<Position, f64>::new(n_u32);
+    let ops_before = control.tallies().ops;
+    basis_dd
+        .ftran_with(&tiny_rhs, &mut x_tiny, &policy, &mut scratch, &mut control)
+        .expect("tiny ftran");
+    assert!(control.tallies().ops > ops_before);
+    let small_resid = (0..n).fold(0.0_f64, |max_r, i| {
+        let r_i = tiny_rhs
+            .get(LpRow::new(u32::try_from(i).expect("r")))
+            .expect("rhs");
+        let acc = (0..n).fold(Dd::from_f64(r_i), |sum, j| {
+            let xj = x_tiny
+                .get(Position::new(u32::try_from(j).expect("p")))
+                .expect("x");
+            sum.sub(Dd::from_f64(xj).mul_f64(hilbert_entry(scale, i, j)))
+        });
+        f64_max(max_r, acc.to_f64().abs())
+    });
+    let x_tiny_norm = (0..n).fold(0.0_f64, |m, j| {
+        f64_max(
+            m,
+            x_tiny
+                .get(Position::new(u32::try_from(j).expect("p")))
+                .expect("x")
+                .abs(),
+        )
+    });
+    assert!(x_tiny_norm > 0.0, "tiny RHS solution must not be dropped");
+    assert!(
+        small_resid < 1e-13 * mat_norm * x_tiny_norm,
+        "tiny residual too large: {small_resid:e} (mat={mat_norm:e}, x={x_tiny_norm:e})"
+    );
+}
+
+#[test]
+fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
+    use super::FactorPrecision;
+
+    // 4x4 Hilbert basis plus a slack column exchanged in via Forrest-Tomlin pivot_with.
+    let n: usize = 4;
+    let scale: i64 = 12;
+    let (model, part) = build_hilbert_basis(n, scale);
+    let view = WorkingView::from_model(&model);
+    let scaling = Scaling::identity(n, n).expect("scaling");
+    let lp = ScaledLp::materialize(view, &scaling).expect("lp");
+    let policy = Policy::new();
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut lu_work = LuWork::new();
+    let mut scratch = SolveScratch::new();
+    let n_u32 = u32::try_from(n).expect("n_u32");
+
+    let mut basis = Basis::from_partition(part, &policy);
+    basis.set_precision(FactorPrecision::Dd);
+    basis
+        .refactorize_with(&lp, &policy, &mut lu_work, &mut control)
+        .expect("fac");
+
+    // Snapshot / restore_snapshot preserves FactorPrecision::Dd.
+    let snap = basis.snapshot();
+    basis.restore_snapshot(&snap).expect("restore");
+    assert_eq!(basis.precision(), FactorPrecision::Dd);
+    assert!(!basis.has_factor());
+    basis
+        .refactorize_with(&lp, &policy, &mut lu_work, &mut control)
+        .expect("refac");
+
+    // Pivot a logical column into slot 0 -> exercises DdBasis::replace_col + FT eta update.
+    let leaving = Position::new(0);
+    let entering = logical_col(n, LpRow::new(0)).expect("log");
+    let outcome = basis
+        .pivot_with(
+            &lp,
+            PivotSpec {
+                leaving,
+                entering,
+                leaving_status: Status::AtLower,
+                residual: 0.0,
+            },
+            &policy,
+            &mut scratch,
+            &mut control,
+        )
+        .expect("pivot");
+    assert_eq!(outcome, PivotOutcome::Applied);
+    assert_eq!(basis.eta_count(), 1);
+
+    // Solving B x = A_{entering} = -e_0 under Dd with an active FT eta must return x = e_0.
+    let mut rhs = Scattered::<LpRow, f64>::new(n_u32);
+    rhs.set(LpRow::new(0), -1.0).expect("rhs");
+    let mut x = Scattered::<Position, f64>::new(n_u32);
+    let ops0 = control.tallies().ops;
+    basis
+        .ftran_with(&rhs, &mut x, &policy, &mut scratch, &mut control)
+        .expect("ftran eta");
+    // Early-exit Dd solve still charges the initial residual pass ops.
+    assert!(control.tallies().ops > ops0 + 1);
+    assert!((x.get(Position::new(0)).expect("x0") - 1.0).abs() < 1e-13);
+    for i in 1..n {
+        assert!(
+            x.get(Position::new(u32::try_from(i).expect("p")))
+                .expect("xi")
+                .abs()
+                < 1e-13
+        );
+    }
+
+    // BTRAN with Dd + FT eta solves B^T y = e_0; row 0 of B^T is column 0 of B = -e_0 -> y_0 = -1.
+    let mut brhs = Scattered::<Position, f64>::new(n_u32);
+    brhs.set(Position::new(0), 1.0).expect("brhs");
+    let mut y = Scattered::<LpRow, f64>::new(n_u32);
+    basis
+        .btran_with(&brhs, &mut y, &policy, &mut scratch, &mut control)
+        .expect("btran eta");
+    assert!((y.get(LpRow::new(0)).expect("y0") + 1.0).abs() < 1e-13);
+
+    // extract_tableau_row under Dd with active FT eta extracts nonbasic entries cleanly.
+    let mut tab = Scattered::<Col, f64>::new(u32::try_from(2 * n).expect("cols"));
+    basis
+        .extract_tableau_row(&lp, leaving, &policy, &mut tab, &mut scratch, &mut control)
+        .expect("tab");
+    assert!(tab.touched_count() > 0);
+
+    // refine_ftran preserves the best iterate when a correction fails or worsens the residual.
+    let mut bad_sol = Scattered::<Position, f64>::new(n_u32);
+    bad_sol.set(Position::new(0), f64::INFINITY).expect("inf");
+    let factor = basis.factor.as_ref().expect("factor");
+    assert!(matches!(
+        super::dd_refine::refine_ftran(
+            factor,
+            &rhs,
+            &mut bad_sol,
+            policy.zero_tol(),
+            &mut scratch,
+            &mut control,
+        ),
+        Err(Error::NumericalFailure {
+            stage: Stage::Solve
+        })
+    ));
+
+    // A nearly exact non-finite RHS returns NumericalFailure rather than silent Ok(()).
+    let mut bad_rhs = Scattered::<LpRow, f64>::new(n_u32);
+    bad_rhs.set(LpRow::new(0), f64::NAN).expect("nan");
+    assert!(matches!(
+        super::dd_refine::refine_ftran(
+            factor,
+            &bad_rhs,
+            &mut x,
+            policy.zero_tol(),
+            &mut scratch,
+            &mut control,
+        ),
+        Err(Error::NumericalFailure {
+            stage: Stage::Solve
+        })
+    ));
+
+    // Worsening/stalled refinement on a zero-factor singular-like correction preserves exact sol.
+    let mut exact_sol = Scattered::<Position, f64>::new(n_u32);
+    exact_sol.set(Position::new(0), 1.0).expect("x0");
+    // Corrupt dd_basis column 0 with a huge unrelated multiplier so the LU correction worsens
+    // B * x - rhs; refine_ftran must reject the worsening candidate and leave exact_sol unchanged.
+    let mut corrupted = factor.clone();
+    let mut corrupt_col = Scattered::<LpRow, f64>::new(n_u32);
+    corrupt_col.set(LpRow::new(0), 100.0).expect("bad");
+    corrupt_col.set(LpRow::new(1), 100.0).expect("bad");
+    corrupted
+        .dd_basis
+        .as_mut()
+        .expect("dd")
+        .replace_col(Position::new(0), &corrupt_col)
+        .expect("replace");
+    super::dd_refine::refine_ftran(
+        &corrupted,
+        &rhs,
+        &mut exact_sol,
+        policy.zero_tol(),
+        &mut scratch,
+        &mut control,
+    )
+    .expect("rollback");
+    assert!(
+        (exact_sol.get(Position::new(0)).expect("x0") - 1.0).abs() < 1e-15,
+        "worsening correction must preserve original iterate"
+    );
+    assert_eq!(exact_sol.touched_count(), 1);
+}

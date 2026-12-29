@@ -6,6 +6,7 @@ use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::sparse::Lines;
 use milp_core::util::u32_to_usize;
 
+use super::dd_refine::DdBasis;
 use super::dense::{DenseLimits, DenseSink, DenseTrailingLu};
 use super::eta::EtaArena;
 use super::lu_active::{Active, LoadScratch, SchurLimits};
@@ -101,6 +102,7 @@ pub(super) struct Factorization {
     pub(super) initial_max_pivot: f64,
     pub(super) max_pivot_entry: f64,
     pub(super) active_markowitz_tol: f64,
+    pub(super) dd_basis: Option<DdBasis>,
 }
 
 impl Factorization {
@@ -173,6 +175,10 @@ impl LuWork {
 
     pub(super) fn build_buffers_mut(&mut self) -> (&mut RawLines<LpRow>, &mut Vec<(LpRow, f64)>) {
         (&mut self.basis_cols, &mut self.build_buf)
+    }
+
+    pub(super) const fn basis_cols(&self) -> &RawLines<LpRow> {
+        &self.basis_cols
     }
 
     pub(super) fn basis_nnz(&self) -> usize {
@@ -375,6 +381,7 @@ fn factorize_single_tier(
         initial_max_pivot: work.active.growth.max_seen,
         max_pivot_entry: work.active.growth.max_seen,
         active_markowitz_tol: markowitz_tol,
+        dd_basis: None,
     };
     Ok(TierOutcome::Factored {
         spread,

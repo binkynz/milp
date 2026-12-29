@@ -747,3 +747,268 @@ fn three_worker_concurrent_race_includes_barrier_and_is_deterministic() {
     assert_eq!(t1, t2);
     assert!(matches!(r1, LpOutcome::Optimal(_)));
 }
+
+#[test]
+fn recovery_ladders_include_dd_and_preserve_policy() {
+    for trigger in [
+        RecoveryTrigger::OptimalCertFailed,
+        RecoveryTrigger::Breakdown(Stage::Solve),
+    ] {
+        let ladder = trigger.ladder();
+        let dd_idx = ladder
+            .iter()
+            .position(|&r| r == RecoveryRung::EscalatePrecisionDd)
+            .expect("EscalatePrecisionDd rung present");
+        let polish_idx = ladder
+            .iter()
+            .position(|&r| r == RecoveryRung::UnscaledWarmPolish)
+            .expect("UnscaledWarmPolish rung present");
+        assert_eq!(
+            dd_idx + 1,
+            polish_idx,
+            "EscalatePrecisionDd must precede UnscaledWarmPolish in {trigger:?}"
+        );
+    }
+
+    // Exercising recovery preserves active policy and switches warm basis to Dd only after
+    // prior rungs fail; on a solvable model, Dd solve keeps precision cleanly.
+    let model = small_lp();
+    let view = WorkingView::from_model(&model);
+    let scaling = crate::lp::Scaling::identity(model.var_count(), model.row_count()).expect("sc");
+    let lp = crate::lp::ScaledLp::materialize(view, &scaling).expect("lp");
+    let policy = Policy::new();
+    let mut state = crate::simplex::EngineState::logical(view, &policy).expect("state");
+    let col_u32 = u32::try_from(model.col_count()).expect("col");
+    let mut dw = crate::simplex::EdgeWeightEngine::new(
+        policy.pricing(),
+        model.row_count(),
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("dw");
+    let mut pw = crate::simplex::EdgeWeightEngine::new(
+        policy.pricing(),
+        model.col_count(),
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("pw");
+    let mut ws = crate::simplex::SimplexWorkspace::new();
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let ctx = crate::simplex::SolveContext::new(&lp, view, &policy);
+    let mut warm = super::recovery::WarmState {
+        state: &mut state,
+        dual_weights: &mut dw,
+        primal_weights: &mut pw,
+    };
+    let out = super::recovery::recover_warm(
+        ctx,
+        &scaling,
+        super::recovery::RecoveryStart {
+            engine: SimplexEngine::Dual,
+            trigger: RecoveryTrigger::OptimalCertFailed,
+        },
+        &mut warm,
+        &mut ws,
+        &mut ctrl,
+    )
+    .expect("recover");
+    assert!(matches!(out, LpOutcome::Optimal(_)));
+    assert_eq!(state.basis.precision(), crate::basis::FactorPrecision::F64);
+}
+
+#[test]
+fn recovery_dd_retention_across_rungs_and_cold_reset() {
+    use crate::basis::FactorPrecision;
+
+    let model = small_lp();
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new();
+    let col_u32 = u32::try_from(model.col_count()).expect("col");
+
+    // Helper building fresh WarmState + Scaling for either identity (limit 0) or equilibrated.
+    let make_warm = |scaling: &crate::lp::Scaling, prec: FactorPrecision| {
+        let mut state = crate::simplex::EngineState::logical(view, &policy).expect("state");
+        state.basis.set_precision(prec);
+        let dw = crate::simplex::EdgeWeightEngine::new(
+            policy.pricing(),
+            model.row_count(),
+            col_u32,
+            policy.min_edge_weight(),
+        )
+        .expect("dw");
+        let pw = crate::simplex::EdgeWeightEngine::new(
+            policy.pricing(),
+            model.col_count(),
+            col_u32,
+            policy.min_edge_weight(),
+        )
+        .expect("pw");
+        let lp = crate::lp::ScaledLp::materialize(view, scaling).expect("lp");
+        (lp, state, dw, pw)
+    };
+
+    // 1. EscalateMarkowitz propagates updated markowitz_tol and preserves FactorPrecision::Dd.
+    let id_scaling =
+        crate::lp::Scaling::identity(model.var_count(), model.row_count()).expect("id");
+    let (id_lp, mut state, mut dw, mut pw) = make_warm(&id_scaling, FactorPrecision::Dd);
+    let escalated_pol = policy.with_markowitz_tol(0.5).expect("mtol");
+    let mut ws = crate::simplex::SimplexWorkspace::new();
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    {
+        let mut warm = super::recovery::WarmState {
+            state: &mut state,
+            dual_weights: &mut dw,
+            primal_weights: &mut pw,
+        };
+        let ctx = crate::simplex::SolveContext::new(&id_lp, view, &escalated_pol);
+        let res = super::recovery::run_escalated_markowitz(
+            ctx,
+            &id_scaling,
+            SimplexEngine::Dual,
+            &mut warm,
+            &mut ws,
+            &mut ctrl,
+        )
+        .expect("markowitz");
+        assert!(matches!(
+            res,
+            super::certify::CertResolution::Done(LpOutcome::Optimal(_))
+        ));
+    }
+    assert_eq!(state.basis.precision(), FactorPrecision::Dd);
+    assert!(
+        state
+            .basis
+            .factor_markowitz_tol()
+            .expect("mtol")
+            .total_cmp(&0.5)
+            .is_ge()
+    );
+
+    // 2. snapshot / restore_snapshot retains FactorPrecision::Dd.
+    let snap = state.basis.snapshot();
+    state.basis.restore_snapshot(&snap).expect("restore");
+    assert_eq!(state.basis.precision(), FactorPrecision::Dd);
+
+    // 3. UnscaledWarmPolish preserves FactorPrecision::Dd for both identity and scaled runs.
+    let tight_pol = escalated_pol.with_dual_tol(1e-12).expect("dtol");
+    {
+        let mut warm = super::recovery::WarmState {
+            state: &mut state,
+            dual_weights: &mut dw,
+            primal_weights: &mut pw,
+        };
+        let ctx = crate::simplex::SolveContext::new(&id_lp, view, &tight_pol);
+        let res = super::recovery::run_unscaled_polish(
+            ctx,
+            &id_scaling,
+            SimplexEngine::Dual,
+            &mut warm,
+            &mut ws,
+            &mut ctrl,
+        )
+        .expect("polish id");
+        assert!(matches!(
+            res,
+            super::certify::CertResolution::Done(LpOutcome::Optimal(_))
+        ));
+    }
+    assert_eq!(state.basis.precision(), FactorPrecision::Dd);
+
+    // 4. ColdAlternateSimplex intentionally restarts from a fresh F64 logical basis.
+    {
+        let mut warm = super::recovery::WarmState {
+            state: &mut state,
+            dual_weights: &mut dw,
+            primal_weights: &mut pw,
+        };
+        let ctx = crate::simplex::SolveContext::new(&id_lp, view, &policy);
+        let res = super::recovery::run_cold_alternate(
+            ctx,
+            &id_scaling,
+            SimplexEngine::Primal,
+            &mut warm,
+            &mut ws,
+            &mut ctrl,
+        )
+        .expect("cold");
+        assert!(matches!(
+            res,
+            super::certify::CertResolution::Done(LpOutcome::Optimal(_))
+        ));
+    }
+    assert_eq!(state.basis.precision(), FactorPrecision::F64);
+}
+
+#[test]
+fn recovery_scaled_unscaled_polish_retains_dd() {
+    use crate::basis::FactorPrecision;
+
+    // Scaled LP model where scaling.limit() > 0 exercises the restore_snapshot + refactorize path.
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), None), -1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4096)), &[(x, 2048), (y, 1024)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4096)), &[(x, 1024), (y, 2048)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new();
+    let tight_pol = policy
+        .with_markowitz_tol(0.5)
+        .expect("mtol")
+        .with_dual_tol(1e-12)
+        .expect("dtol");
+    let eq_scaling = crate::lp::Scaling::equilibrate(view, 16, 4).expect("eq");
+    assert!(eq_scaling.limit() > 0);
+    let lp = crate::lp::ScaledLp::materialize(view, &eq_scaling).expect("lp");
+    let mut state = crate::simplex::EngineState::logical(view, &policy).expect("state");
+    state.basis.set_precision(FactorPrecision::Dd);
+    let col_u32 = u32::try_from(model.col_count()).expect("col");
+    let mut dw = crate::simplex::EdgeWeightEngine::new(
+        policy.pricing(),
+        model.row_count(),
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("dw");
+    let mut pw = crate::simplex::EdgeWeightEngine::new(
+        policy.pricing(),
+        model.col_count(),
+        col_u32,
+        policy.min_edge_weight(),
+    )
+    .expect("pw");
+    let mut ws = crate::simplex::SimplexWorkspace::new();
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    {
+        let mut warm = super::recovery::WarmState {
+            state: &mut state,
+            dual_weights: &mut dw,
+            primal_weights: &mut pw,
+        };
+        let ctx = crate::simplex::SolveContext::new(&lp, view, &tight_pol);
+        let res = super::recovery::run_unscaled_polish(
+            ctx,
+            &eq_scaling,
+            SimplexEngine::Primal,
+            &mut warm,
+            &mut ws,
+            &mut ctrl,
+        )
+        .expect("polish scaled");
+        assert!(matches!(
+            res,
+            super::certify::CertResolution::Done(LpOutcome::Optimal(_))
+        ));
+    }
+    assert_eq!(state.basis.precision(), FactorPrecision::Dd);
+    assert!(state.basis.has_factor());
+}

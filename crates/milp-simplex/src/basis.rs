@@ -4,6 +4,8 @@
 mod api;
 mod crash;
 mod crash_classify;
+mod dd;
+mod dd_refine;
 mod degree;
 mod dense;
 mod eta;
@@ -267,6 +269,9 @@ impl Basis {
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
         self::solve::ftran_sparse(factor, rhs, out, policy.zero_tol(), scratch)?;
+        if self.precision == FactorPrecision::Dd {
+            self::dd_refine::refine_ftran(factor, rhs, out, policy.zero_tol(), scratch, control)?;
+        }
         Self::charge_solve(control, out.touched_count())
     }
 
@@ -284,6 +289,9 @@ impl Basis {
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
         self::solve::btran_sparse(factor, rhs, out, policy.zero_tol(), scratch)?;
+        if self.precision == FactorPrecision::Dd {
+            self::dd_refine::refine_btran(factor, rhs, out, policy.zero_tol(), scratch, control)?;
+        }
         Self::charge_solve(control, out.touched_count())
     }
 
@@ -310,9 +318,11 @@ impl Basis {
             lp,
             &self.partition,
             pos,
+            self.precision,
             policy.zero_tol(),
             out,
             scratch,
+            control,
         )?;
         Self::charge_solve(control, out.touched_count())
     }
@@ -346,8 +356,19 @@ impl Basis {
             )
         });
         let spike_nnz = spike.touched_count();
+        let dd_res = if update_res.is_ok()
+            && let Some(dd_basis) = self.factor.as_mut().and_then(|f| f.dd_basis.as_mut())
+        {
+            dd_basis.replace_col(spec.leaving, &spike)
+        } else {
+            Ok(())
+        };
         spike.clear();
         scratch.marks_row = spike;
+        if let Err(err) = dd_res {
+            self.clear_factor(RefactorReason::BasisReset);
+            return Err(err);
+        }
 
         match update_res {
             Ok(()) => {
@@ -400,42 +421,6 @@ impl Basis {
         self.refactorize_with(lp, policy, lu_work, control)
     }
 
-    /// Returns `true` when `pos` was flagged singular or repaired on the latest refactor.
-    #[must_use]
-    pub fn is_singular_slot(&self, pos: Position) -> bool {
-        self.singular_slots.contains(pos)
-    }
-    /// Returns `true` when a full refactorization is recommended or required.
-    #[must_use]
-    pub const fn need_refactor(&self) -> bool {
-        self.need_refactor.is_some()
-    }
-    /// Active [`RefactorReason`], if any.
-    #[must_use]
-    pub const fn refactor_reason(&self) -> Option<RefactorReason> {
-        self.need_refactor
-    }
-    /// Number of Forrest-Tomlin row etas applied since the last refactorization.
-    #[must_use]
-    pub fn eta_count(&self) -> usize {
-        self.factor.as_ref().map_or(0, Factorization::eta_count)
-    }
-    /// Combined nonzero count of `L` and `U` core factors (excluding row etas).
-    #[must_use]
-    pub fn lu_nnz(&self) -> usize {
-        self.factor.as_ref().map_or(0, Factorization::lu_nnz)
-    }
-    /// Active Markowitz threshold used by the current factorization, if loaded.
-    #[must_use]
-    pub fn factor_markowitz_tol(&self) -> Option<f64> {
-        self.factor.as_ref().map(|f| f.active_markowitz_tol)
-    }
-    /// Configured factorization precision tier.
-    #[must_use]
-    pub const fn precision(&self) -> FactorPrecision {
-        self.precision
-    }
-
     fn run_factor_attempt(
         &self,
         lp: &ScaledLp,
@@ -452,7 +437,15 @@ impl Basis {
         if !control.charge_ops(CounterFamily::Factorisation, ops) {
             return Err(Error::LimitReached);
         }
-        factorize_basis(dim, policy, policy.markowitz_tol(), lu_work)
+        let mut res = factorize_basis(dim, policy, policy.markowitz_tol(), lu_work)?;
+        if self.precision == FactorPrecision::Dd
+            && let FactorResult::Factored(factor) = &mut res
+        {
+            factor.dd_basis = Some(self::dd_refine::DdBasis::from_raw_lines(
+                lu_work.basis_cols(),
+            )?);
+        }
+        Ok(res)
     }
 
     fn clear_factor(&mut self, reason: RefactorReason) {

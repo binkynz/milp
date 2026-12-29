@@ -3,6 +3,7 @@
 use milp_core::index::BitSet;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
+use super::Basis;
 use super::lu::{Factorization, SingularInfo};
 use super::lu_build::RawLines;
 use super::partition::{Partition, Status};
@@ -16,6 +17,8 @@ pub enum FactorPrecision {
     /// Standard IEEE-754 double-precision LU factorization.
     #[default]
     F64,
+    /// Double-precision LU factorization paired with portable double-double iterative refinement.
+    Dd,
 }
 
 /// Disposition of structural columns ejected during [`super::Basis::refactorize_or_repair`].
@@ -84,6 +87,61 @@ impl RepairReport {
     #[must_use]
     pub fn is_intact(&self) -> bool {
         self.repaired_slots.is_empty()
+    }
+}
+
+impl Basis {
+    /// Returns `true` when `pos` was flagged singular or repaired on the latest refactor.
+    #[must_use]
+    pub fn is_singular_slot(&self, pos: Position) -> bool {
+        self.singular_slots.contains(pos)
+    }
+
+    /// Returns `true` when a full refactorization is recommended or required.
+    #[must_use]
+    pub const fn need_refactor(&self) -> bool {
+        self.need_refactor.is_some()
+    }
+
+    /// Active [`RefactorReason`], if any.
+    #[must_use]
+    pub const fn refactor_reason(&self) -> Option<RefactorReason> {
+        self.need_refactor
+    }
+
+    /// Number of Forrest-Tomlin row etas applied since the last refactorization.
+    #[must_use]
+    pub fn eta_count(&self) -> usize {
+        self.factor.as_ref().map_or(0, Factorization::eta_count)
+    }
+
+    /// Combined nonzero count of `L` and `U` core factors (excluding row etas).
+    #[must_use]
+    pub fn lu_nnz(&self) -> usize {
+        self.factor.as_ref().map_or(0, Factorization::lu_nnz)
+    }
+
+    /// Active Markowitz threshold used by the current factorization, if loaded.
+    #[must_use]
+    pub fn factor_markowitz_tol(&self) -> Option<f64> {
+        self.factor.as_ref().map(|f| f.active_markowitz_tol)
+    }
+
+    /// Configured factorization precision tier.
+    #[must_use]
+    pub const fn precision(&self) -> FactorPrecision {
+        self.precision
+    }
+
+    /// Configures the factorization precision tier. Switching to [`FactorPrecision::Dd`] clears
+    /// any cached factor that lacks a basis-column snapshot while preserving the active partition.
+    pub fn set_precision(&mut self, precision: FactorPrecision) {
+        self.precision = precision;
+        if precision == FactorPrecision::Dd
+            && self.factor.as_ref().is_some_and(|f| f.dd_basis.is_none())
+        {
+            self.clear_factor(RefactorReason::BasisReset);
+        }
     }
 }
 
