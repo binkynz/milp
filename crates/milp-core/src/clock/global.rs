@@ -1,283 +1,487 @@
-//! Deterministic RNG, per-worker delta reports, and coordinator global clock aggregation.
+//! Worker-local [`DetClock`], cooperative [`CancelToken`], per-worker [`ClockDelta`], and
+//! coordinator [`GlobalClock`] aggregation.
 
-use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::clock;
+use super::{
+    BudgetCap, BudgetGuard, ClockStack, ClockView, CounterFamily, DummyGuard, FamilyWeights, Ops,
+    StopCap, StopGuard, UnweightedStats, Work, WorkMark,
+};
+use crate::coord::WorkerId;
 
-/// Deterministic `SplitMix64` pseudo-random generator keyed by `(seed, level, restart, worker)`.
-///
-/// Independent of thread scheduling and wall-clock time; identical coordinates always emit the
-/// exact same stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeterministicRng {
-    state: u64,
+/// Reason a cooperative stop check halted execution.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StopReason {
+    /// An external or cooperative [`CancelToken`] signaled cancellation.
+    Cancelled,
+    /// Cumulative deterministic [`Work`] reached its configured limit.
+    WorkLimit,
 }
 
-impl DeterministicRng {
-    const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Outcome of polling a [`GlobalClock`] barrier check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckOutcome {
+    /// Execution may continue.
+    Continue,
+    /// Execution should stop cooperatively for the reported reason.
+    Stop(StopReason),
+}
 
-    /// Creates a deterministic stream seeded from `(seed, level, restart, worker)`.
-    pub const fn new(
-        seed: u64,
-        level: u32,
-        restart: u32,
-        worker: clock::WorkerId,
-    ) -> DeterministicRng {
-        let mut s = seed ^ DeterministicRng::GAMMA;
-        s = DeterministicRng::mix(s.wrapping_add(u64::from_le_bytes([
-            (level & 0xFF) as u8,
-            ((level >> 8) & 0xFF) as u8,
-            ((level >> 16) & 0xFF) as u8,
-            ((level >> 24) & 0xFF) as u8,
-            (restart & 0xFF) as u8,
-            ((restart >> 8) & 0xFF) as u8,
-            ((restart >> 16) & 0xFF) as u8,
-            ((restart >> 24) & 0xFF) as u8,
-        ])));
-        s = DeterministicRng::mix(s ^ ((worker.get() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)));
-        s = DeterministicRng::mix(s.wrapping_add(DeterministicRng::GAMMA));
+type CancelHook = Arc<dyn Fn() -> bool + Send + Sync>;
 
-        DeterministicRng { state: s }
-    }
+struct CancelInner {
+    flag: AtomicBool,
+    hook: Option<CancelHook>,
+}
 
-    /// Advances the generator and returns the next 64-bit output.
-    pub const fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(DeterministicRng::GAMMA);
-        DeterministicRng::mix(self.state)
-    }
+/// Cooperative cancellation token supporting both an atomic flag and an optional
+/// polling callback (enabling deadline checks on single-threaded WebAssembly targets).
+#[derive(Clone)]
+pub struct CancelToken {
+    inner: Arc<CancelInner>,
+}
 
-    /// Advances the generator and returns the upper 32 bits.
-    pub fn next_u32(&mut self) -> u32 {
-        u32::try_from(self.next_u64() >> 32).unwrap_or(0)
-    }
-
-    /// Returns a uniform integer in `0..upper` (`0` when `upper <= 1`).
-    pub fn next_bounded(&mut self, upper: u64) -> u64 {
-        if upper <= 1 {
-            return 0;
+impl CancelToken {
+    /// Creates an uncancelled token backed solely by an [`AtomicBool`].
+    #[must_use]
+    pub fn new() -> CancelToken {
+        CancelToken {
+            inner: Arc::new(CancelInner {
+                flag: AtomicBool::new(false),
+                hook: None,
+            }),
         }
-        self.next_u64() % upper
     }
 
-    /// Returns a uniform deterministic float in `[0.0, 1.0)`.
-    pub fn next_f64(&mut self) -> f64 {
-        let top_53 = self.next_u64() >> 11;
-        f64::from_bits(0x3FF0_0000_0000_0000 | top_53) - 1.0
+    /// Creates a token that also polls `hook` whenever [`CancelToken::is_cancelled`] is checked.
+    #[must_use]
+    pub fn with_hook(hook: impl Fn() -> bool + Send + Sync + 'static) -> CancelToken {
+        CancelToken {
+            inner: Arc::new(CancelInner {
+                flag: AtomicBool::new(false),
+                hook: Some(Arc::new(hook)),
+            }),
+        }
     }
 
-    const fn mix(mut z: u64) -> u64 {
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+    /// Latches the atomic cancellation flag.
+    pub fn cancel(&self) {
+        self.inner.flag.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if the atomic flag is set or the optional poll hook returns `true`.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.flag.load(Ordering::Acquire)
+            || self.inner.hook.as_ref().is_some_and(|hook| hook())
+    }
+
+    /// Returns `true` if a cooperative poll hook is attached.
+    #[must_use]
+    pub fn has_hook(&self) -> bool {
+        self.inner.hook.is_some()
     }
 }
 
-/// Epoch-level work delta emitted by one worker for deterministic merging into [`GlobalClock`].
+impl Default for CancelToken {
+    fn default() -> CancelToken {
+        CancelToken::new()
+    }
+}
+
+impl fmt::Debug for CancelToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CancelToken")
+            .field("flag", &self.inner.flag.load(Ordering::Acquire))
+            .field("has_hook", &self.inner.hook.is_some())
+            .finish()
+    }
+}
+
+/// Worker-local deterministic clock pairing a sans-IO [`ClockStack`] with pricing
+/// weights and an optional cooperative [`CancelToken`].
+#[derive(Clone, Debug)]
+pub struct DetClock {
+    worker: WorkerId,
+    weights: FamilyWeights,
+    stack: ClockStack,
+    cancel: Option<CancelToken>,
+}
+
+impl DetClock {
+    /// Creates a worker-local clock at [`WorkMark::ZERO`] without a cancel token.
+    #[must_use]
+    pub fn new(worker: WorkerId, weights: FamilyWeights) -> DetClock {
+        DetClock {
+            worker,
+            weights,
+            stack: ClockStack::new(),
+            cancel: None,
+        }
+    }
+
+    /// Creates a worker-local clock bound to a cooperative [`CancelToken`].
+    #[must_use]
+    pub fn with_cancel(worker: WorkerId, weights: FamilyWeights, cancel: CancelToken) -> DetClock {
+        DetClock {
+            worker,
+            weights,
+            stack: ClockStack::new(),
+            cancel: Some(cancel),
+        }
+    }
+
+    /// Returns the owning logical worker identifier.
+    #[must_use]
+    pub const fn worker(&self) -> WorkerId {
+        self.worker
+    }
+
+    /// Returns the family pricing weights.
+    #[must_use]
+    pub const fn weights(&self) -> FamilyWeights {
+        self.weights
+    }
+
+    /// Returns the current monotonic [`WorkMark`] on the active lane.
+    #[must_use]
+    pub fn now(&self) -> WorkMark {
+        self.stack.now()
+    }
+
+    /// Returns a read-only [`ClockView`] of committed progress.
+    #[must_use]
+    pub fn view(&self) -> ClockView<'_> {
+        self.stack.view()
+    }
+
+    /// Returns a shared reference to the underlying sans-IO [`ClockStack`].
+    #[must_use]
+    pub fn stack(&self) -> &ClockStack {
+        &self.stack
+    }
+
+    /// Records `ops` in `family` and charges the priced [`Work`].
+    pub fn record(&mut self, family: CounterFamily, ops: Ops) -> Work {
+        self.stack.record(self.weights, family, ops)
+    }
+
+    /// Saturatingly charges `delta` work directly to the active lane.
+    pub fn charge(&mut self, delta: Work) {
+        self.stack.charge(delta);
+    }
+
+    /// Opens an RAII planning [`BudgetGuard`].
+    pub fn push_budget(&mut self, cap: BudgetCap) -> BudgetGuard<'_> {
+        self.stack.push_budget(cap)
+    }
+
+    /// Opens an RAII planning [`BudgetGuard`] paired with an outer [`StopCap`].
+    pub fn push_budget_with_stop(&mut self, budget: BudgetCap, stop: StopCap) -> BudgetGuard<'_> {
+        self.stack.push_budget_with_stop(budget, stop)
+    }
+
+    /// Opens an RAII hard [`StopGuard`].
+    pub fn push_stop(&mut self, cap: StopCap) -> StopGuard<'_> {
+        self.stack.push_stop(cap)
+    }
+
+    /// Enters an isolated RAII [`DummyGuard`].
+    pub fn enter_dummy(&mut self) -> DummyGuard<'_> {
+        self.stack.enter_dummy()
+    }
+
+    /// Returns `true` if the active frame deadline has expired.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        self.stack.is_expired()
+    }
+
+    /// Returns `true` if the attached [`CancelToken`] is cancelled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Returns the cooperative [`CancelToken`] attached to this clock, if any.
+    #[must_use]
+    pub fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel.as_ref()
+    }
+
+    /// Absorbs a [`ClockDelta`] directly onto the active lane, preserving per-family stats.
+    pub fn absorb_delta(&mut self, delta: ClockDelta) {
+        self.stack.absorb_delta(delta);
+    }
+
+    /// Runs `f` under a scoped planning [`BudgetCap`] frame.
+    pub fn with_budget<R>(&mut self, cap: BudgetCap, f: impl FnOnce(&mut Self) -> R) -> R {
+        let depth = self.stack.push_frame(Some(cap), None);
+        let out = f(self);
+        self.stack.pop_to(depth);
+        out
+    }
+
+    /// Runs `f` under a scoped hard [`StopCap`] frame.
+    pub fn with_stop<R>(&mut self, cap: StopCap, f: impl FnOnce(&mut Self) -> R) -> R {
+        let depth = self.stack.push_frame(None, Some(cap));
+        let out = f(self);
+        self.stack.pop_to(depth);
+        out
+    }
+
+    /// Runs `f` inside an isolated throwaway dummy lane.
+    pub fn with_dummy<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut stack = std::mem::take(&mut self.stack);
+        let out = stack.with_dummy(|s| {
+            self.stack = std::mem::take(s);
+            let res = f(self);
+            *s = std::mem::take(&mut self.stack);
+            res
+        });
+        self.stack = stack;
+        out
+    }
+
+    /// Runs `f` inside an isolated dummy lane and returns its accumulated [`ClockDelta`].
+    pub fn with_dummy_tracked<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, ClockDelta) {
+        let worker = self.worker;
+        let mut stack = std::mem::take(&mut self.stack);
+        let (out, delta) = stack.with_dummy_tracked(worker, |s| {
+            self.stack = std::mem::take(s);
+            let res = f(self);
+            *s = std::mem::take(&mut self.stack);
+            res
+        });
+        self.stack = stack;
+        (out, delta)
+    }
+
+    pub(super) fn push_budget_raw(&mut self, cap: BudgetCap) -> usize {
+        self.stack.push_frame(Some(cap), None)
+    }
+
+    pub(super) fn pop_frame_raw(&mut self, depth: usize) {
+        self.stack.pop_to(depth);
+    }
+
+    /// Returns `true` if the active frame deadline has expired or cancellation was signaled.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.is_expired() || self.is_cancelled()
+    }
+
+    /// Drains pending work into a [`ClockDelta`] for merging into [`GlobalClock`].
+    pub fn take_delta(&mut self) -> ClockDelta {
+        self.stack.take_delta(self.worker)
+    }
+}
+
+/// Epoch-level work delta emitted by one worker for canonical [`WorkerId`]-ordered merging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClockDelta {
-    worker: clock::WorkerId,
-    stats: clock::UnweightedStats,
-    sub_ticks: u64,
+    worker: WorkerId,
+    stats: UnweightedStats,
+    work: Work,
 }
 
 impl ClockDelta {
-    /// Creates a clock delta for `worker` carrying incremental `stats` and `sub_ticks`.
-    pub const fn new(
-        worker: clock::WorkerId,
-        stats: clock::UnweightedStats,
-        sub_ticks: u64,
-    ) -> ClockDelta {
+    /// Creates a clock delta for `worker`.
+    #[must_use]
+    pub const fn new(worker: WorkerId, stats: UnweightedStats, work: Work) -> ClockDelta {
         ClockDelta {
             worker,
             stats,
-            sub_ticks,
+            work,
         }
     }
 
     /// Creates a zero-work clock delta for `worker`.
-    pub const fn zero(worker: clock::WorkerId) -> ClockDelta {
+    #[must_use]
+    pub const fn zero(worker: WorkerId) -> ClockDelta {
         ClockDelta {
             worker,
-            stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
-            sub_ticks: 0,
+            stats: UnweightedStats::ZERO,
+            work: Work::ZERO,
         }
     }
 
     /// Returns the worker that produced this delta.
-    pub const fn worker(&self) -> clock::WorkerId {
+    #[must_use]
+    pub const fn worker(&self) -> WorkerId {
         self.worker
     }
 
     /// Returns the incremental unweighted operation counts.
-    pub const fn stats(&self) -> &clock::UnweightedStats {
+    #[must_use]
+    pub const fn stats(&self) -> &UnweightedStats {
         &self.stats
     }
 
-    /// Returns the incremental priced deterministic sub-ticks (`2^20` sub-ticks per unit work).
-    pub const fn sub_ticks(&self) -> u64 {
-        self.sub_ticks
+    /// Returns the incremental priced deterministic [`Work`].
+    #[must_use]
+    pub const fn work(&self) -> Work {
+        self.work
     }
 }
 
-/// Coordinator-owned deterministic clock aggregating worker [`ClockDelta`]s at epoch barriers and
-/// preserving historical work across restarts and lexicographic levels.
+/// Per-worker cumulative work and unweighted operation tally.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Tally {
+    work: Work,
+    stats: UnweightedStats,
+}
+
+/// Coordinator-owned deterministic clock aggregating worker [`ClockDelta`]s at epoch
+/// barriers in canonical [`WorkerId`] order.
 #[derive(Clone, Debug)]
 pub struct GlobalClock {
-    weights: clock::FamilyWeights,
-    worker_sub_ticks: BTreeMap<clock::WorkerId, u64>,
-    worker_stats: BTreeMap<clock::WorkerId, clock::UnweightedStats>,
-    level_sub_ticks: u64,
-    level_stats: clock::UnweightedStats,
-    historical_sub_ticks: u64,
-    historical_stats: clock::UnweightedStats,
+    weights: FamilyWeights,
+    workers: Vec<Tally>,
+    level_work: Work,
+    level_stats: UnweightedStats,
+    historical_work: Work,
+    historical_stats: UnweightedStats,
     epoch: u64,
 }
 
 impl GlobalClock {
     /// Creates an empty global clock priced by `weights`.
-    pub fn new(weights: clock::FamilyWeights) -> GlobalClock {
+    #[must_use]
+    pub fn new(weights: FamilyWeights) -> GlobalClock {
         GlobalClock {
             weights,
-            worker_sub_ticks: BTreeMap::new(),
-            worker_stats: BTreeMap::new(),
-            level_sub_ticks: 0,
-            level_stats: clock::UnweightedStats::default(),
-            historical_sub_ticks: 0,
-            historical_stats: clock::UnweightedStats::default(),
+            workers: Vec::new(),
+            level_work: Work::ZERO,
+            level_stats: UnweightedStats::ZERO,
+            historical_work: Work::ZERO,
+            historical_stats: UnweightedStats::ZERO,
             epoch: 0,
         }
     }
 
-    /// Creates a global clock seeded with historical work carried over from earlier passes or
-    /// levels.
+    /// Creates a global clock seeded with historical work carried over from earlier phases.
+    #[must_use]
     pub fn with_historical(
-        weights: clock::FamilyWeights,
-        historical_sub_ticks: u64,
-        historical_stats: clock::UnweightedStats,
+        weights: FamilyWeights,
+        historical_work: Work,
+        historical_stats: UnweightedStats,
     ) -> GlobalClock {
         GlobalClock {
             weights,
-            worker_sub_ticks: BTreeMap::new(),
-            worker_stats: BTreeMap::new(),
-            level_sub_ticks: 0,
-            level_stats: clock::UnweightedStats::default(),
-            historical_sub_ticks,
+            workers: Vec::new(),
+            level_work: Work::ZERO,
+            level_stats: UnweightedStats::ZERO,
+            historical_work,
             historical_stats,
             epoch: 0,
         }
     }
 
     /// Returns the pricing weights carried by this global clock.
-    pub const fn weights(&self) -> clock::FamilyWeights {
+    #[must_use]
+    pub const fn weights(&self) -> FamilyWeights {
         self.weights
     }
 
-    /// Merges worker [`ClockDelta`] reports deterministically in canonical [`clock::WorkerId`] order,
-    /// advancing the barrier epoch by one.
+    /// Merges worker [`ClockDelta`] reports deterministically in canonical [`WorkerId`]
+    /// order without sorting or allocating temporary buffers, advancing the epoch by one.
     pub fn merge_deltas(&mut self, deltas: impl IntoIterator<Item = ClockDelta>) {
-        let mut sorted: Vec<ClockDelta> = deltas.into_iter().collect();
-        sorted.sort_by_key(ClockDelta::worker);
-
-        for delta in sorted {
-            let entry_sub = self.worker_sub_ticks.entry(delta.worker).or_insert(0);
-            *entry_sub = entry_sub.saturating_add(delta.sub_ticks);
-
-            let entry_stats = self.worker_stats.entry(delta.worker).or_default();
-            entry_stats.merge(&delta.stats);
-
+        for delta in deltas {
+            let idx = delta.worker.index();
+            if idx >= self.workers.len() {
+                self.workers.resize(idx.saturating_add(1), Tally::default());
+            }
+            if let Some(tally) = self.workers.get_mut(idx) {
+                tally.work = tally.work.saturating_add(delta.work);
+                tally.stats.merge(&delta.stats);
+            }
             self.level_stats.merge(&delta.stats);
         }
 
-        self.level_sub_ticks = self
-            .worker_sub_ticks
-            .values()
-            .copied()
-            .fold(0_u64, u64::saturating_add);
+        self.level_work = self
+            .workers
+            .iter()
+            .map(|tally| tally.work)
+            .fold(Work::ZERO, Work::saturating_add);
         self.epoch = self.epoch.saturating_add(1);
     }
 
-    /// Merges the unflushed work of `clk` as one epoch and returns the sub-ticks merged.
-    ///
-    /// Equivalent to [`GlobalClock::merge_deltas`] over a single [`clock::DetClock::take_delta`]:
-    /// the epoch advances even when no work is pending, and inside a [`clock::DummyClockGuard`]
-    /// nothing is flushed and `0` is returned.
-    pub fn absorb(&mut self, clk: &mut clock::DetClock) -> u64 {
-        let delta = clk.take_delta();
+    /// Merges the unflushed work of `clock` as a single epoch and returns the merged [`Work`].
+    pub fn absorb(&mut self, clock: &mut DetClock) -> Work {
+        let delta = clock.take_delta();
         self.merge_deltas([delta]);
-
-        delta.sub_ticks()
+        delta.work()
     }
 
-    /// Commits current phase/level sub-ticks and stats into the historical baseline and resets
-    /// per-worker counters for the next restart or lexicographic level.
+    /// Folds current phase/level totals into the historical baseline and clears per-worker maps.
     pub fn roll_over(&mut self) {
-        self.historical_sub_ticks = self
-            .historical_sub_ticks
-            .saturating_add(self.level_sub_ticks);
+        self.historical_work = self.historical_work.saturating_add(self.level_work);
         self.historical_stats.merge(&self.level_stats);
-        self.worker_sub_ticks.clear();
-        self.worker_stats.clear();
-        self.level_sub_ticks = 0;
-        self.level_stats = clock::UnweightedStats::default();
+        self.workers.clear();
+        self.level_work = Work::ZERO;
+        self.level_stats = UnweightedStats::ZERO;
     }
 
-    /// Returns sub-ticks accumulated in the current active phase/level.
-    pub const fn level_sub_ticks(&self) -> u64 {
-        self.level_sub_ticks
+    /// Returns work accumulated in the current active phase/level.
+    #[must_use]
+    pub const fn level_work(&self) -> Work {
+        self.level_work
     }
 
-    /// Returns historical sub-ticks accumulated prior to the current active phase/level.
-    pub const fn historical_sub_ticks(&self) -> u64 {
-        self.historical_sub_ticks
+    /// Returns historical work accumulated prior to the current active phase/level.
+    #[must_use]
+    pub const fn historical_work(&self) -> Work {
+        self.historical_work
     }
 
-    /// Returns total cumulative deterministic sub-ticks (`historical + current level`) across all
-    /// workers and phases.
-    pub const fn cumulative_sub_ticks(&self) -> u64 {
-        self.historical_sub_ticks
-            .saturating_add(self.level_sub_ticks)
+    /// Returns total cumulative deterministic work (`historical + current level`).
+    #[must_use]
+    pub const fn total_work(&self) -> Work {
+        self.historical_work.saturating_add(self.level_work)
     }
 
-    /// Returns total cumulative coarse work ticks across all workers and phases.
-    pub const fn total_ticks(&self) -> clock::WorkTicks {
-        clock::WorkTicks::from_sub_ticks(self.cumulative_sub_ticks())
+    /// Returns work merged for `worker` in the current phase/level.
+    #[must_use]
+    pub fn worker_work(&self, worker: WorkerId) -> Work {
+        self.workers
+            .get(worker.index())
+            .map_or(Work::ZERO, |tally| tally.work)
     }
 
-    /// Returns cumulative unweighted statistics for the current active phase/level.
-    pub const fn stats(&self) -> &clock::UnweightedStats {
+    /// Returns unweighted operation counts for the current phase/level.
+    #[must_use]
+    pub const fn stats(&self) -> &UnweightedStats {
         &self.level_stats
     }
 
-    /// Returns cumulative unweighted statistics across historical and current phases/levels.
-    pub fn cumulative_stats(&self) -> clock::UnweightedStats {
+    /// Returns cumulative unweighted operation counts across historical and current phases.
+    #[must_use]
+    pub fn cumulative_stats(&self) -> UnweightedStats {
         let mut combined = self.historical_stats;
         combined.merge(&self.level_stats);
         combined
     }
 
-    /// Returns deterministic sub-ticks merged for `worker` in the current phase/level.
-    pub fn worker_sub_ticks(&self, worker: clock::WorkerId) -> u64 {
-        self.worker_sub_ticks.get(&worker).copied().unwrap_or(0)
-    }
-
     /// Returns the number of epoch barriers merged so far.
+    #[must_use]
     pub const fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    /// Evaluates barrier stop conditions against optional `work_limit_sub_ticks` and `cancel`.
-    pub fn check(
-        &self,
-        work_limit_sub_ticks: Option<u64>,
-        cancel: Option<&clock::CancelToken>,
-    ) -> clock::CheckOutcome {
-        if cancel.is_some_and(clock::CancelToken::is_cancelled) {
-            return clock::CheckOutcome::Stop(clock::StopReason::Cancelled);
+    /// Evaluates barrier stop conditions against optional `limit` and `cancel`.
+    #[must_use]
+    pub fn check(&self, limit: Option<Work>, cancel: Option<&CancelToken>) -> CheckOutcome {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return CheckOutcome::Stop(StopReason::Cancelled);
         }
-        if work_limit_sub_ticks.is_some_and(|limit| self.cumulative_sub_ticks() >= limit) {
-            return clock::CheckOutcome::Stop(clock::StopReason::WorkLimit);
+        if limit.is_some_and(|cap| self.total_work() >= cap) {
+            return CheckOutcome::Stop(StopReason::WorkLimit);
         }
-
-        clock::CheckOutcome::Continue
+        CheckOutcome::Continue
     }
 }

@@ -1,0 +1,113 @@
+[no_float_zone]
+# Maps crate name -> exempt top-level submodules allowed to use raw floats.
+crates = { milp_exact = ["dyadic", "wide"], milp_core = ["units", "util", "kernel", "clock", "pacing"] }
+
+[must_propagate]
+# Full `crate::path::Type` paths for error types that must not be swallowed.
+error_types = ["milp_core::invariant::Error", "milp_core::exec::Error"]
+check_try_conversions = true
+
+[test_isolation]
+unsuppressable_dylint_libs = ["milp_dylint"]
+
+[api_hygiene]
+# Maximum allowed `&mut` fields per struct (4+ are rejected).
+max_mut_borrows = 3
+# Modules allowed to name `f64::NAN` / `f32::NAN` for IEEE propagation primitives or test alphabets.
+nan_allowed_modules = [
+    "milp_core::units",
+    "milp_core::util",
+]
+
+[indexing_slicing_allowlist]
+# Kernel modules allowed to suppress `clippy::indexing_slicing` after explicit bounds checks.
+allowed_modules = [
+    "milp_core::kernel",
+    "milp_lp::barrier::cholesky",
+    "milp_lp::barrier::supernode",
+]
+
+# Layer DAG tables: `prefix` separates `root_layers` (`crate::<mod>`) from
+# `<prefix>::<mod>` entries in `layers`. `allow_same_rank` permits lateral
+# dependencies within the same rank; otherwise dependencies must strictly decrease.
+[layer_dag.crates.milp_exact]
+allow_same_rank = true
+layers = [
+    { rank = 0, module = "integer" },
+    { rank = 0, module = "wide" },
+    { rank = 0, module = "vast" },
+    { rank = 0, module = "dyadic" },
+    { rank = 0, module = "value" },
+    { rank = 0, module = "cert_value" },
+    { rank = 0, module = "rational" },
+    { rank = 0, module = "decimal" },
+    { rank = 1, module = "algebra" },
+    { rank = 2, module = "elim" },
+    { rank = 2, module = "linear" },
+]
+
+[layer_dag.crates.milp_core]
+allow_same_rank = true
+layers = [
+    { rank = 0, module = "invariant" },
+    { rank = 0, module = "units" },
+    { rank = 0, module = "rng" },
+    { rank = 0, module = "index" },
+    { rank = 1, module = "util" },
+    { rank = 1, module = "kernel" },
+    { rank = 2, module = "coord" },
+    { rank = 2, module = "domain" },
+    { rank = 2, module = "sparse" },
+    { rank = 2, module = "row_origin" },
+    { rank = 3, module = "clock" },
+    { rank = 3, module = "exec" },
+    { rank = 3, module = "pacing" },
+    { rank = 4, module = "raw" },
+    { rank = 4, module = "problem" },
+    { rank = 4, module = "scale" },
+    { rank = 4, module = "space" },
+    { rank = 5, module = "proof" },
+    { rank = 5, module = "check" },
+]
+
+[layer_dag.crates.milp_format]
+allow_same_rank = false
+layers = [
+    { rank = 0, module = "error" },
+    { rank = 1, module = "limit" },
+    { rank = 2, module = "mps" },
+    { rank = 2, module = "sol" },
+    { rank = 2, module = "vipr" },
+]
+
+[layer_dag.crates.milp]
+allow_same_rank = false
+layers = [
+    { rank = 0, module = "policy" },
+    { rank = 1, module = "lp" },
+    { rank = 2, module = "domain" },
+    { rank = 3, module = "presolve" },
+    { rank = 3, module = "cuts" },
+    { rank = 3, module = "sym" },
+    { rank = 3, module = "heur" },
+    { rank = 3, module = "cert" },
+    { rank = 4, module = "search" },
+]
+
+[layer_dag.crates.milp_lp]
+allow_same_rank = false
+layers = [
+    { rank = 0, module = "error" },
+    { rank = 1, module = "policy" },
+    { rank = 2, module = "lp" },
+    { rank = 3, module = "basis" },
+    { rank = 3, module = "cert" },
+    { rank = 3, module = "barrier" },
+    { rank = 4, module = "certify" },
+    { rank = 4, module = "presolve" },
+    { rank = 4, module = "simplex" },
+    { rank = 5, module = "crossover" },
+    { rank = 6, module = "engine" },
+    { rank = 7, module = "session" },
+    { rank = 7, module = "oneshot" },
+]

@@ -1,481 +1,207 @@
-//! Canonical immutable MILP problem IR, builder, first-class linear/indicator/cardinality
-//! constraints, exact scalar inputs, objectives, lexicographic levels, and structural metadata.
+//! Canonical integer problem and its validating [`Builder`].
+//!
+//! A [`Problem`] can only come from [`Builder::build`], so every instance satisfies:
+//!
+//! - coefficients are nonzero and within [`COEFFICIENT_LIMIT`](crate::scale::COEFFICIENT_LIMIT);
+//! - terms are in ascending column order, without repeats, and refer to existing columns;
+//! - finite column bounds and row sides are within [`BOUND_LIMIT`](crate::scale::BOUND_LIMIT);
+//! - binary columns stay within `[0, 1]` and ranges are not inverted;
+//! - levels are in descending priority, with positive weights and existing objectives.
+//!
+//! Activities, objective values, and feasibility are evaluated over [`Rational`], so they neither
+//! round nor overflow. [`Error`] is the one error type for building and evaluating problems.
 
-pub mod builder;
-pub mod column;
-pub mod constraint;
-pub mod metadata;
-pub mod objective;
-pub mod scalar;
-pub mod value;
-
+mod builder;
+mod linear;
 #[cfg(test)]
 mod tests;
 
-use thiserror::Error;
+use milp_exact::Rational;
 
-use milp_exact::integer;
+pub use self::builder::Builder;
+pub use self::linear::{Constraint, ConstraintKind, Objective};
+use crate::coord::{ObjectiveId, OrigCol, OrigRow};
+use crate::domain::{Interval, VarKind};
+use crate::index::{CapacityError, IndexVec};
+use crate::invariant;
 
-use crate::space::{lazy, validity};
-use crate::{domain, raw, scale, util};
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct Formulation {
-    columns: column::Columns,
-    constraints: constraint::Constraints,
-    objectives: objective::Objectives,
+/// Reasons a problem cannot be built or evaluated.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// A row or objective refers to a column that does not exist.
+    #[error("`{name}` refers to unknown column {col}")]
+    InvalidColIndex {
+        /// Name of the row or objective.
+        name: String,
+        /// Column it refers to.
+        col: OrigCol,
+    },
+    /// A level refers to an objective that does not exist.
+    #[error("no objective at position {index}")]
+    InvalidObjectiveIndex {
+        /// Position the level refers to.
+        index: usize,
+    },
+    /// The weight of a level is zero or negative.
+    #[error("the weight of level {index} is not positive")]
+    NonPositiveWeight {
+        /// Position of the level in insertion order.
+        index: usize,
+    },
+    /// The bounds of a binary column leave `[0, 1]`.
+    #[error("the bounds of binary column `{name}` leave [0, 1]")]
+    InvalidBinaryBound {
+        /// Name of the column.
+        name: String,
+    },
+    /// A column bound or row side is outside the integer grid.
+    #[error("bound {value} of `{name}` is out of range")]
+    BoundLimit {
+        /// Name of the column or row.
+        name: String,
+        /// Offending value.
+        value: i64,
+    },
+    /// A merged coefficient is outside the integer grid.
+    #[error("coefficient {value} of {col} in `{name}` is out of range")]
+    CoefficientLimit {
+        /// Name of the row or objective.
+        name: String,
+        /// Column of the coefficient.
+        col: OrigCol,
+        /// Offending value.
+        value: i128,
+    },
+    /// The lower side of a range exceeds its upper side.
+    #[error("range `{name}` is inverted: {lower} > {upper}")]
+    InvertedRange {
+        /// Name of the row.
+        name: String,
+        /// Lower side.
+        lower: i64,
+        /// Upper side.
+        upper: i64,
+    },
+    /// A table has more entries than `u32` can index.
+    #[error(transparent)]
+    Capacity(#[from] CapacityError),
+    /// A point does not have one value per column.
+    #[error("expected a point with {expected} values, got {actual}")]
+    PointLength {
+        /// Number of columns.
+        expected: usize,
+        /// Number of values given.
+        actual: usize,
+    },
+    /// Internal invariant failure.
+    #[error(transparent)]
+    Invariant(#[from] invariant::Error),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct MetadataFields {
-    tie: metadata::TieOrder,
-    priorities: metadata::PriorityOrder,
-    annotations: metadata::Annotations,
+/// Decision variable on the integer grid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    /// Symbolic name.
+    pub name: String,
+    /// Integrality kind.
+    pub kind: VarKind,
+    /// Domain of the variable.
+    pub bounds: Interval<i64>,
 }
 
-/// Immutable mixed-integer linear program shared across all solver layers.
-///
-/// Preserves columns, first-class constraints ([`constraint::ConstraintKind::Linear`],
-/// [`constraint::ConstraintKind::Indicator`], [`constraint::ConstraintKind::Cardinality`]),
-/// minimized objectives and lexicographic levels, tie-breaking order, branching priorities,
-/// non-binding steering annotations, optional caller keys, optional lazy constraint families, and
-/// optional exact [`scale::Rescale`] back-mappings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+impl Column {
+    /// Returns `true` if `value` satisfies the bounds and the integrality of this column.
+    #[must_use]
+    pub fn contains(&self, value: &Rational) -> bool {
+        let lower = self.bounds.lower().map(Rational::from);
+        let upper = self.bounds.upper().map(Rational::from);
+        (!self.kind.is_integral() || value.is_integer())
+            && lower.as_finite().is_none_or(|lower| value >= lower)
+            && upper.as_finite().is_none_or(|upper| value <= upper)
+    }
+}
+
+/// Membership of an objective in a priority level of a hierarchical model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Level {
+    /// Priority of the level; higher priorities are optimized first.
+    pub priority: u32,
+    /// Positive weight of the objective among those that share its priority.
+    pub weight: Rational,
+    /// Identifier of the objective in [`Problem::objectives`].
+    pub objective: ObjectiveId,
+}
+
+/// Name and metadata of a [`Problem`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metadata {
+    /// Symbolic name.
+    pub name: String,
+}
+
+/// Validated mixed-integer linear problem with integer data.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
-    formulation: Formulation,
-    metadata: MetadataFields,
-    keys: metadata::Keys,
-    families: lazy::Families,
-    rescale: Option<scale::Rescale>,
+    metadata: Metadata,
+    cols: IndexVec<OrigCol, Column>,
+    rows: IndexVec<OrigRow, Constraint>,
+    objectives: Vec<Objective>,
+    levels: Vec<Level>,
 }
 
 impl Problem {
-    /// Constructs a problem with empty keys, no lazy families, and no rescaling map.
-    pub fn new(
-        columns: column::Columns,
-        constraints: constraint::Constraints,
-        objectives: objective::Objectives,
-        tie: metadata::TieOrder,
-        priorities: metadata::PriorityOrder,
-        annotations: metadata::Annotations,
-    ) -> Problem {
-        Problem {
-            formulation: Formulation {
-                columns,
-                constraints,
-                objectives,
-            },
-            metadata: MetadataFields {
-                tie,
-                priorities,
-                annotations,
-            },
-            keys: metadata::Keys::default(),
-            families: lazy::Families::default(),
-            rescale: None,
-        }
-    }
-
-    /// Attaches an exact [`scale::Rescale`] mapping to this problem.
+    /// Returns the name and dimensions.
     #[must_use]
-    pub fn with_rescale(self, rescale: scale::Rescale) -> Problem {
-        Problem {
-            rescale: Some(rescale),
-            ..self
-        }
+    pub const fn metadata(&self) -> &Metadata {
+        &self.metadata
     }
 
-    /// Converts a scaled integer [`scale::ScaledSpec`] directly into a canonical [`Problem`],
-    /// preserving `spec.rescale`, column integrality, free-side endpoints, normalized linear rows,
-    /// and lexicographic level grids.
-    pub fn from_scaled_spec(spec: &scale::ScaledSpec) -> Result<Problem, Error> {
-        let mut built = builder::Builder::new();
-        let mut col_ids = Vec::with_capacity(spec.columns.len());
-        let mut col_models = Vec::with_capacity(spec.columns.len());
-
-        for col in &spec.columns {
-            let integrality = match col.kind {
-                raw::RawVarKind::Integer => column::Integrality::Integer,
-                raw::RawVarKind::Continuous => column::Integrality::Continuous,
-            };
-            let side = |endpoint: domain::Endpoint| match endpoint {
-                domain::Endpoint::Finite(value) => column::Side::Finite(value),
-                domain::Endpoint::Free => column::Side::Free,
-            };
-            let col_model =
-                column::Column::sided(side(col.lower_side), side(col.upper_side), integrality)
-                    .map_err(|_| Error::Engine)?;
-            let id = built.sided(col_model).map_err(|_| Error::Engine)?;
-            col_ids.push(id);
-            col_models.push(col_model);
-        }
-
-        for (idx, scaled_row) in spec.rows.iter().enumerate() {
-            let tag = u32::try_from(idx).map_err(|_| Error::Engine)?;
-            let terms = sum_scaled_terms(&scaled_row.terms, &col_ids)?;
-            built
-                .add_linear_domain(
-                    terms,
-                    scaled_row.range,
-                    constraint::Origin::Model(constraint::Tag::new(tag)),
-                )
-                .map_err(|err| match err {
-                    builder::Error::Unreachable => Error::Unreachable,
-                    _ => Error::Engine,
-                })?;
-        }
-
-        let obj_count = spec.objectives.len();
-        for (idx, scaled_obj) in spec.objectives.iter().enumerate() {
-            let terms = sum_scaled_terms(&scaled_obj.terms, &col_ids)?;
-            let obj_id = built.objective(terms.clone()).map_err(|_| Error::Engine)?;
-            let is_last = idx + 1 == obj_count;
-            let position = match is_last {
-                true => objective::Position::Last,
-                false => objective::Position::Earlier,
-            };
-            let level_slot = u32::try_from(idx).map_err(|_| Error::Engine)?;
-            let level_id = objective::LevelId::new(level_slot);
-            let level_row = match (!is_last, terms.is_empty()) {
-                (true, false) => maybe_add_level_row(&mut built, &col_models, level_id, &terms)?,
-                _ => None,
-            };
-            let grid = derive_grid(&col_models, &terms, 0);
-            built
-                .level(objective::Level::new(
-                    obj_id,
-                    0,
-                    grid,
-                    objective::HoldRule::Exact,
-                    level_row,
-                    position,
-                ))
-                .map_err(|_| Error::Engine)?;
-        }
-
-        let problem = built
-            .build()
-            .map_err(|_| Error::Engine)?
-            .with_rescale(spec.rescale.clone());
-
-        Ok(problem)
+    /// Returns the columns.
+    #[must_use]
+    pub const fn cols(&self) -> &IndexVec<OrigCol, Column> {
+        &self.cols
     }
 
-    /// Attaches opaque caller [`metadata::Keys`] to the problem, returning [`Error::Keys`] unless
-    /// they are empty or have one entry per column and per constraint.
-    pub fn keyed(self, keys: metadata::Keys) -> Result<Problem, Error> {
-        if !keys.fits(
-            self.formulation.columns.len(),
-            self.formulation.constraints.len(),
-        ) {
-            return Err(Error::Keys);
-        }
-
-        Ok(Problem { keys, ..self })
+    /// Returns the rows.
+    #[must_use]
+    pub const fn rows(&self) -> &IndexVec<OrigRow, Constraint> {
+        &self.rows
     }
 
-    /// Attaches [`lazy::Families`] in strictly increasing id order over known columns with
-    /// disjoint support and owned sets, returning [`Error::Families`] otherwise.
-    #[must_use = "returns the updated problem or a family-validation error"]
-    pub fn with_families(self, families: lazy::Families) -> Result<Problem, Error> {
-        let held = |id: &column::Id| self.formulation.columns.get(*id).is_some();
-        let named = families.iter().all(|family| {
-            family.support().iter().all(held)
-                && family.owned().iter().all(held)
-                && family
-                    .owned()
-                    .iter()
-                    .all(|owned| !family.support().contains(owned))
-        });
-        if !families.ordered() || !named {
-            return Err(Error::Families);
-        }
-
-        Ok(Problem { families, ..self })
+    /// Returns the objectives in insertion order.
+    #[must_use]
+    pub fn objectives(&self) -> &[Objective] {
+        &self.objectives
     }
 
-    /// Returns the problem's registered lazy constraint families.
-    pub const fn families(&self) -> &lazy::Families {
-        &self.families
+    /// Returns the levels in descending priority; empty without an objective hierarchy.
+    #[must_use]
+    pub fn levels(&self) -> &[Level] {
+        &self.levels
     }
 
-    /// Returns `true` if the lazy family `id` exists and both its support and owned columns are
-    /// all integer.
-    pub fn family_integral(&self, id: lazy::Id) -> bool {
-        let integer = |col: &column::Id| {
-            self.formulation
-                .columns
-                .get(*col)
-                .is_some_and(|col| col.integrality() == column::Integrality::Integer)
-        };
-        self.family(id).is_some_and(|family| {
-            family.support().iter().all(integer) && family.owned().iter().all(integer)
-        })
-    }
-
-    /// Looks up a registered lazy family by its [`lazy::Id`].
-    pub fn family(&self, id: lazy::Id) -> Option<&dyn lazy::LazyFamily> {
-        self.families
-            .iter()
-            .find(|family| family.id() == id)
-            .map(|family| {
-                let family: &dyn lazy::LazyFamily = family.as_ref();
-                family
-            })
-    }
-
-    /// Returns the problem's column table.
-    pub const fn columns(&self) -> &column::Columns {
-        &self.formulation.columns
-    }
-
-    /// Returns the problem's constraint table (linear, indicator, and cardinality constraints).
-    pub const fn constraints(&self) -> &constraint::Constraints {
-        &self.formulation.constraints
-    }
-
-    /// Returns the problem's objectives and lexicographic levels.
-    pub const fn objectives(&self) -> &objective::Objectives {
-        &self.formulation.objectives
-    }
-
-    /// Returns the problem's tie-breaking order.
-    pub const fn tie(&self) -> &metadata::TieOrder {
-        &self.metadata.tie
-    }
-
-    /// Returns the problem's branching priority order.
-    pub const fn priorities(&self) -> &metadata::PriorityOrder {
-        &self.metadata.priorities
-    }
-
-    /// Returns the problem's steering annotations.
-    pub const fn annotations(&self) -> &metadata::Annotations {
-        &self.metadata.annotations
-    }
-
-    /// Returns the problem's opaque caller keys.
-    pub const fn keys(&self) -> &metadata::Keys {
-        &self.keys
-    }
-
-    /// Returns the exact [`scale::Rescale`] back-mapping if this problem was scaled or oriented
-    /// from original user coordinates.
-    pub const fn rescale(&self) -> Option<&scale::Rescale> {
-        self.rescale.as_ref()
-    }
-
-    /// Returns `true` iff every column has finite lower and upper bounds.
-    pub const fn boxed(&self) -> bool {
-        self.formulation.columns.free() == 0
-    }
-
-    /// Computes steering box bounds for each column (finite bounds preserved; free sides given
-    /// power-of-two steering bounds).
-    pub fn steering_bounds(&self) -> Vec<Result<domain::Bounds, domain::DomainError>> {
-        let steering = Steering::of(self);
-
-        self.formulation
-            .columns
-            .iter()
-            .map(|(id, listed)| steering.bounds(id, listed))
-            .collect()
-    }
-
-    /// Returns global all-levels validity derived from this problem's constraints and column
-    /// bounds.
-    pub fn validity(&self) -> validity::Validity {
-        validity::Validity::new(validity::Reach::AllLevels)
-    }
-}
-
-/// Errors returned when validating, decorating, or lowering a [`Problem`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum Error {
-    /// A constraint's range is unreachable over the columns' finite bounds.
-    #[error("a constraint's range is out of reach of its columns' bounds")]
-    Unreachable,
-    /// The LP engine or lowering pipeline rejected the model.
-    #[error("the engine refused the problem")]
-    Engine,
-    /// A tie entry referenced an unknown or non-integer column.
-    #[error("a tie entry names a column the problem does not hold or one that is not integer")]
-    Tie,
-    /// Keys did not match the problem's column and constraint counts.
-    #[error("the keys do not give one per column and one per constraint")]
-    Keys,
-    /// A column had a free side that the requested operation does not accept.
-    #[error("a column has a free side, which this reader does not take")]
-    Free,
-    /// Lazy families had non-increasing ids or referenced invalid/overlapping columns.
-    #[error(
-        "a lazy family repeats or breaks the id order, or names a column the problem does not hold"
-    )]
-    Families,
-    /// The enclosing job stopped while building or lowering the problem.
-    #[error("the job stopped while it was built")]
-    Stopped,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Steering {
-    limits: Vec<i64>,
-}
-
-impl Steering {
-    fn of(problem: &Problem) -> Steering {
-        let limit = i128::from(domain::Bounds::LIMIT);
-        let columns: Vec<&column::Column> =
-            problem.columns().iter().map(|(_, listed)| listed).collect();
-        let free = |id: column::Id| {
-            columns
-                .get(id.slot())
-                .is_some_and(|listed| listed.finite().is_none())
-        };
-        let room = |terms: &[(column::Id, i64)]| {
-            let (fixed, weight) =
-                terms
-                    .iter()
-                    .fold((0_i128, 0_i128), |(fixed, weight), (id, value)| {
-                        let value = i128::from(*value).abs();
-                        let (magnitude, free) =
-                            columns.get(id.slot()).map_or((0, false), |listed| {
-                                let reach = |side: column::Side| {
-                                    side.finite().map_or(0, |side| i128::from(side).abs())
-                                };
-                                (
-                                    reach(listed.lower()).max(reach(listed.upper())),
-                                    listed.finite().is_none(),
-                                )
-                            });
-                        (
-                            fixed.saturating_add(value.saturating_mul(magnitude)),
-                            weight.saturating_add(if free { value } else { 0 }),
-                        )
-                    });
-
-            match weight {
-                0 => limit,
-                weight => limit.saturating_sub(fixed).max(0) / weight,
-            }
-        };
-        let mut caps = vec![limit; columns.len()];
-        let constraint_terms = problem
-            .constraints()
-            .iter()
-            .filter_map(|(_, c)| match c.kind() {
-                constraint::ConstraintKind::Linear(lin) => Some(lin.terms()),
-                constraint::ConstraintKind::Indicator(ind) => Some(ind.terms()),
-                constraint::ConstraintKind::Cardinality(_) => None,
+    /// Checks `point` against every bound, integrality requirement, and row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::PointLength`] unless `point` has one value per column.
+    pub fn is_feasible(&self, point: &IndexVec<OrigCol, Rational>) -> Result<bool, Error> {
+        if point.len() != self.cols.len() {
+            return Err(Error::PointLength {
+                expected: self.cols.len(),
+                actual: point.len(),
             });
-        let objectives = problem
-            .objectives()
-            .objectives()
-            .iter()
-            .map(objective::Objective::terms);
-        for terms in constraint_terms.chain(objectives) {
-            if !terms.iter().any(|(id, _)| free(*id)) {
-                continue;
-            }
-            let room = room(terms);
-            for (id, _) in terms {
-                if let Some(cap) = caps.get_mut(id.slot()) {
-                    *cap = (*cap).min(room);
-                }
+        }
+        let mut columns = self.cols.iter().zip(point.iter());
+        if !columns.all(|((_, column), (_, value))| column.contains(value)) {
+            return Ok(false);
+        }
+        for (_, row) in self.rows.iter() {
+            if !row.is_satisfied(point)? {
+                return Ok(false);
             }
         }
-        let limits = caps
-            .into_iter()
-            .map(|cap| {
-                let cap = u64::try_from(cap.clamp(1, limit)).unwrap_or(1);
-                i64::try_from(1_u64 << (63 - cap.leading_zeros())).unwrap_or(1)
-            })
-            .collect();
-
-        Steering { limits }
+        Ok(true)
     }
-
-    fn bounds(
-        &self,
-        id: column::Id,
-        listed: &column::Column,
-    ) -> Result<domain::Bounds, domain::DomainError> {
-        if let Some(finite) = listed.finite() {
-            return Ok(finite);
-        }
-        let most = domain::Bounds::LIMIT;
-        let limit = self.limits.get(id.slot()).copied().unwrap_or(most);
-        let lower = match (listed.lower().finite(), listed.upper().finite()) {
-            (Some(lower), _) => lower,
-            (None, Some(upper)) if upper < -limit => upper.saturating_sub(limit).max(-most),
-            (None, _) => -limit,
-        };
-        let upper = match listed.upper().finite() {
-            Some(upper) => upper,
-            None if lower > limit => lower.saturating_add(limit).min(most),
-            None => limit,
-        };
-
-        domain::Bounds::new(lower, upper)
-    }
-}
-
-fn sum_scaled_terms(
-    terms: &[(usize, domain::Coefficient)],
-    col_ids: &[column::Id],
-) -> Result<Vec<(column::Id, i64)>, Error> {
-    let mut raw_terms = Vec::with_capacity(terms.len());
-    for &(col_idx, coeff) in terms {
-        let col_id = *col_ids.get(col_idx).ok_or(Error::Engine)?;
-        raw_terms.push((col_id, i128::from(coeff.get())));
-    }
-    let summed = constraint::Sum::new(raw_terms).ok_or(Error::Engine)?;
-
-    Ok(summed.into_terms())
-}
-
-pub(crate) fn derive_grid(
-    columns: &[column::Column],
-    terms: &[(column::Id, i64)],
-    offset: i128,
-) -> Option<i128> {
-    let mut gcd: u128 = 0;
-    for &(col, coeff) in terms {
-        if coeff == 0 {
-            continue;
-        }
-        let info = columns.get(col.slot())?;
-        if info.integrality() != column::Integrality::Integer {
-            return None;
-        }
-        gcd = integer::gcd_u128(gcd, i128::from(coeff).unsigned_abs());
-    }
-    gcd = integer::gcd_u128(gcd, offset.unsigned_abs());
-    let step = if gcd == 0 { 1 } else { gcd };
-
-    i128::try_from(step).ok()
-}
-
-fn maybe_add_level_row(
-    built: &mut builder::Builder,
-    columns: &[column::Column],
-    level_id: objective::LevelId,
-    terms: &[(column::Id, i64)],
-) -> Result<Option<constraint::Id>, Error> {
-    let Some(upper) = util::checked_max_activity(columns, terms) else {
-        return Ok(None);
-    };
-    let row_id = built
-        .add_linear_domain(
-            terms.to_vec(),
-            domain::Range::AtMost(upper),
-            constraint::Origin::Level(level_id),
-        )
-        .map_err(|err| match err {
-            builder::Error::Unreachable => Error::Unreachable,
-            _ => Error::Engine,
-        })?;
-
-    Ok(Some(row_id))
 }

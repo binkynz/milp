@@ -1,8 +1,34 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
-too-many-lines-threshold = 100
+
+too-many-lines-threshold = 150
+cognitive-complexity-threshold = 30
+too-many-arguments-threshold = 6
+max-struct-bools = 3
+max-fn-params-bools = 3
+
 disallowed-types = [
-  { path = "std::collections::HashMap", reason = "Use BTreeMap/BTreeSet for strict prefix determinism" },
-  { path = "std::collections::HashSet", reason = "Use BTreeMap/BTreeSet for strict prefix determinism" },
+  { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration order across runs and platforms." },
+  { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration order across runs and platforms." },
+  { path = "std::collections::hash_map::RandomState", reason = "Randomized hashing breaks determinism; use ordered collections." },
+  { path = "std::hash::RandomState", reason = "Randomized hashing breaks determinism; use ordered collections." },
+]
+
+disallowed-methods = [
+  { path = "f64::partial_cmp", reason = "Use total_cmp or explicit NaN-safe ordering helpers." },
+  { path = "f32::partial_cmp", reason = "Use total_cmp or explicit NaN-safe ordering helpers." },
+  { path = "f64::max", reason = "f64::max discards NaN; use milp_core::units::Peak or explicit NaN-preserving logic." },
+  { path = "f64::min", reason = "f64::min discards NaN; use explicit NaN-preserving total_cmp logic." },
+  { path = "f32::max", reason = "f32::max discards NaN; use explicit NaN-preserving logic." },
+  { path = "f32::min", reason = "f32::min discards NaN; use explicit NaN-preserving logic." },
+  { path = "f64::to_bits", reason = "Use milp_exact::Dyadic or milp_core::util instead of hand-rolled IEEE-754 bit manipulation." },
+  { path = "f64::from_bits", reason = "Use milp_exact::dyadic::mul_pow2 or milp_exact::Dyadic instead of hand-rolled IEEE-754 bit construction." },
+  { path = "f32::to_bits", reason = "Use milp_exact::Dyadic or milp_core::util instead of hand-rolled IEEE-754 bit manipulation." },
+  { path = "f32::from_bits", reason = "Use milp_exact::Dyadic instead of hand-rolled IEEE-754 bit construction." },
+  { path = "std::time::Instant::now", reason = "Wall-clock reads break determinism and wasm32 portability; use Work/BudgetCap." },
+  { path = "std::time::SystemTime::now", reason = "Wall-clock reads break determinism and wasm32 portability; use Work/BudgetCap." },
+  { path = "f64::clamp", reason = "f64::clamp discards NaN or panics on unordered bounds; use explicit NaN-safe total_cmp logic." },
+  { path = "f32::clamp", reason = "f32::clamp discards NaN or panics on unordered bounds; use explicit NaN-safe total_cmp logic." },
+  { path = "std::sync::PoisonError::into_inner", reason = "Recovering a poisoned mutex hides panics and broken invariants; propagate the error instead." },
 ]

@@ -1,623 +1,423 @@
-//! Incremental warm-started exact LP session implementing [`crate::ExactLpRelaxation`].
+//! Rank-7 persistent warm-start LP session facade: [`Session`], [`TableauView`], [`LpStats`],
+//! [`LpRowSource`], [`ProbeBound`], and [`ProbeScratch`].
 //!
-//! Uses a single caller-threaded [`clock::DetClock`] with nested [`clock::ClockFrame`]s across
-//! presolve, main simplex solve, recession-cone analysis, surrogate feasibility checks, and basis
-//! polishing. Bound tightenings compatible with the active column scales mutate the underlying
-//! simplex session in place and unwind incrementally on [`crate::ExactLpRelaxation::restore`]; full
-//! rebuilds happen only when a fractional tightening forces a column-scale change.
+//! Strictly acyclic internal DAG: `view -> active -> session`.
 
-mod farkas;
-pub(crate) mod model;
-pub(crate) mod solve;
-mod surrogate;
+mod active;
 #[cfg(test)]
 mod tests;
-mod trail;
+mod view;
 
-use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use milp_core::clock::{RunControl, Work};
+use milp_core::coord::{CutId, LpCol, LpRow};
+use milp_core::domain::{BoundSide, Endpoint, Interval};
+use milp_core::exec::Execution;
+use milp_exact::dyadic::mul_pow2;
 
-use milp_core::{check, clock, domain, exec, problem, raw, scale as core_scale};
-use milp_exact::{integer, number};
-use milp_simplex::{policy as simplex_policy, session as simplex_session};
+use self::active::ActiveProblem;
+pub use self::view::{LpRowSource, LpStats, ProbeBound, ProbeScratch, TableauView};
+use crate::basis::BasisSnapshot;
+use crate::cert::{CertValue, LpOutcome};
+use crate::certify::{CertResolution, Certifier};
+use crate::error::{Error, Stage};
+use crate::lp::{Col, CutRow, Model, Position, TrailMark};
+use crate::policy::Policy;
+use crate::simplex::{PhaseOutcome, SimplexWorkspace, SolveContext};
 
-pub use self::model::SessionModel;
-use crate::polish;
-use crate::scale;
-
-static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Encapsulated lifecycle state tracking eligibility for clean exact presolve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SessionPhase {
-    /// No trail edits, cut appends, objective replacements, or prior pivots have occurred.
-    Clean,
-    /// Session has been modified or already solved.
-    Modified,
+/// Persistent warm-start LP solver session owning an `ActiveProblem` (including its
+/// dimension-locked materialized state and warm-start engine), reusable scratch workspace,
+/// tableau-row output buffer, and immutable [`Policy`].
+#[derive(Debug)]
+pub struct Session {
+    problem: ActiveProblem,
+    ws: SimplexWorkspace,
+    tab_out: Vec<(Col, f64)>,
+    policy: Policy,
+    last_stats: LpStats,
 }
 
-/// Incremental warm-started exact LP relaxation session.
-pub struct ExactLpSession {
-    solver_id: u64,
-    phase: SessionPhase,
-    session: simplex_session::Session,
-    policy: simplex_policy::SimplexPolicy,
-    execution: exec::Execution,
-    model: SessionModel,
-    trail: Vec<trail::TrailEntry>,
-    next_trail_stamp: u64,
-    pivots_offset: u64,
-    work_sub_ticks: u64,
-}
-
-impl fmt::Debug for ExactLpSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExactLpSession")
-            .field("num_vars", &self.num_vars())
-            .field("num_rows", &self.num_rows())
-            .field("pivots", &self.pivots())
-            .field("work_units", &self.work_units())
-            .finish()
-    }
-}
-
-/// Returns the scale of every column of `prob`: its rescale map's for the original columns, and
-/// one for the synthetic columns that scaling appends after them.
-///
-/// Synthetic columns are cost-free and meet [`check::check_synthetic_columns`]. Any other uncovered
-/// column would be reported in the wrong units, so it is refused.
-fn problem_col_scales(prob: &problem::Problem) -> Result<Vec<number::Rational>, crate::LpError> {
-    let num_vars = prob.columns().len();
-    let Some(rescale) = prob.rescale() else {
-        return Ok(vec![number::Rational::one(); num_vars]);
-    };
-    let num_original = rescale.num_original_columns();
-    if num_original > num_vars {
-        return Err(crate::LpError::NotPureLp {
-            reason: "rescale map covers more columns than the problem has",
-        });
-    }
-    let is_cost_free = prob
-        .objectives()
-        .objectives()
-        .iter()
-        .flat_map(problem::objective::Objective::terms)
-        .all(|&(col, _)| col.slot() < num_original);
-    if !is_cost_free || check::check_synthetic_columns(prob, num_original).is_err() {
-        return Err(crate::LpError::NotPureLp {
-            reason: "rescale map leaves out a column that scaling did not add",
-        });
-    }
-
-    let mut scales = rescale.column_scales().to_vec();
-    scales.resize(num_vars, number::Rational::one());
-
-    Ok(scales)
-}
-
-/// Unscaled exact rational linear row tuple `(terms, lower, upper)` accepted by
-/// [`ExactLpSession::from_rational`].
-pub type RationalRowSpec = (
-    Vec<(crate::Var, number::Rational)>,
-    Option<number::Rational>,
-    Option<number::Rational>,
-);
-
-impl ExactLpSession {
-    /// Constructs a session from pre-scaled mirror components and simplex policy.
-    ///
-    /// Every final basis is verified exactly here, so the policy's
-    /// [`simplex_policy::Sharpness`] is always turned on.
-    pub fn from_parts(
-        prime_bounds: Vec<(Option<i64>, Option<i64>)>,
-        rows: Vec<crate::MirrorRow>,
-        objective: crate::MirrorObjective,
-        col_scales: Vec<number::Rational>,
-        mut policy: simplex_policy::SimplexPolicy,
-    ) -> Result<Self, crate::LpError> {
-        if col_scales.len() != prime_bounds.len() {
-            return Err(crate::LpError::Simplex {
-                detail: format!(
-                    "column scale count ({}) does not match variable count ({})",
-                    col_scales.len(),
-                    prime_bounds.len()
-                ),
-            });
-        }
-        policy.sharpness = simplex_policy::Sharpness::On;
-        let (sess, col_ids, row_ids) =
-            model::rebuild_simplex_session(&prime_bounds, &rows, &objective, policy)?;
-        let model = SessionModel::new(col_ids, row_ids, prime_bounds, rows, objective, col_scales);
-
+impl Session {
+    /// Constructs a cold session for `model` under `policy`.
+    /// # Errors
+    /// Returns [`Error`] if scaling, materialization, or state allocation fails.
+    pub fn new(model: Model, policy: Policy) -> Result<Self, Error> {
+        let problem = ActiveProblem::new(model, &policy)?;
         Ok(Self {
-            solver_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
-            phase: SessionPhase::Clean,
-            session: sess,
+            problem,
+            ws: SimplexWorkspace::new(),
+            tab_out: Vec::new(),
             policy,
-            execution: exec::Execution::Inline,
-            model,
-            trail: Vec::new(),
-            next_trail_stamp: 1,
-            pivots_offset: 0,
-            work_sub_ticks: 0,
+            last_stats: LpStats::default(),
         })
     }
 
-    /// Constructs a session directly from unscaled exact rational variable bounds, linear rows,
-    /// and objective specification.
-    pub fn from_rational(
-        var_bounds: &[(Option<number::Rational>, Option<number::Rational>)],
-        rows: &[RationalRowSpec],
-        sense: crate::LpSense,
-        obj_terms: &[(crate::Var, number::Rational)],
-        obj_constant: &number::Rational,
-        policy: simplex_policy::SimplexPolicy,
-    ) -> Result<Self, crate::LpError> {
-        let num_vars = var_bounds.len();
-        let mut prime_bounds = Vec::with_capacity(num_vars);
-        let mut col_scales = Vec::with_capacity(num_vars);
-        for (lo, hi) in var_bounds {
-            let (scaled_b, cs) = scale::scale_col_bounds(lo.as_ref(), hi.as_ref())?;
-            prime_bounds.push(scaled_b);
-            col_scales.push(cs);
-        }
-
-        let mut mirror_rows = Vec::with_capacity(rows.len());
-        for (terms, lower, upper) in rows {
-            let row = model::scale_rational_mirror_row(
-                terms,
-                lower.as_ref(),
-                upper.as_ref(),
-                &col_scales,
-            )?;
-            mirror_rows.push(row);
-        }
-
-        let mut mapped_obj = Vec::with_capacity(obj_terms.len());
-        for (v, c) in obj_terms {
-            if v.index() >= num_vars {
-                return Err(crate::LpError::UnknownVar(*v));
-            }
-            mapped_obj.push((v.index(), c.clone()));
-        }
-        let mirror_obj = scale::scale_objective(sense, &mapped_obj, obj_constant, &col_scales)?;
-
-        Self::from_parts(prime_bounds, mirror_rows, mirror_obj, col_scales, policy)
-    }
-
-    /// Constructs a session directly from a pre-scaled [`core_scale::ScaledSpec`].
-    ///
-    /// Coordinates remain **scaled** (callers must unscale primals, objectives, dual bounds, and
-    /// recession rays via `spec.rescale`), integrality is relaxed to continuous bounds, and
-    /// duplicate or out-of-range column indices and infeasible empty rows are rejected.
-    pub fn from_scaled_spec(
-        spec: &core_scale::ScaledSpec,
-        policy: simplex_policy::SimplexPolicy,
-    ) -> Result<Self, crate::LpError> {
-        if spec.objectives.len() > 1 {
-            return Err(crate::LpError::NotPureLp {
-                reason: "scaled spec defines multiple objectives",
-            });
-        }
-
-        let num_vars = spec.columns.len();
-        let prime_bounds: Vec<(Option<i64>, Option<i64>)> = spec
-            .columns
-            .iter()
-            .map(|col| (col.lower_side.finite(), col.upper_side.finite()))
-            .collect();
-
-        let mut seen = vec![0_u32; num_vars];
-        let mut stamp = 0_u32;
-
-        let mut mirror_rows = Vec::with_capacity(spec.rows.len());
-        for row in &spec.rows {
-            if row.terms.is_empty() {
-                let (lo, hi) = row.range.bounds();
-                if lo.is_some_and(|v| v > 0) || hi.is_some_and(|v| v < 0) {
-                    return Err(crate::LpError::UnreachableRow);
-                }
-                mirror_rows.push(crate::MirrorRow {
-                    terms: Vec::new(),
-                    range: None,
-                    scale: number::Rational::one(),
-                });
-                continue;
-            }
-            let mark = next_stamp(&mut stamp, &mut seen);
-            let mut terms = Vec::with_capacity(row.terms.len());
-            for &(idx, coeff) in &row.terms {
-                let Some(slot) = seen.get_mut(idx) else {
-                    return Err(out_of_range_var_err(idx));
-                };
-                if *slot == mark {
-                    return Err(crate::LpError::Simplex {
-                        detail: format!("duplicate column index {idx} in row"),
-                    });
-                }
-                *slot = mark;
-                terms.push((idx, coeff.get()));
-            }
-            mirror_rows.push(crate::MirrorRow {
-                terms,
-                range: Some(row.range),
-                scale: number::Rational::one(),
-            });
-        }
-
-        let (obj_terms, sigma) = match spec.objectives.first() {
-            None => (Vec::new(), number::Rational::one()),
-            Some(obj) => {
-                let mark = next_stamp(&mut stamp, &mut seen);
-                let mut g = 0_u64;
-                for &(idx, coeff) in &obj.terms {
-                    let Some(slot) = seen.get_mut(idx) else {
-                        return Err(out_of_range_var_err(idx));
-                    };
-                    if *slot == mark {
-                        return Err(crate::LpError::Simplex {
-                            detail: format!("duplicate column index {idx} in objective"),
-                        });
-                    }
-                    *slot = mark;
-                    if g != 1 {
-                        g = integer::gcd_u64(g, coeff.get().unsigned_abs());
-                    }
-                }
-                if g > 1 {
-                    let divisor = i64::try_from(g).map_err(|_| crate::LpError::Overflow)?;
-                    let terms = obj
-                        .terms
-                        .iter()
-                        .map(|&(idx, coeff)| (idx, coeff.get() / divisor))
-                        .collect();
-                    let sigma = number::Rational::new(1, i128::from(g))
-                        .map_err(|_| crate::LpError::Overflow)?;
-                    (terms, sigma)
-                } else {
-                    let terms = obj
-                        .terms
-                        .iter()
-                        .map(|&(idx, coeff)| (idx, coeff.get()))
-                        .collect();
-                    (terms, number::Rational::one())
-                }
-            }
-        };
-
-        let mirror_obj = crate::MirrorObjective {
-            sense: crate::LpSense::Minimize,
-            terms: obj_terms,
-            rescale: core_scale::ObjectiveRescale::new(
-                raw::RawSense::Minimize,
-                sigma,
-                number::Rational::zero(),
-            ),
-        };
-        let col_scales = vec![number::Rational::one(); num_vars];
-
-        Self::from_parts(prime_bounds, mirror_rows, mirror_obj, col_scales, policy)
-    }
-
-    /// Lowers a pure single-level continuous [`problem::Problem`] into an [`ExactLpSession`].
-    pub fn from_problem(
-        prob: &problem::Problem,
-        policy: simplex_policy::SimplexPolicy,
-    ) -> Result<Self, crate::LpError> {
-        let levels: Vec<_> = prob.objectives().levels().collect();
-        if levels.len() != 1 {
-            return Err(crate::LpError::NotPureLp {
-                reason: "problem defines multiple objective levels",
-            });
-        }
-        if !prob.families().is_empty() {
-            return Err(crate::LpError::NotPureLp {
-                reason: "problem registers lazy constraint families",
-            });
-        }
-        for (_, item) in prob.constraints().iter() {
-            if item.as_linear().is_none() {
-                return Err(crate::LpError::NotPureLp {
-                    reason: "problem contains non-linear constraints",
-                });
-            }
-        }
-        for (_, col) in prob.columns().iter() {
-            if col.integrality() != problem::column::Integrality::Continuous {
-                return Err(crate::LpError::NotPureLp {
-                    reason: "problem contains integer variables",
-                });
-            }
-        }
-
-        let num_vars = prob.columns().len();
-        let mut prime_bounds = Vec::with_capacity(num_vars);
-        for (_, col) in prob.columns().iter() {
-            let lo = match col.lower() {
-                problem::column::Side::Finite(v) => Some(v),
-                problem::column::Side::Free => None,
-            };
-            let hi = match col.upper() {
-                problem::column::Side::Finite(v) => Some(v),
-                problem::column::Side::Free => None,
-            };
-            prime_bounds.push((lo, hi));
-        }
-
-        let col_scales = problem_col_scales(prob)?;
-
-        let mut mirror_rows = Vec::with_capacity(prob.constraints().len());
-        for (_, item) in prob.constraints().iter() {
-            let Some(lin) = item.as_linear() else {
-                return Err(crate::LpError::NotPureLp {
-                    reason: "non-linear constraint encountered",
-                });
-            };
-            let terms: Vec<(usize, i64)> = lin
-                .terms()
-                .iter()
-                .map(|&(cid, coeff)| (cid.slot(), coeff))
-                .collect();
-            mirror_rows.push(crate::MirrorRow {
-                terms,
-                range: Some(lin.range()),
-                scale: number::Rational::one(),
-            });
-        }
-
-        let Some(&(_, lvl0)) = levels.first() else {
-            return Err(crate::LpError::NotPureLp {
-                reason: "problem has no objective level",
-            });
-        };
-        let core_obj =
-            prob.objectives()
-                .objective(lvl0.objective())
-                .ok_or(crate::LpError::NotPureLp {
-                    reason: "missing primary objective terms",
-                })?;
-        let obj_terms: Vec<(usize, i64)> = core_obj
-            .terms()
-            .iter()
-            .map(|&(cid, c)| (cid.slot(), c))
-            .collect();
-        let obj_rescale = match prob
-            .rescale()
-            .and_then(|rs| rs.objectives().get(lvl0.objective().slot()))
-        {
-            Some(or) => or.clone(),
-            None => milp_core::scale::ObjectiveRescale::new(
-                milp_core::raw::RawSense::Minimize,
-                number::Rational::one(),
-                number::Rational::from(lvl0.offset()),
-            ),
-        };
-        let sense = crate::LpSense::from_raw(obj_rescale.sense());
-
-        Self::from_parts(
-            prime_bounds,
-            mirror_rows,
-            crate::MirrorObjective {
-                sense,
-                terms: obj_terms,
-                rescale: obj_rescale,
-            },
-            col_scales,
-            policy,
-        )
-    }
-
-    /// Number of structural LP variables.
+    /// Forks this session in O(1) matrix cost by sharing `Arc<SharedLpCore>` and cloning only
+    /// lightweight mutable state and edge weights.
     #[must_use]
-    pub fn num_vars(&self) -> usize {
-        self.model.num_vars()
+    pub fn fork(&self) -> Self {
+        Self {
+            problem: self.problem.fork(),
+            ws: SimplexWorkspace::new(),
+            tab_out: Vec::new(),
+            policy: self.policy,
+            last_stats: LpStats::default(),
+        }
     }
 
-    /// Number of user-declared and appended rows.
+    /// Deterministic statistics recorded by the most recent [`Self::solve`] or
+    /// [`Self::solve_with_workspace`] call.
     #[must_use]
-    pub fn num_rows(&self) -> usize {
-        self.model.num_rows()
+    pub const fn last_stats(&self) -> LpStats {
+        self.last_stats
     }
 
-    /// Cumulative simplex pivots executed by this session.
-    #[must_use]
-    pub fn pivots(&self) -> u64 {
-        self.pivots_offset
-            .saturating_add(self.session.counters().pivots)
+    /// Replaces the objective coefficients in the session overlay without altering the base model.
+    /// Atomically validates and patches scaled costs, invalidating cached edge weights on change.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or
+    /// [`Error::NumericalFailure`].
+    pub fn set_objective_override(&mut self, costs: &[i64]) -> Result<(), Error> {
+        let _ = self.problem.set_obj_override(costs)?;
+        Ok(())
     }
 
-    /// Cumulative deterministic work units expended by this session.
-    #[must_use]
-    pub const fn work_units(&self) -> u64 {
-        clock::DetClock::sub_ticks_to_work_units(self.work_sub_ticks)
+    /// Clears any active objective override, reverting eagerly to the base model's objective.
+    pub fn clear_objective_override(&mut self) {
+        let _ = self.problem.clear_obj_override();
     }
 
-    /// Returns the active simplex policy.
+    /// Live active cut rows mapped to their [`CutId`]s (always matching [`Self::active_cut_count`]).
     #[must_use]
-    pub const fn policy(&self) -> &simplex_policy::SimplexPolicy {
+    pub fn active_cuts(&self) -> Vec<(LpRow, CutId)> {
+        self.problem.active_cuts()
+    }
+
+    /// Immutable base LP model.
+    #[must_use]
+    pub fn model(&self) -> &Model {
+        self.problem.base_model()
+    }
+
+    /// Solver policy backing this session.
+    #[must_use]
+    pub const fn policy(&self) -> &Policy {
         &self.policy
     }
 
-    /// Sets how the two engines racing on a cold solve run: side by side given two or more
-    /// workers, otherwise in turn. Solutions, work and pivots are the same either way.
-    ///
-    /// Every solve asks for a nested executor again, so a session handed to a worker of a running
-    /// epoch solves inline there.
-    pub fn set_execution(&mut self, execution: exec::Execution) {
-        self.execution = execution;
-    }
-
-    // The executor a solve starting on this thread may use: one worker for each racing engine.
-    fn nested_execution(&self) -> exec::Execution {
-        let engines = exec::WorkerCount::new(2).unwrap_or(exec::WorkerCount::ONE);
-
-        self.execution.sub_executor(engines)
-    }
-
-    /// Returns a read-only borrow of the underlying simplex session.
+    /// Number of currently active appended cut rows.
     #[must_use]
-    pub const fn inner_session(&self) -> &simplex_session::Session {
-        &self.session
+    pub const fn active_cut_count(&self) -> usize {
+        self.problem.active_cut_count()
     }
 
-    /// Returns a read-only borrow of the active scaled mirror model.
+    /// Captures a reversible backtrack mark for bound tightenings.
     #[must_use]
-    pub const fn mirror(&self) -> &SessionModel {
-        &self.model
+    pub const fn mark(&self) -> TrailMark {
+        self.problem.mark()
     }
 
-    /// Returns the active unscaled exact bounds of `var`, or `None` if unknown.
-    #[must_use]
-    pub fn bounds(&self, var: crate::Var) -> Option<scale::EndpointPair<number::Rational>> {
-        self.model.unscaled_bounds(var)
+    /// Reverts all bound tightenings after `mark` (eagerly patching scaled bounds when clean).
+    pub fn undo(&mut self, mark: TrailMark) {
+        self.problem.undo(mark);
     }
 
-    /// Appends a rational constraint `lower <= terms <= upper` in place, keeping the warm basis.
-    pub fn add_rational_row(
+    /// Tightens one bound side of structural variable `col`, returning `Ok(true)` if changed.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`] or [`Error::InvalidBound`].
+    pub fn tighten_col(
         &mut self,
-        terms: &[(crate::Var, number::Rational)],
-        lower: Option<number::Rational>,
-        upper: Option<number::Rational>,
-    ) -> Result<crate::Row, crate::LpError> {
-        self.phase = SessionPhase::Modified;
-        model::append_rational_row(
-            &mut self.model,
-            &mut self.session,
-            terms,
-            lower.as_ref(),
-            upper.as_ref(),
-        )
+        col: LpCol,
+        side: BoundSide,
+        bound: Endpoint<i64>,
+    ) -> Result<bool, Error> {
+        self.problem.tighten_col(col, side, bound)
     }
 
-    /// Replaces the active objective in place while retaining the warm basis.
-    pub fn replace_objective(
+    /// Tightens one bound side of base constraint row `row`, returning `Ok(true)` if changed.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::Capacity`], or [`Error::InvalidBound`].
+    pub fn tighten_row(
         &mut self,
-        sense: crate::LpSense,
-        terms: &[(crate::Var, number::Rational)],
-        constant: &number::Rational,
-    ) -> Result<(), crate::LpError> {
-        self.phase = SessionPhase::Modified;
-        model::replace_objective(&mut self.model, &mut self.session, sense, terms, constant)
-    }
-}
-
-impl crate::ExactLpRelaxation for ExactLpSession {
-    fn solve(
-        &mut self,
-        opts: &crate::LpOptions,
-        clock: &mut clock::DetClock,
-    ) -> Result<crate::LpSolution, crate::LpError> {
-        self.solve_inner(opts, clock)
+        row: LpRow,
+        side: BoundSide,
+        bound: Endpoint<i64>,
+    ) -> Result<bool, Error> {
+        self.problem.tighten_row(row, side, bound)
     }
 
-    fn tighten_bound(
+    /// Appends a validated integer cut row enforced on subsequent solves and probes.
+    /// # Errors
+    /// Returns [`Error::InvalidBound`], [`Error::InvalidModel`], [`Error::DimensionMismatch`], or
+    /// [`Error::Capacity`].
+    pub fn add_row(
         &mut self,
-        var: crate::Var,
-        side: crate::Side,
-        value: &number::Rational,
-    ) -> Result<crate::Tightened, crate::LpError> {
-        self.phase = SessionPhase::Modified;
-        trail::tighten_bound(
-            trail::TrailState {
-                model: &mut self.model,
-                session: &mut self.session,
-                policy: self.policy,
-                trail: &mut self.trail,
-                next_trail_stamp: &mut self.next_trail_stamp,
-                pivots_offset: &mut self.pivots_offset,
-            },
-            var,
-            side,
-            value,
-        )
+        bounds: Interval<i64>,
+        entries: &[(LpCol, i64)],
+    ) -> Result<CutId, Error> {
+        self.problem.add_row(bounds, entries)
     }
 
-    fn add_cut_row(
+    /// Deactivates cut row `id`, returning `Ok(true)` if it transitioned to inactive.
+    /// # Errors
+    /// Returns [`Error::UnknownCut`] if `id` does not exist.
+    pub fn deactivate_row(&mut self, id: CutId) -> Result<bool, Error> {
+        self.problem.deactivate_row(id)
+    }
+
+    /// Compacts inactive cut rows without recycling [`CutId`]s and returns the number removed.
+    pub fn compact_rows(&mut self) -> usize {
+        self.problem.compact_rows()
+    }
+
+    /// Atomically validates and appends a batch of integer cut rows, deferring materialization
+    /// until the next solve, probe, or view call.
+    /// # Errors
+    /// Returns [`Error::InvalidBound`], [`Error::InvalidModel`], [`Error::DimensionMismatch`], or
+    /// [`Error::Capacity`].
+    pub fn add_rows(&mut self, rows: &[CutRow<'_>]) -> Result<Vec<CutId>, Error> {
+        self.problem.add_rows(rows)
+    }
+
+    /// Atomically validates and deactivates a batch of cut rows, returning the count that
+    /// transitioned to inactive.
+    /// # Errors
+    /// Returns [`Error::UnknownCut`] if any `id` does not exist.
+    pub fn deactivate_rows(&mut self, ids: &[CutId]) -> Result<usize, Error> {
+        self.problem.deactivate_rows(ids)
+    }
+
+    /// Materializes pending cut updates and captures a cloneable snapshot of the active basis
+    /// partition.
+    /// # Errors
+    /// Returns [`Error`] if pending cut materialization fails.
+    pub fn basis_snapshot(&mut self) -> Result<BasisSnapshot, Error> {
+        self.problem.ensure_materialized(&self.policy)?;
+        Ok(self.problem.warm().basis_snapshot())
+    }
+
+    /// Restores `snapshot` into the session basis atomically, sanitizing statuses and invalidating
+    /// cached LU factors and edge weights.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`] if `snapshot` does not match the active dimensions.
+    pub fn restore_basis(&mut self, snapshot: &BasisSnapshot) -> Result<(), Error> {
+        self.problem.restore_basis(snapshot, &self.policy)
+    }
+
+    /// Materializes pending cut updates and returns a read-only view of the active basis,
+    /// partition statuses, exact tableau rows, and iterates.
+    /// # Errors
+    /// Returns [`Error`] if pending cut materialization fails.
+    pub fn tableau_view(&mut self) -> Result<TableauView<'_>, Error> {
+        self.problem.ensure_materialized(&self.policy)?;
+        Ok(TableauView {
+            core: self.problem.active_core(),
+            state: self.problem.warm().engine(),
+            base_rows: self.problem.base_model().row_count(),
+            active_cuts: self.problem.materialized_cuts(),
+        })
+    }
+
+    /// Extracts the unscaled nonbasic tableau row `(B^{-1} A_N)[pos, :]` into internal reusable
+    /// scratch storage (zero per-call `Vec<Col>` allocation).
+    /// # Errors
+    /// Returns [`Error::NumericalFailure`], [`Error::DimensionMismatch`], [`Error::Capacity`], or
+    /// [`Error::LimitReached`].
+    pub fn extract_tableau_row(
         &mut self,
-        terms: &[(crate::Var, number::Rational)],
-        range: Option<domain::Range>,
-    ) -> Result<crate::Row, crate::LpError> {
-        self.phase = SessionPhase::Modified;
-        let (lower, upper) = match range {
-            Some(r) => {
-                let (lo, hi) = r.bounds();
-                (
-                    lo.map(|v| number::Rational::from(i128::from(v))),
-                    hi.map(|v| number::Rational::from(i128::from(v))),
-                )
+        pos: Position,
+        control: &mut RunControl<'_>,
+    ) -> Result<&[(Col, f64)], Error> {
+        self.problem.ensure_materialized(&self.policy)?;
+        let lp = self.problem.active_lp();
+        let scaling = self.problem.active_core().scaling();
+        let basis = self.problem.warm().basis();
+        basis.extract_tableau_row(
+            lp,
+            pos,
+            &self.policy,
+            &mut self.ws.work_row,
+            &mut self.ws.solve,
+            control,
+        )?;
+        self.tab_out.clear();
+        let touched = self.ws.work_row.touched();
+        self.tab_out.reserve(touched.len());
+        if scaling.limit() == 0 {
+            for &col in touched {
+                let val = self.ws.work_row.get(col).ok_or(Error::DimensionMismatch)?;
+                self.tab_out.push((col, val));
             }
-            None => (None, None),
-        };
-        if range.is_none() {
-            let slot =
-                u32::try_from(self.model.num_rows()).map_err(|_| crate::LpError::Overflow)?;
-            self.model.push_empty_row();
-            return Ok(crate::Row::from_slot(slot));
+        } else {
+            let basic_col = basis
+                .partition()
+                .basic_col(pos)
+                .ok_or(Error::DimensionMismatch)?;
+            let basic_exp = scaling.primal_scale_exp(basic_col)?;
+            for &col in touched {
+                let val = self.ws.work_row.get(col).ok_or(Error::DimensionMismatch)?;
+                let col_exp = scaling.primal_scale_exp(col)?;
+                self.tab_out.push((col, mul_pow2(val, basic_exp - col_exp)));
+            }
         }
-        model::append_rational_row(
-            &mut self.model,
-            &mut self.session,
-            terms,
-            lower.as_ref(),
-            upper.as_ref(),
-        )
+        Ok(&self.tab_out)
     }
 
-    fn mark(&mut self) -> crate::Mark {
-        crate::Mark::new(
-            self.solver_id,
-            self.model.scale_gen(),
-            self.trail.len(),
-            self.trail.last().map(trail::TrailEntry::stamp),
-            self.session.mark(),
-        )
+    /// Materializes pending cut updates and computes the exact nonbasic tableau row
+    /// `(B^{-1} A_N)[pos, :]` over [`CertValue`].
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
+    /// [`Error::LimitReached`].
+    pub fn extract_exact_tableau_row(
+        &mut self,
+        pos: Position,
+        control: &mut RunControl<'_>,
+    ) -> Result<Vec<(Col, CertValue)>, Error> {
+        self.tableau_view()?.extract_exact_tableau_row(pos, control)
     }
 
-    fn restore(&mut self, mark: crate::Mark) -> Result<(), crate::LpError> {
-        trail::restore(
-            self.solver_id,
-            &mut self.model,
-            &mut self.session,
-            self.policy,
-            &mut self.trail,
-            &mut self.pivots_offset,
-            mark,
-        )
+    /// Executes a single-pass warm dual simplex probe (no concurrency, no recovery ladder),
+    /// always restoring the pre-probe basis factor, iterate, weights, and cold-basis flag before
+    /// returning.
+    /// # Errors
+    /// Propagates non-recoverable structural errors.
+    pub fn probe_dual(&mut self, control: &mut RunControl<'_>) -> Result<LpOutcome, Error> {
+        let mut scratch = ProbeScratch::new();
+        self.probe_dual_exact(&mut scratch, control)
     }
 
-    fn estimated_kappa(&self) -> Option<f64> {
-        polish::estimated_kappa(
-            self.model.rows(),
-            self.model.col_ids(),
-            self.model.row_ids(),
-            &self.session,
-        )
+    /// Reusable-scratch certified dual simplex probe restoring pre-probe state on return.
+    /// # Errors
+    /// Propagates non-recoverable structural errors.
+    pub fn probe_dual_exact(
+        &mut self,
+        scratch: &mut ProbeScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
+        self.problem.ensure_materialized(&self.policy)?;
+        self.save_probe_state(scratch);
+        let outcome = self.run_probe_dual_inner(scratch, control);
+        self.restore_probe_state(scratch);
+        outcome
     }
-}
 
-fn next_stamp(stamp: &mut u32, seen: &mut [u32]) -> u32 {
-    let next = stamp.wrapping_add(1);
-    if next == 0 {
-        seen.fill(0);
-        *stamp = 1;
-    } else {
-        *stamp = next;
+    /// Fast single-pass warm dual simplex probe returning an uncertified finite dual bound
+    /// (including objective offset) without rational certification, restoring pre-probe state via
+    /// `scratch` on return.
+    /// # Errors
+    /// Propagates non-recoverable structural errors.
+    pub fn probe_dual_bound(
+        &mut self,
+        scratch: &mut ProbeScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<ProbeBound, Error> {
+        self.problem.ensure_materialized(&self.policy)?;
+        self.save_probe_state(scratch);
+        let res = (|| -> Result<ProbeBound, Error> {
+            let (core, lp, view, warm) = self.problem.split_solve();
+            let ctx = SolveContext::new(lp, view, &self.policy)
+                .with_cost_exp(core.scaling().signed_cost_exp());
+            let phase = warm.run_dual(ctx, &mut scratch.ws, control)?;
+            let bound = match phase {
+                PhaseOutcome::Solved(()) => {
+                    ProbeBound::from_solved(lp, warm.engine(), view, core.scaling().cost_exp())?
+                }
+                PhaseOutcome::PrimalInfeasible { .. } => ProbeBound::Infeasible,
+                PhaseOutcome::DualInfeasible { .. } => ProbeBound::DualInfeasible,
+                PhaseOutcome::Stopped(kind) => ProbeBound::Stopped(kind),
+                PhaseOutcome::Breakdown(stage) => return Err(Error::NumericalFailure { stage }),
+            };
+            #[cfg(feature = "tracing")]
+            tracing::debug!(?bound, "probe_dual_bound complete");
+            Ok(bound)
+        })();
+        self.restore_probe_state(scratch);
+        res
     }
-    *stamp
-}
 
-pub(crate) fn map_simplex_append_err(err: simplex_session::rowset::Error) -> crate::LpError {
-    match err {
-        simplex_session::rowset::Error::Invariant(fault) => crate::map_simplex_invariant_err(fault),
-        other => crate::LpError::Simplex {
-            detail: other.to_string(),
-        },
+    fn save_probe_state(&self, scratch: &mut ProbeScratch) {
+        match &mut scratch.saved {
+            Some(dst) => dst.clone_from_warm(self.problem.warm()),
+            None => scratch.saved = Some(self.problem.snapshot_warm()),
+        }
     }
-}
 
-fn out_of_range_var_err(idx: usize) -> crate::LpError {
-    match u32::try_from(idx) {
-        Ok(raw_slot) => crate::LpError::UnknownVar(crate::Var::from_slot(raw_slot)),
-        Err(_) => crate::LpError::Overflow,
+    fn restore_probe_state(&mut self, scratch: &mut ProbeScratch) {
+        if let Some(saved) = scratch.saved.as_mut() {
+            self.problem.swap_probe_warm(saved);
+        }
+    }
+
+    fn run_probe_dual_inner(
+        &mut self,
+        scratch: &mut ProbeScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
+        let (core, lp, view, warm) = self.problem.split_solve();
+        let ctx = SolveContext::new(lp, view, &self.policy)
+            .with_cost_exp(core.scaling().signed_cost_exp());
+        let phase = warm.run_dual(ctx, &mut scratch.ws, control)?;
+        match Certifier::new(view, core.scaling(), warm.cert_input()).certify(phase, control)? {
+            CertResolution::Done(out) => Ok(out),
+            CertResolution::OptimalCertFailed | CertResolution::DualInfeasibleUncertified => {
+                match control.stop_reason() {
+                    Some(kind) => Ok(LpOutcome::stopped(
+                        kind,
+                        None,
+                        core.scaling()
+                            .unscale_primal_vec(warm.engine().iterate.primal()),
+                    )),
+                    None => Err(Error::NumericalFailure {
+                        stage: Stage::Certification,
+                    }),
+                }
+            }
+            CertResolution::ExactOverflow => Err(Error::ExactOverflow),
+            CertResolution::Breakdown(stage) => Err(Error::NumericalFailure { stage }),
+        }
+    }
+
+    /// Solves the active LP (including active bound tightenings and cut rows) deterministically
+    /// on the original model representation (preserving [`TableauView`] and warm-basis contracts).
+    /// # Errors
+    /// Propagates non-recoverable errors or [`Error::NumericalFailure`] when recovery exhausts.
+    pub fn solve(
+        &mut self,
+        exec: &Execution,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
+        let iters_before = control.tallies().iterations;
+        let work_before = control.tallies().work.get();
+        let solved = self
+            .problem
+            .solve(&mut self.ws, &self.policy, exec, control)?;
+        self.last_stats = LpStats {
+            engine: Some(solved.engine),
+            iterations: control.tallies().iterations.saturating_sub(iters_before),
+            work: Work::new(control.tallies().work.get().saturating_sub(work_before)),
+        };
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+            engine = ?self.last_stats.engine,
+            iterations = self.last_stats.iterations,
+            work = self.last_stats.work.get(),
+            "session solve complete"
+        );
+        Ok(solved.outcome)
+    }
+
+    /// Solves the active LP reusing caller-owned workspace `ws` to avoid per-session scratch
+    /// allocations.
+    /// # Errors
+    /// Propagates non-recoverable errors or [`Error::NumericalFailure`] when recovery exhausts.
+    pub fn solve_with_workspace(
+        &mut self,
+        exec: &Execution,
+        ws: &mut SimplexWorkspace,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
+        std::mem::swap(&mut self.ws, ws);
+        let res = self.solve(exec, control);
+        std::mem::swap(&mut self.ws, ws);
+        res
     }
 }

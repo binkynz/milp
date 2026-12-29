@@ -1,0 +1,66 @@
+name: Pages
+
+on:
+  push:
+    branches: ["main", "v2"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Rustdoc & WASM Demo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - name: Build documentation and site bundle
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          if ls crates/*/Cargo.toml >/dev/null 2>&1; then
+            just doc
+            cp -r target/doc _site/doc
+            printf '<meta http-equiv="refresh" content="0; url=doc/milp/index.html">\n' > _site/index.html
+          else
+            printf '<!doctype html><html><body><h1>milp</h1><p>Documentation will publish once workspace crates are added.</p></body></html>\n' > _site/index.html
+          fi
+          if [ -f examples/wasm/Cargo.toml ]; then
+            just wasm-demo
+            if [ -d examples/wasm/pkg ]; then
+              mkdir -p _site/demo
+              cp -r examples/wasm/pkg _site/demo/pkg
+              if [ -f examples/wasm/index.html ]; then
+                cp examples/wasm/index.html _site/demo/index.html
+              fi
+            fi
+          fi
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

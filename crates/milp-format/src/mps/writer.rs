@@ -1,540 +1,294 @@
-//! Canonical MPS text serializer matching the reader's grammar.
+//! Canonical free-format MPS writer.
+//!
+//! Every record names its vector and carries one value, columns without coefficients keep an
+//! explicit zero, and integer columns without an upper bound say so, because some dialects
+//! default them to one. Reading the text back yields the same model with merged terms.
 
-use std::fmt::Write as _;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::Write as _;
-use std::path::Path;
 
-use milp_core::raw as core_raw;
-use milp_exact::decimal;
+use milp_core::coord::OrigCol;
+use milp_core::domain::{Endpoint, ObjSense, VarKind};
+use milp_core::index::IndexVec;
+use milp_core::raw::{RawColumn, RawConstraint, RawObjective, RawProblem};
+use milp_exact::Rational;
+use milp_exact::decimal::Decimal;
 
-use crate::mps;
+use super::card::MARKER;
+use crate::error::{Error, Format};
 
-pub(super) fn text(mps: &mps::Mps) -> Result<String, mps::Error> {
-    Formatter::new(mps).text()
+/// Row ready for output, objective included.
+struct Line<'a> {
+    name: &'a str,
+    kind: char,
+    rhs: Rational,
+    range: Option<Rational>,
 }
 
-pub(super) fn write(mps: &mps::Mps, path: &Path) -> Result<(), mps::Error> {
-    let io = |source| mps::Error::Io {
-        path: path.display().to_string(),
-        source,
-    };
-    let text = text(mps)?;
-    let gzipped = path.extension().is_some_and(|extension| extension == "gz");
-
-    if !gzipped {
-        return fs::write(path, text).map_err(io);
-    }
-
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    encoder.write_all(text.as_bytes()).map_err(io)?;
-    fs::write(path, encoder.finish().map_err(io)?).map_err(io)
-}
-
-// The text of an MPS file, in the form the reader reads back to the same Mps.
-struct Formatter<'m> {
-    mps: &'m mps::Mps,
-    fixed_width: bool,
-    out: String,
-    scratch: String,
-}
-
-impl<'m> Formatter<'m> {
-    // A three-field column line with this second field is a marker line.
-    const MARKER: &'static str = "'MARKER'";
-    const FIXED_NAME_WIDTH: usize = 8;
-    const FIXED_VALUE_WIDTH: usize = 12;
-
-    fn new(mps: &'m mps::Mps) -> Formatter<'m> {
-        let has_ws = |name: &str| name.bytes().any(|b| b.is_ascii_whitespace());
-        let fixed_width = mps.rows().iter().any(|row| has_ws(&row.name))
-            || mps.columns().iter().any(|column| has_ws(&column.name))
-            || mps.sos().iter().any(|sos| has_ws(&sos.name));
-        let col_entries: usize = mps.columns().iter().map(|c| c.entries.len()).sum();
-        let line_est = mps
-            .rows()
-            .len()
-            .saturating_add(col_entries)
-            .saturating_add(mps.rhs().len())
-            .saturating_add(mps.ranges().len())
-            .saturating_add(mps.bounds().len())
-            .saturating_add(mps.indicators().len())
-            .saturating_add(mps.sos().len())
-            .saturating_add(16);
-        Formatter {
-            mps,
-            fixed_width,
-            out: String::with_capacity(line_est.saturating_mul(28)),
-            scratch: String::new(),
+impl<'a> Line<'a> {
+    fn objective(objective: &'a RawObjective) -> Line<'a> {
+        Line {
+            name: &objective.name,
+            kind: 'N',
+            rhs: -&objective.offset,
+            range: None,
         }
     }
 
-    pub(super) fn text(mut self) -> Result<String, mps::Error> {
-        self.out.push_str("NAME          ");
-        self.out.push_str(self.mps.name());
-        self.out.push('\n');
-        if self.mps.sense() == mps::Sense::Maximise {
-            self.out.push_str("OBJSENSE\n    MAX\n");
+    fn row(name: &'a str, constraint: &RawConstraint) -> Line<'a> {
+        let (kind, rhs, range) = match constraint {
+            RawConstraint::Le(rhs) => ('L', rhs.clone(), None),
+            RawConstraint::Eq(rhs) => ('E', rhs.clone(), None),
+            RawConstraint::Ge(rhs) => ('G', rhs.clone(), None),
+            RawConstraint::Range { lower, upper } => ('G', lower.clone(), Some(upper - lower)),
+            RawConstraint::Free => ('N', Rational::ZERO, None),
+        };
+        Line {
+            name,
+            kind,
+            rhs,
+            range,
         }
-        if let Some(objname) = self.mps.objname() {
-            self.out.push_str("OBJNAME\n    ");
-            self.out.push_str(objname);
-            self.out.push('\n');
-        }
-
-        self.out.push_str("ROWS\n");
-        for row in self.mps.rows() {
-            self.check_name(&row.name)?;
-            self.out.push(' ');
-            self.out.push_str(row.kind.token());
-            self.out.push_str("  ");
-            self.out.push_str(&row.name);
-            self.out.push('\n');
-        }
-
-        self.out.push_str("COLUMNS\n");
-        self.write_columns()?;
-
-        self.out.push_str("RHS\n");
-        for entry in self.mps.rhs() {
-            let row_name = self.row(entry.row)?;
-            self.check_name(row_name)?;
-            self.out.push_str("    RHS       ");
-            push_padded(&mut self.out, row_name, Formatter::FIXED_NAME_WIDTH);
-            self.out.push_str("  ");
-            self.push_decimal(row_name, &entry.value)?;
-            self.out.push('\n');
-        }
-
-        if !self.mps.ranges().is_empty() {
-            self.out.push_str("RANGES\n");
-            for entry in self.mps.ranges() {
-                let row_name = self.row(entry.row)?;
-                self.check_name(row_name)?;
-                self.out.push_str("    RNG       ");
-                push_padded(&mut self.out, row_name, Formatter::FIXED_NAME_WIDTH);
-                self.out.push_str("  ");
-                self.push_decimal(row_name, &entry.value)?;
-                self.out.push('\n');
-            }
-        }
-
-        if !self.mps.bounds().is_empty() {
-            self.out.push_str("BOUNDS\n");
-            for bound in self.mps.bounds() {
-                self.push_bound(bound)?;
-            }
-        }
-
-        if !self.mps.indicators().is_empty() {
-            self.out.push_str("INDICATORS\n");
-            for indicator in self.mps.indicators() {
-                self.push_indicator(indicator)?;
-            }
-        }
-
-        if !self.mps.sos().is_empty() {
-            self.out.push_str("SOS\n");
-            for sos in self.mps.sos() {
-                self.push_sos(sos)?;
-            }
-        }
-
-        self.out.push_str("ENDATA\n");
-        Ok(self.out)
     }
+}
 
-    fn write_columns(&mut self) -> Result<(), mps::Error> {
-        let mut marker = core_raw::RawVarKind::Continuous;
+/// Coefficients of each column, keyed by output row.
+struct Matrix(IndexVec<OrigCol, BTreeMap<usize, Rational>>);
 
-        for column in self.mps.columns() {
-            if column.kind != marker {
-                let token = match column.kind {
-                    core_raw::RawVarKind::Integer => "'INTORG'",
-                    core_raw::RawVarKind::Continuous => "'INTEND'",
-                };
-                self.out.push_str("    MARKER    'MARKER'    ");
-                self.out.push_str(token);
-                self.out.push('\n');
-                marker = column.kind;
-            }
-            // A column is declared only by its entry lines; the reader drops this zero again.
-            if column.entries.is_empty() {
-                let row = self.mps.rows().first().ok_or(mps::Error::Unwritable {
-                    column: column.name.clone(),
-                    reason: "it has no entries and the file has no row to declare it on",
+impl Matrix {
+    /// Transposes objective and rows, adding up repeated terms.
+    fn transpose(problem: &RawProblem) -> Result<Matrix, Error> {
+        let mut cols: IndexVec<OrigCol, BTreeMap<usize, Rational>> =
+            IndexVec::with_capacity(problem.cols.len());
+        for _ in problem.cols.iter() {
+            cols.push(BTreeMap::new())
+                .map_err(|err| Error::CapacityExceeded {
+                    kind: crate::error::SymbolKind::Column,
+                    count: err.count,
+                    max: err.max,
                 })?;
-                self.push_entry(&column.name, &row.name, &decimal::Decimal::integer(0))?;
-            }
-            for entry in &column.entries {
-                self.push_entry(&column.name, self.row(entry.row)?, &entry.value)?;
+        }
+        let rows = problem.rows.iter().map(|(_, row)| &row.terms);
+        let all = problem.objectives.iter().map(|obj| &obj.terms).chain(rows);
+        for (row, terms) in all.enumerate() {
+            for (col, value) in terms {
+                if let Some(column) = cols.get_mut(*col) {
+                    *column.entry(row).or_default() += value;
+                }
             }
         }
-        if marker == core_raw::RawVarKind::Integer {
-            self.out.push_str("    MARKER    'MARKER'    'INTEND'\n");
-        }
+        Ok(Matrix(cols))
+    }
+}
 
-        Ok(())
+/// Canonical free-format MPS writer.
+#[derive(Debug)]
+pub struct Writer {
+    out: Vec<u8>,
+}
+
+impl Writer {
+    /// Renders a whole model, so an unsupported one produces no partial output.
+    pub(super) fn render(problem: &RawProblem) -> Result<Vec<u8>, Error> {
+        Self::check_model(problem)?;
+        let objective = problem.objectives.first();
+        let lines: Vec<Line<'_>> = objective
+            .map(Line::objective)
+            .into_iter()
+            .chain(
+                problem
+                    .rows
+                    .iter()
+                    .map(|(_, row)| Line::row(&row.name, &row.constraint)),
+            )
+            .collect();
+
+        let mut writer = Writer { out: Vec::new() };
+        if problem.name.is_empty() {
+            writer.line(format_args!("NAME"))?;
+        } else {
+            writer.line(format_args!("NAME {}", problem.name))?;
+        }
+        if let Some(objective) = objective {
+            let sense = match objective.sense {
+                ObjSense::Minimize => "MIN",
+                ObjSense::Maximize => "MAX",
+            };
+            writer.line(format_args!("OBJSENSE\n    {sense}"))?;
+        }
+        writer.line(format_args!("ROWS"))?;
+        for line in &lines {
+            writer.line(format_args!(" {}  {}", line.kind, line.name))?;
+        }
+        writer.columns(problem, &lines)?;
+        writer.vector("RHS", "RHS", &lines, |line| {
+            (!line.rhs.is_zero()).then_some(&line.rhs)
+        })?;
+        writer.vector("RANGES", "RNG", &lines, |line| line.range.as_ref())?;
+        writer.line(format_args!("BOUNDS"))?;
+        for (_, column) in problem.cols.iter() {
+            writer.bounds(column)?;
+        }
+        writer.line(format_args!("ENDATA"))?;
+        Ok(writer.out)
     }
 
-    fn push_decimal(&mut self, owner: &str, value: &decimal::Decimal) -> Result<(), mps::Error> {
-        if !self.fixed_width {
-            let _ = write!(&mut self.out, "{value}");
-            return Ok(());
-        }
-        self.scratch.clear();
-        let _ = write!(&mut self.scratch, "{value}");
-        if self.scratch.len() <= Formatter::FIXED_VALUE_WIDTH {
-            self.out.push_str(&self.scratch);
-            return Ok(());
-        }
-        let exp = value.exponent();
-        if exp != 0 {
-            let sign = if value.is_negative() { "-" } else { "" };
-            let abs_val = value.abs();
-            self.scratch.clear();
-            let _ = write!(&mut self.scratch, "{sign}{}e{exp}", abs_val.mantissa());
-            if self.scratch.len() <= Formatter::FIXED_VALUE_WIDTH {
-                self.out.push_str(&self.scratch);
-                return Ok(());
-            }
-            // Rebuild plain form for leading-zero stripping check below.
-            self.scratch.clear();
-            let _ = write!(&mut self.scratch, "{value}");
-        }
-        if let Some(frac) = self.scratch.strip_prefix("0.") {
-            if 1_usize.saturating_add(frac.len()) <= Formatter::FIXED_VALUE_WIDTH {
-                self.out.push('.');
-                self.out.push_str(frac);
-                return Ok(());
-            }
-        } else if let Some(frac) = self.scratch.strip_prefix("-0.")
-            && 2_usize.saturating_add(frac.len()) <= Formatter::FIXED_VALUE_WIDTH
-        {
-            self.out.push_str("-.");
-            self.out.push_str(frac);
-            return Ok(());
-        }
-        Err(mps::Error::Unwritable {
-            column: owner.to_owned(),
-            reason: "value exceeds the 12-character fixed-width MPS field",
+    fn line(&mut self, text: fmt::Arguments<'_>) -> Result<(), Error> {
+        writeln!(self.out, "{text}").map_err(|source| Error::Io {
+            context: "MPS formatting",
+            source,
         })
     }
 
-    fn check_name(&self, name: &str) -> Result<(), mps::Error> {
-        if !self.fixed_width {
-            return Ok(());
-        }
-        if !name.is_ascii() {
-            return Err(mps::Error::Unwritable {
-                column: name.to_owned(),
-                reason: "name contains non-ASCII characters in fixed-width MPS mode",
-            });
-        }
-        if name.bytes().any(|b| !b.is_ascii_graphic() && b != b' ') {
-            return Err(mps::Error::Unwritable {
-                column: name.to_owned(),
-                reason: "name contains control characters in fixed-width MPS mode",
-            });
-        }
-        if name.starts_with(' ') || name.ends_with(' ') {
-            return Err(mps::Error::Unwritable {
-                column: name.to_owned(),
-                reason: "name has leading or trailing spaces in fixed-width MPS mode",
-            });
-        }
-        if name.len() > Formatter::FIXED_NAME_WIDTH {
-            return Err(mps::Error::Unwritable {
-                column: name.to_owned(),
-                reason: "name exceeds the 8-character fixed-width MPS field",
-            });
-        }
-
-        Ok(())
-    }
-
-    fn push_entry(
-        &mut self,
-        column: &str,
-        row: &str,
-        value: &decimal::Decimal,
-    ) -> Result<(), mps::Error> {
-        self.check_name(column)?;
-        self.check_name(row)?;
-        // A zero pair in front keeps an entry on a row named like the marker off the marker form;
-        // the reader drops the zero.
-        self.out.push_str("    ");
-        push_padded(&mut self.out, column, Formatter::FIXED_NAME_WIDTH);
-        self.out.push_str("  ");
-        push_padded(&mut self.out, row, Formatter::FIXED_NAME_WIDTH);
-        self.out.push_str("  ");
-        if row == Formatter::MARKER {
-            self.out.push_str("0              ");
-            push_padded(&mut self.out, row, Formatter::FIXED_NAME_WIDTH);
-            self.out.push_str("  ");
-        }
-        self.push_decimal(column, value)?;
-        self.out.push('\n');
-        Ok(())
-    }
-
-    fn push_bound(&mut self, bound: &mps::Bound) -> Result<(), mps::Error> {
-        let kind = bound.kind.token();
-        let column = self.column_name(bound.column)?;
-        self.check_name(column)?;
-
-        match (&bound.value, bound.kind) {
-            (Some(value), _) => {
-                self.out.push(' ');
-                self.out.push_str(kind);
-                self.out.push_str(" BND       ");
-                push_padded(&mut self.out, column, Formatter::FIXED_NAME_WIDTH);
-                self.out.push_str("  ");
-                self.push_decimal(column, value)?;
-                self.out.push('\n');
+    fn columns(&mut self, problem: &RawProblem, lines: &[Line<'_>]) -> Result<(), Error> {
+        let matrix = Matrix::transpose(problem)?;
+        self.line(format_args!("COLUMNS"))?;
+        let mut integral = false;
+        for (col, column) in problem.cols.iter() {
+            if column.kind.is_integral() != integral {
+                integral = !integral;
+                let keyword = if integral { "'INTORG'" } else { "'INTEND'" };
+                self.line(format_args!("    MARKER  {MARKER}  {keyword}"))?;
             }
-            // Two fields after BV read as a column and its value when they can, so the
-            // column stands alone.
-            (None, mps::Limit::Binary) => {
-                self.out.push(' ');
-                self.out.push_str(kind);
-                self.out.push(' ');
-                self.out.push_str(column);
-                self.out.push('\n');
-            }
-            // The reader reads the two fields of a valued bound as a column and its value.
-            (None, limit) if limit.valued() => {
-                return Err(mps::Error::Unwritable {
-                    column: column.to_owned(),
-                    reason: "an UP, LO, FX, UI or LI bound on it has no value",
-                });
-            }
-            (None, _) => {
-                self.out.push(' ');
-                self.out.push_str(kind);
-                self.out.push_str(" BND       ");
-                self.out.push_str(column);
-                self.out.push('\n');
-            }
-        }
-        Ok(())
-    }
-
-    fn push_indicator(&mut self, indicator: &mps::Indicator) -> Result<(), mps::Error> {
-        let row = self.row(indicator.row)?;
-        let column = self.column_name(indicator.column)?;
-        self.check_name(row)?;
-        self.check_name(column)?;
-        let trigger = indicator.active_on.value();
-
-        self.out.push_str(" IF ");
-        push_padded(&mut self.out, row, Formatter::FIXED_NAME_WIDTH);
-        self.out.push_str("  ");
-        push_padded(&mut self.out, column, Formatter::FIXED_NAME_WIDTH);
-        self.out.push_str("  ");
-        let _ = writeln!(&mut self.out, "{trigger}");
-        Ok(())
-    }
-
-    fn push_sos(&mut self, sos: &mps::Sos) -> Result<(), mps::Error> {
-        let kind = sos.kind.token();
-        let owner = if sos.name.is_empty() { kind } else { &sos.name };
-        if !sos.name.is_empty() {
-            self.check_name(&sos.name)?;
-        }
-        self.out.push(' ');
-        self.out.push_str(kind);
-        match (sos.name.is_empty(), &sos.priority) {
-            (true, None) => {}
-            (true, Some(priority)) => {
-                self.out.push_str("                     ");
-                self.push_decimal(owner, priority)?;
-            }
-            (false, None) => {
-                self.out.push(' ');
-                self.out.push_str(&sos.name);
-            }
-            (false, Some(priority)) => {
-                self.out.push(' ');
-                push_padded(&mut self.out, &sos.name, Formatter::FIXED_NAME_WIDTH);
-                self.out.push_str("            ");
-                self.push_decimal(owner, priority)?;
-            }
-        }
-        self.out.push('\n');
-        for entry in &sos.entries {
-            let column = self.column_name(entry.column)?;
-            self.check_name(column)?;
-            self.out.push_str("    ");
-            match &entry.weight {
-                Some(weight) => {
-                    push_padded(&mut self.out, column, Formatter::FIXED_NAME_WIDTH);
-                    self.out.push_str("            ");
-                    self.push_decimal(column, weight)?;
+            let mut empty = true;
+            for (&row, value) in matrix.0.get(col).into_iter().flatten() {
+                if let (Some(line), false) = (lines.get(row), value.is_zero()) {
+                    let value = Self::decimal(value)?;
+                    self.line(format_args!("    {}  {}  {value}", column.name, line.name))?;
+                    empty = false;
                 }
-                None => self.out.push_str(column),
             }
-            self.out.push('\n');
+            if empty {
+                let line = lines
+                    .first()
+                    .ok_or_else(|| Self::unsupported("columns without a row or objective"))?;
+                self.line(format_args!("    {}  {}  0", column.name, line.name))?;
+            }
         }
-
+        if integral {
+            self.line(format_args!("    MARKER  {MARKER}  'INTEND'"))?;
+        }
         Ok(())
     }
 
-    fn column_name(&self, index: usize) -> Result<&'m str, mps::Error> {
-        self.mps
-            .columns()
-            .get(index)
-            .map(|column| column.name.as_str())
-            .ok_or(mps::Error::Dangling {
-                what: "column",
-                index,
-            })
+    fn vector<'l>(
+        &mut self,
+        section: &str,
+        set: &str,
+        lines: &'l [Line<'_>],
+        value: impl Fn(&'l Line<'_>) -> Option<&'l Rational>,
+    ) -> Result<(), Error> {
+        self.line(format_args!("{section}"))?;
+        for line in lines {
+            if let Some(value) = value(line) {
+                let value = Self::decimal(value)?;
+                self.line(format_args!("    {set}  {}  {value}", line.name))?;
+            }
+        }
+        Ok(())
     }
 
-    fn row(&self, index: usize) -> Result<&'m str, mps::Error> {
-        self.mps
-            .rows()
-            .get(index)
-            .map(|row| row.name.as_str())
-            .ok_or(mps::Error::Dangling { what: "row", index })
+    fn bounds(&mut self, column: &RawColumn) -> Result<(), Error> {
+        let name = &column.name;
+        let binary = column.kind == VarKind::Binary;
+        if binary {
+            self.line(format_args!(" BV BND  {name}"))?;
+        }
+        match (column.bounds.lower(), column.bounds.upper()) {
+            (Endpoint::Finite(lower), Endpoint::Finite(upper)) if lower == upper => {
+                let value = Self::decimal(lower)?;
+                return self.line(format_args!(" FX BND  {name}  {value}"));
+            }
+            (Endpoint::Unbounded, Endpoint::Unbounded) => {
+                return self.line(format_args!(" FR BND  {name}"));
+            }
+            _ => {}
+        }
+        match column.bounds.lower() {
+            Endpoint::Unbounded => self.line(format_args!(" MI BND  {name}"))?,
+            Endpoint::Finite(lower) if lower.is_zero() => {}
+            Endpoint::Finite(lower) => {
+                let value = Self::decimal(lower)?;
+                self.line(format_args!(" LO BND  {name}  {value}"))?;
+            }
+        }
+        match column.bounds.upper() {
+            Endpoint::Finite(upper) if binary && *upper == Rational::ONE => {}
+            Endpoint::Finite(upper) => {
+                let value = Self::decimal(upper)?;
+                self.line(format_args!(" UP BND  {name}  {value}"))?;
+            }
+            Endpoint::Unbounded if column.kind == VarKind::Integer => {
+                self.line(format_args!(" PL BND  {name}"))?;
+            }
+            Endpoint::Unbounded => {}
+        }
+        Ok(())
     }
-}
-
-fn push_padded(out: &mut String, text: &str, width: usize) {
-    out.push_str(text);
-    let len = if text.is_ascii() {
-        text.len()
-    } else {
-        text.chars().count()
-    };
-    for _ in len..width {
-        out.push(' ');
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use milp_core::raw as core_raw;
-    use milp_exact::decimal;
-
-    use crate::mps;
-
-    #[test]
-    fn writer_preserves_exact_padding_for_marker_row_and_sos_variants() {
-        let one = decimal::Decimal::integer(1);
-        let two = decimal::Decimal::integer(2);
-        let ten = decimal::Decimal::integer(10);
-        let rows = vec![mps::Row {
-            name: "'MARKER'".to_owned(),
-            kind: mps::Kind::Less,
-        }];
-        let cols = vec![
-            mps::Column {
-                name: "X1".to_owned(),
-                kind: core_raw::RawVarKind::Continuous,
-                entries: vec![mps::Entry {
-                    row: 0,
-                    value: one.clone(),
-                }],
-            },
-            mps::Column {
-                name: "X2".to_owned(),
-                kind: core_raw::RawVarKind::Continuous,
-                entries: vec![mps::Entry {
-                    row: 0,
-                    value: two.clone(),
-                }],
-            },
-        ];
-        let sos = vec![
-            mps::Sos {
-                kind: mps::SosKind::S1,
-                name: String::new(),
-                priority: Some(ten.clone()),
-                entries: vec![mps::SosEntry {
-                    column: 0,
-                    weight: Some(one),
-                }],
-            },
-            mps::Sos {
-                kind: mps::SosKind::S2,
-                name: "SSET".to_owned(),
-                priority: Some(ten),
-                entries: vec![mps::SosEntry {
-                    column: 1,
-                    weight: None,
-                }],
-            },
-        ];
-        let sections = mps::Sections::new(rows, cols, Vec::new(), Vec::new(), Vec::new());
-        let model = mps::Mps::new("EDGE".to_owned(), mps::Sense::Minimise, sections).with_sos(sos);
-        let text = model.text();
-        assert!(text.is_ok());
-        let text = text.unwrap_or_default();
-        assert!(
-            text.contains("    X1        'MARKER'  0              'MARKER'  1\n"),
-            "marker-named row padding mismatch:\n{text}"
-        );
-        assert!(
-            text.contains(" S1                     10\n"),
-            "unnamed SOS with priority padding mismatch:\n{text}"
-        );
-        assert!(
-            text.contains(" S2 SSET                10\n"),
-            "named SOS with priority padding mismatch:\n{text}"
-        );
-        assert!(
-            text.contains("    X1                  1\n"),
-            "SOS entry with weight padding mismatch:\n{text}"
-        );
-        assert!(
-            text.contains("    X2\n"),
-            "SOS entry without weight mismatch:\n{text}"
-        );
+    /// Rejects models that the format cannot represent.
+    fn check_model(problem: &RawProblem) -> Result<(), Error> {
+        if problem.objectives.len() > 1 {
+            return Err(Self::unsupported("multiple objectives"));
+        }
+        if !problem.levels.is_empty() {
+            return Err(Self::unsupported("priority levels"));
+        }
+        problem.validate()?;
+        let free = |constraint: &RawConstraint| matches!(constraint, RawConstraint::Free);
+        if problem.objectives.is_empty()
+            && problem.rows.iter().any(|(_, row)| free(&row.constraint))
+        {
+            // The first free row would read back as the objective.
+            return Err(Self::unsupported("free rows without an objective"));
+        }
+        if problem.name.trim() != problem.name || problem.name.contains(char::is_control) {
+            return Err(Self::unsupported(
+                "model name with outer whitespace or controls",
+            ));
+        }
+        let rows = problem.rows.iter().map(|(_, row)| row.name.as_str());
+        let objectives = problem.objectives.iter().map(|obj| obj.name.as_str());
+        Self::check_names(objectives.chain(rows))?;
+        Self::check_names(problem.cols.iter().map(|(_, col)| col.name.as_str()))
     }
 
-    #[test]
-    fn writer_fixed_width_push_decimal_falls_back_from_sci_to_leading_zero_strip() {
-        // 0.12345678901 (13 chars plain):
-        //   sci = "12345678901e-11" (15 chars, > 12 -> fails sci check)
-        //   strip "0." -> ".12345678901" (12 chars, fits!).
-        // -0.1234567891 (13 chars plain):
-        //   sci = "-1234567891e-10" (15 chars, > 12 -> fails sci check)
-        //   strip "-0." -> "-.1234567891" (12 chars, fits!).
-        let pos = "0.12345678901".parse::<decimal::Decimal>();
-        let neg = "-0.1234567891".parse::<decimal::Decimal>();
-        assert!(pos.is_ok() && neg.is_ok());
-        let (Ok(pos), Ok(neg)) = (pos, neg) else {
-            return;
-        };
-        let rows = vec![mps::Row {
-            name: "R 1".to_owned(),
-            kind: mps::Kind::Less,
-        }];
-        let cols = vec![
-            mps::Column {
-                name: "C 1".to_owned(),
-                kind: core_raw::RawVarKind::Continuous,
-                entries: vec![mps::Entry { row: 0, value: pos }],
-            },
-            mps::Column {
-                name: "C 2".to_owned(),
-                kind: core_raw::RawVarKind::Continuous,
-                entries: vec![mps::Entry { row: 0, value: neg }],
-            },
-        ];
-        let sections = mps::Sections::new(rows, cols, Vec::new(), Vec::new(), Vec::new());
-        let model = mps::Mps::new("SCI".to_owned(), mps::Sense::Minimise, sections);
-        let text = model.text();
-        assert!(text.is_ok());
-        let text = text.unwrap_or_default();
-        assert!(
-            text.contains("    C 1       R 1       .12345678901\n"),
-            "expected positive leading-zero strip fallback:\n{text}"
-        );
-        assert!(
-            text.contains("    C 2       R 1       -.1234567891\n"),
-            "expected negative leading-zero strip fallback:\n{text}"
-        );
+    /// Rejects names of one namespace that would not read back as one distinct field.
+    fn check_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Error> {
+        let mut seen = BTreeSet::new();
+        for name in names {
+            if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err(Self::unsupported("empty names or names with whitespace"));
+            }
+            if name == MARKER {
+                return Err(Self::unsupported("names equal to the marker keyword"));
+            }
+            if !seen.insert(name) {
+                return Err(Self::unsupported("duplicate names"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Converts to a terminating decimal, which exists when the denominator is `2^a * 5^b`.
+    fn decimal(value: &Rational) -> Result<Decimal, Error> {
+        Decimal::try_from_rational(value).map_err(|err| match err {
+            milp_exact::decimal::Error::NonTerminating
+            | milp_exact::decimal::Error::InvalidLiteral => {
+                Self::unsupported("number without a finite decimal form")
+            }
+            milp_exact::decimal::Error::ScaleOutOfRange => {
+                Self::unsupported("number with a decimal exponent out of range")
+            }
+            _ => Self::unsupported("decimal conversion failed"),
+        })
+    }
+
+    const fn unsupported(feature: &'static str) -> Error {
+        Error::Unsupported {
+            format: Format::Mps,
+            feature,
+            line: None,
+        }
     }
 }

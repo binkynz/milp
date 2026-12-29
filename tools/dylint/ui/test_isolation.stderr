@@ -1,0 +1,180 @@
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field
+  --> $DIR/test_isolation.rs:61:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+   = note: `#[deny(cfg_test_in_prod)]` on by default
+
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field
+  --> $DIR/test_isolation.rs:63:5
+   |
+LL |     #[cfg(all(test, unix))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field
+  --> $DIR/test_isolation.rs:68:23
+   |
+LL | struct BadTupleStruct(#[cfg(test)] u32, u32);
+   |                       ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production enum variant
+  --> $DIR/test_isolation.rs:72:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field
+  --> $DIR/test_isolation.rs:75:9
+   |
+LL |         #[cfg(test)]
+   |         ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
+  --> $DIR/test_isolation.rs:82:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
+  --> $DIR/test_isolation.rs:85:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
+  --> $DIR/test_isolation.rs:87:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: `#[cfg(test)]` is not allowed on an expression inside a non-test function
+  --> $DIR/test_isolation.rs:89:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field
+  --> $DIR/test_isolation.rs:113:5
+   |
+LL |     #[cfg_attr(test, allow(dead_code))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code
+  --> $DIR/test_isolation.rs:118:1
+   |
+LL | #[cfg_attr(not(test), expect(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`
+
+error: `#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code
+  --> $DIR/test_isolation.rs:123:5
+   |
+LL |     #[cfg_attr(not(test), expect(dead_code))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`
+
+error: `#[cfg_attr(dylint_lib = "sample_dylint", ...)]` lint suppression is not allowed
+  --> $DIR/test_isolation.rs:127:1
+   |
+LL | #[cfg_attr(dylint_lib = "sample_dylint", expect(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the underlying structural violation instead of suppressing `sample_dylint`
+   = note: `#[deny(forbid_dylint_suppression)]` on by default
+
+error: `#[cfg_attr(dylint_lib = "sample_dylint", ...)]` lint suppression is not allowed
+  --> $DIR/test_isolation.rs:130:1
+   |
+LL | #[cfg_attr(dylint_lib = "sample_dylint", allow(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the underlying structural violation instead of suppressing `sample_dylint`
+
+error: `#[cfg(test)]` is not allowed on a statement inside a non-test function
+  --> $DIR/test_isolation.rs:134:5
+   |
+LL |     #[cfg_attr(test, allow(unused_variables))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`
+
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field
+  --> $DIR/test_isolation.rs:140:5
+   |
+LL |     #[cfg(test)]
+   |     ^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field
+  --> $DIR/test_isolation.rs:146:5
+   |
+LL |     #[cfg(not(test))]
+   |     ^^^^^^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field
+  --> $DIR/test_isolation.rs:148:5
+   |
+LL |     #[cfg(any(test, unix))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: keep production types identical in test and non-test profiles
+
+error: `#[cfg_attr(dylint_lib = "sample_dylint", ...)]` lint suppression is not allowed
+  --> $DIR/test_isolation.rs:153:1
+   |
+LL | #[cfg_attr(all(dylint_lib = "sample_dylint", unix), allow(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the underlying structural violation instead of suppressing `sample_dylint`
+
+error: `#[cfg_attr(dylint_lib = "sample_dylint", ...)]` lint suppression is not allowed
+  --> $DIR/test_isolation.rs:156:1
+   |
+LL | #[cfg_attr(any(dylint_lib = "sample_dylint", unix), expect(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the underlying structural violation instead of suppressing `sample_dylint`
+
+error: `#[cfg_attr(dylint_lib = "sample_dylint", ...)]` lint suppression is not allowed
+  --> $DIR/test_isolation.rs:159:1
+   |
+LL | #[cfg_attr(dylint_lib = "sample_dylint", cfg_attr(unix, allow(dead_code)))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the underlying structural violation instead of suppressing `sample_dylint`
+
+error: `#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code
+  --> $DIR/test_isolation.rs:162:1
+   |
+LL | #[cfg_attr(not(any(test, unix)), allow(dead_code))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`
+
+error: aborting due to 22 previous errors
+

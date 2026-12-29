@@ -1,0 +1,27 @@
+error: `pub(in ...)` visibility restriction is not allowed
+  --> $DIR/restricted_pub_in.rs:8:9
+   |
+LL |         pub(in crate::outer) fn bad_item() {}
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use `pub(crate)`, `pub(super)`, `pub(self)`, or private visibility by restructuring module boundaries
+   = note: `#[deny(restricted_pub_in_path)]` on by default
+
+error: `pub(in ...)` visibility restriction is not allowed
+  --> $DIR/restricted_pub_in.rs:11:13
+   |
+LL |             pub(in crate::outer) field: u32,
+   |             ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use `pub(crate)`, `pub(super)`, `pub(self)`, or private visibility by restructuring module boundaries
+
+error: `pub(in ...)` visibility restriction is not allowed
+  --> $DIR/restricted_pub_in.rs:15:13
+   |
+LL |             pub(in crate::outer) fn bad_method(&self) {}
+   |             ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use `pub(crate)`, `pub(super)`, `pub(self)`, or private visibility by restructuring module boundaries
+
+error: aborting due to 3 previous errors
+

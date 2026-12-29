@@ -1,0 +1,71 @@
+error: struct `FourBorrows` holds 4 `&mut` fields (max is 3)
+  --> $DIR/borrow_bag.rs:28:1
+   |
+LL | / struct FourBorrows<'a> {
+LL | |     first: &'a mut i32,
+LL | |     second: &'a mut i32,
+LL | |     third: &'a mut i32,
+LL | |     fourth: &'a mut i32,
+LL | | }
+   | |_^
+   |
+   = help: group related mutable state into cohesive domain structs instead of bundling borrows
+   = note: `#[deny(mut_borrow_bag)]` on by default
+
+error: struct `FourBorrowsTuple` holds 4 `&mut` fields (max is 3)
+  --> $DIR/borrow_bag.rs:35:1
+   |
+LL | struct FourBorrowsTuple<'a>(&'a mut i32, &'a mut i32, &'a mut i32, &'a mut i32);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: group related mutable state into cohesive domain structs instead of bundling borrows
+
+error: struct `FourBorrowsAlias` holds 4 `&mut` fields (max is 3)
+  --> $DIR/borrow_bag.rs:37:1
+   |
+LL | / struct FourBorrowsAlias<'a> {
+LL | |     first: MutInt<'a>,
+LL | |     second: MutInt<'a>,
+LL | |     third: MutInt<'a>,
+LL | |     fourth: MutInt<'a>,
+LL | | }
+   | |_^
+   |
+   = help: group related mutable state into cohesive domain structs instead of bundling borrows
+
+error: struct `FourBorrowsWrapped` holds 4 `&mut` fields (max is 3)
+  --> $DIR/borrow_bag.rs:44:1
+   |
+LL | / struct FourBorrowsWrapped<'a> {
+LL | |     first: Option<&'a mut i32>,
+LL | |     second: Box<&'a mut i32>,
+LL | |     third: Option<Box<&'a mut i32>>,
+LL | |     fourth: Box<Option<&'a mut i32>>,
+LL | | }
+   | |_^
+   |
+   = help: group related mutable state into cohesive domain structs instead of bundling borrows
+
+error: struct `TupleFieldBorrows` holds 4 `&mut` fields (max is 3)
+  --> $DIR/borrow_bag.rs:51:1
+   |
+LL | / struct TupleFieldBorrows<'a> {
+LL | |     pair: (&'a mut i32, &'a mut i32),
+LL | |     other: (&'a mut i32, Option<&'a mut i32>),
+LL | | }
+   | |_^
+   |
+   = help: group related mutable state into cohesive domain structs instead of bundling borrows
+
+error: struct `ArrayFieldBorrows` holds 4 `&mut` fields (max is 3)
+  --> $DIR/borrow_bag.rs:56:1
+   |
+LL | / struct ArrayFieldBorrows<'a> {
+LL | |     items: [&'a mut i32; 4],
+LL | | }
+   | |_^
+   |
+   = help: group related mutable state into cohesive domain structs instead of bundling borrows
+
+error: aborting due to 6 previous errors
+

@@ -1,810 +1,405 @@
-//! Unit tests for exact rational checking over `RawModel` and canonical `Problem` IR
-//! (including linear, indicator, cardinality constraints, and rescaled models).
+//! Unit and property tests for the independent checks.
 
-use milp_exact::{decimal, number};
+use std::borrow::Cow;
 
-use crate::problem::{builder, column, constraint, objective, scalar};
-use crate::{check, domain, raw};
+use milp_exact::Rational;
+use proptest::prelude::*;
 
-fn dec(s: &str) -> decimal::Decimal {
-    s.parse().unwrap()
+use super::model::Terms;
+use super::scaled::Evaluator;
+use super::{Error, Rejection, Requirement, dual, farkas, objective, primal, ray};
+use crate::coord::{OrigCol, OrigRow};
+use crate::domain::{BoundSide, Endpoint, Interval, ObjSense, VarKind};
+use crate::index::IndexVec;
+use crate::proof::{self, DualBound, Farkas, Ray};
+use crate::raw::{RawColumn, RawConstraint, RawObjective, RawProblem, RawRow};
+use crate::scale::scale_problem;
+
+const X: OrigCol = OrigCol::new(0);
+const Y: OrigCol = OrigCol::new(1);
+const R0: OrigRow = OrigRow::new(0);
+const R1: OrigRow = OrigRow::new(1);
+
+fn ratio(numerator: i128, denominator: i128) -> Rational {
+    Rational::new(numerator, denominator).unwrap()
 }
 
-#[test]
-fn catches_tiny_1e_minus_12_bound_row_and_integrality_violations() {
-    let cols = vec![
-        raw::RawColumn::new(
-            "x",
-            raw::RawVarKind::Continuous,
-            raw::RawBounds::nonnegative(),
-        ),
-        raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
-    ];
-    let rows = vec![raw::RawRow::at_most(
-        "cap",
-        vec![(0, dec("1")), (1, dec("1"))],
-        dec("2"),
-    )];
-    let objs = vec![
-        raw::RawObjective::new(
-            "primary",
-            raw::RawSense::Minimize,
-            vec![(0, dec("3")), (1, dec("5"))],
-            dec("10"),
-        ),
-        raw::RawObjective::new(
-            "secondary",
-            raw::RawSense::Maximize,
-            vec![(0, dec("-1")), (1, dec("2"))],
-            dec("0.5"),
-        ),
-    ];
-    let model = raw::RawModel::new("tiny", cols, rows, objs).unwrap();
-
-    let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
-
-    // Exact feasible point (1, 1): primary = 18, secondary = 1.5.
-    let feasible = vec![number::Rational::one(), number::Rational::one()];
-    let vals = check::check_raw(&model, &feasible, check::CheckMode::Integral).unwrap();
-    assert_eq!(
-        vals,
-        vec![
-            number::Rational::from(18),
-            number::Rational::new(3, 2).unwrap()
-        ]
-    );
-
-    // 1e-12 below column lower bound.
-    let low_x = vec![eps.negated(), number::Rational::one()];
-    assert!(matches!(
-        check::check_raw(&model, &low_x, check::CheckMode::Integral),
-        Err(check::Violation::ColumnLower(m)) if m.column == 0
-    ));
-
-    // 1e-12 above row upper limit.
-    let over_row = vec![number::Rational::one() + &eps, number::Rational::one()];
-    assert!(matches!(
-        check::check_raw(&model, &over_row, check::CheckMode::Integral),
-        Err(check::Violation::RowUpper(m)) if m.row == 0
-    ));
-
-    // 1e-12 fractional integer variable: fails Integral, passes Relaxed.
-    let frac_y = vec![number::Rational::zero(), number::Rational::one() - &eps];
-    assert!(matches!(
-        check::check_raw(&model, &frac_y, check::CheckMode::Integral),
-        Err(check::Violation::Integrality(m)) if m.column == 1
-    ));
-    assert!(check::check_raw(&model, &frac_y, check::CheckMode::Relaxed).is_ok());
+fn int(value: i64) -> Rational {
+    Rational::from(value)
 }
 
-#[test]
-fn verifies_multi_level_problem_objectives_and_catches_violations() {
-    let mut b = builder::Builder::new();
-    let x0 = b
-        .sided(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Finite(5),
-                column::Integrality::Integer,
-            )
-            .unwrap(),
-        )
+fn point(values: &[Rational]) -> IndexVec<OrigCol, Rational> {
+    IndexVec::try_from_iter(values.iter().cloned()).unwrap()
+}
+
+fn at_least_zero() -> Interval<Rational> {
+    Interval::new(Endpoint::Finite(Rational::ZERO), Endpoint::Unbounded).unwrap()
+}
+
+/// Integer `x >= 0` and continuous `y >= 0`, maximizing `x + y + 1/2` subject to
+/// `x/2 + y/3 <= 3/2` and `1/4 <= y - x/2 + x/4`; row 1 repeats a column.
+fn mixed() -> RawProblem {
+    let mut raw = RawProblem::new("mixed");
+    for (name, kind) in [("x", VarKind::Integer), ("y", VarKind::Continuous)] {
+        raw.add_col(RawColumn {
+            name: name.to_owned(),
+            kind,
+            bounds: at_least_zero(),
+        })
         .unwrap();
-    let x1 = b
-        .sided(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Finite(5),
-                column::Integrality::Continuous,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    b.add_linear(
-        vec![(x0, 2), (x1, 1)],
-        scalar::LinearRange::ge(3),
-        constraint::Origin::Model(constraint::Tag::new(0)),
-    )
-    .unwrap();
-    let o0 = b.objective(vec![(x0, 1), (x1, 2)]).unwrap();
-    let o1 = b.objective(vec![(x0, -1), (x1, 4)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        7,
-        Some(1),
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Earlier,
-    ))
-    .unwrap();
-    b.level(objective::Level::new(
-        o1,
-        -2,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let problem = b.build().unwrap();
-
-    let point = vec![number::Rational::from(1), number::Rational::from(1)];
-    let vals = check::check_problem(&problem, &point, check::CheckMode::Integral).unwrap();
-    assert_eq!(
-        vals,
-        vec![number::Rational::from(10), number::Rational::from(1)]
-    );
-
-    let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
-    let bad = vec![number::Rational::from(1), number::Rational::from(1) - &eps];
-    assert!(matches!(
-        check::check_problem(&problem, &bad, check::CheckMode::Integral),
-        Err(check::Violation::RowLower(m)) if m.row == 0
-    ));
-
-    let frac = vec![number::Rational::from(1) + &eps, number::Rational::from(1)];
-    assert!(matches!(
-        check::check_problem(&problem, &frac, check::CheckMode::Integral),
-        Err(check::Violation::Integrality(m)) if m.column == 0
-    ));
-    assert!(check::check_problem(&problem, &frac, check::CheckMode::Relaxed).is_ok());
-}
-
-#[test]
-fn verifies_native_indicator_zero_one_modes_and_cardinality_constraints() {
-    let mut b = builder::Builder::new();
-    let z_one = b.add_binary().unwrap();
-    let z_zero = b.add_binary().unwrap();
-    let x = b.add_integer(0, 10).unwrap();
-    let k0 = b.add_binary().unwrap();
-    let k1 = b.add_binary().unwrap();
-    let k2 = b.add_binary().unwrap();
-    let tag = constraint::Origin::Model(constraint::Tag::new(0));
-
-    // ActiveOn::One with Iff: z_one == 1 <=> x <= 4.
-    b.add_indicator(
-        z_one,
-        constraint::ActiveOn::One,
-        constraint::IndicatorMode::Iff,
-        vec![(x, 1)],
-        scalar::LinearRange::le(4),
-        tag,
-    )
-    .unwrap();
-    // ActiveOn::Zero with If: z_zero == 0 => x >= 2.
-    b.add_indicator(
-        z_zero,
-        constraint::ActiveOn::Zero,
-        constraint::IndicatorMode::If,
-        vec![(x, 1)],
-        scalar::LinearRange::ge(2),
-        tag,
-    )
-    .unwrap();
-    // Cardinality: k0 + k1 + k2 == 2.
-    b.add_cardinality(
-        vec![k0, k1, k2],
-        constraint::CardinalitySense::Equal,
-        2,
-        tag,
-    )
-    .unwrap();
-
-    let o0 = b.objective(vec![(x, 1)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let problem = b.build().unwrap();
-
-    // Valid: z_one=1 (x=3<=4 holds), z_zero=0 (x=3>=2 holds), card sum = 2.
-    let ok_pt = vec![
-        number::Rational::one(),
-        number::Rational::zero(),
-        number::Rational::from(3),
-        number::Rational::one(),
-        number::Rational::one(),
-        number::Rational::zero(),
-    ];
-    assert_eq!(
-        check::check_problem(&problem, &ok_pt, check::CheckMode::Integral),
-        Ok(vec![number::Rational::from(3)])
-    );
-
-    // Violate Iff backward: z_one = 0 yet x = 3 <= 4 holds.
-    let iff_bad = vec![
-        number::Rational::zero(),
-        number::Rational::one(),
-        number::Rational::from(3),
-        number::Rational::one(),
-        number::Rational::one(),
-        number::Rational::zero(),
-    ];
-    assert!(matches!(
-        check::check_problem(&problem, &iff_bad, check::CheckMode::Integral),
-        Err(check::Violation::Indicator(m)) if m.constraint == 0 && !m.active
-    ));
-
-    // Violate ActiveOn::Zero forward: z_zero = 0 yet x = 1 < 2 (and z_one = 1 ok).
-    let zero_ind_bad = vec![
-        number::Rational::one(),
-        number::Rational::zero(),
-        number::Rational::one(),
-        number::Rational::one(),
-        number::Rational::one(),
-        number::Rational::zero(),
-    ];
-    assert!(matches!(
-        check::check_problem(&problem, &zero_ind_bad, check::CheckMode::Integral),
-        Err(check::Violation::Indicator(m)) if m.constraint == 1 && m.active
-    ));
-
-    // Violate cardinality equality: sum = 1 != 2.
-    let card_bad = vec![
-        number::Rational::one(),
-        number::Rational::zero(),
-        number::Rational::from(3),
-        number::Rational::one(),
-        number::Rational::zero(),
-        number::Rational::zero(),
-    ];
-    assert!(matches!(
-        check::check_problem(&problem, &card_bad, check::CheckMode::Integral),
-        Err(check::Violation::Cardinality(m)) if m.constraint == 2 && m.rhs == 2
-    ));
-}
-
-#[test]
-fn handles_free_sides_empty_rows_crossed_bounds_only_if_and_cardinality_senses() {
-    let mut b = builder::Builder::new();
-    let free_x = b
-        .sided(
-            column::Column::sided(
-                column::Side::Free,
-                column::Side::Free,
-                column::Integrality::Continuous,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let z = b.add_binary().unwrap();
-    let k0 = b.add_binary().unwrap();
-    let k1 = b.add_binary().unwrap();
-    let tag = constraint::Origin::Model(constraint::Tag::new(0));
-
-    // Empty row 0 <= 0 (always feasible) and indicator OnlyIf: (free_x >= 5) => (z == 1).
-    b.add_linear(vec![], scalar::LinearRange::le(0), tag)
-        .unwrap();
-    b.add_indicator(
-        z,
-        constraint::ActiveOn::One,
-        constraint::IndicatorMode::OnlyIf,
-        vec![(free_x, 1)],
-        scalar::LinearRange::ge(5),
-        tag,
-    )
-    .unwrap();
-    b.add_cardinality(vec![k0, k1], constraint::CardinalitySense::AtMost, 1, tag)
-        .unwrap();
-    b.add_cardinality(vec![k0, k1], constraint::CardinalitySense::AtLeast, 1, tag)
-        .unwrap();
-    let o0 = b.objective(vec![(free_x, 1)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let prob = b.build().unwrap();
-
-    // Valid: free_x = -1_000_000_000, z = 0 (payload -1e9 < 5 is false, OnlyIf holds), k0+k1 = 1.
-    let ok = vec![
-        number::Rational::from(-1_000_000_000_i64),
-        number::Rational::zero(),
-        number::Rational::one(),
-        number::Rational::zero(),
-    ];
-    assert!(check::check_problem(&prob, &ok, check::CheckMode::Integral).is_ok());
-
-    // Violate OnlyIf: free_x = 5 satisfies payload while z = 0 is inactive.
-    let bad_only_if = vec![
-        number::Rational::from(5),
-        number::Rational::zero(),
-        number::Rational::one(),
-        number::Rational::zero(),
-    ];
-    assert!(matches!(
-        check::check_problem(&prob, &bad_only_if, check::CheckMode::Integral),
-        Err(check::Violation::Indicator(m)) if m.mode == constraint::IndicatorMode::OnlyIf
-    ));
-
-    // Violate AtMost cardinality (sum = 2 > 1).
-    let bad_at_most = vec![
-        number::Rational::zero(),
-        number::Rational::zero(),
-        number::Rational::one(),
-        number::Rational::one(),
-    ];
-    assert!(matches!(
-        check::check_problem(&prob, &bad_at_most, check::CheckMode::Integral),
-        Err(check::Violation::Cardinality(m)) if m.sense == constraint::CardinalitySense::AtMost
-    ));
-
-    // Violate AtLeast cardinality (sum = 0 < 1).
-    let bad_at_least = vec![
-        number::Rational::zero(),
-        number::Rational::zero(),
-        number::Rational::zero(),
-        number::Rational::zero(),
-    ];
-    assert!(matches!(
-        check::check_problem(&prob, &bad_at_least, check::CheckMode::Integral),
-        Err(check::Violation::Cardinality(m)) if m.sense == constraint::CardinalitySense::AtLeast
-    ));
-
-    // Empty infeasible row in raw model and crossed bounds.
-    let raw_cols = vec![raw::RawColumn::new(
-        "x",
-        raw::RawVarKind::Continuous,
-        raw::RawBounds::new(Some(dec("5")), Some(dec("2"))),
-    )];
-    let raw_crossed = raw::RawModel::new("crossed", raw_cols, vec![], vec![]).unwrap();
-    assert!(matches!(
-        check::check_raw(
-            &raw_crossed,
-            &[number::Rational::from(3)],
-            check::CheckMode::Relaxed
-        ),
-        Err(check::Violation::ColumnLower(_))
-    ));
-
-    let raw_empty_infeas = raw::RawModel::new(
-        "empty_infeas",
-        vec![raw::RawColumn::new(
-            "x",
-            raw::RawVarKind::Continuous,
-            raw::RawBounds::free(),
-        )],
-        vec![raw::RawRow::at_least("r", vec![], dec("1"))],
-        vec![],
-    )
-    .unwrap();
-    assert!(matches!(
-        check::check_raw(
-            &raw_empty_infeas,
-            &[number::Rational::zero()],
-            check::CheckMode::Relaxed
-        ),
-        Err(check::Violation::RowLower(_))
-    ));
-
-    // Wide rational candidate exercises check_raw_scaled_bigint with extreme decimal scales.
-    let wide_val = number::Rational::from_bigint_parts(
-        (num_bigint::BigInt::from(1) << 140_u32) + 1_u32,
-        num_bigint::BigInt::from(1) << 140_u32,
-    )
-    .unwrap();
-    let extreme_model = raw::RawModel::new(
-        "extreme",
-        vec![raw::RawColumn::new(
-            "x",
-            raw::RawVarKind::Continuous,
-            raw::RawBounds::free(),
-        )],
-        vec![
-            raw::RawRow::at_least("lo", vec![(0, dec("1e-20"))], dec("1e-20")),
-            raw::RawRow::at_most("hi", vec![(0, dec("1e20"))], dec("2e20")),
-        ],
-        vec![raw::RawObjective::new(
-            "obj",
-            raw::RawSense::Minimize,
-            vec![(0, dec("1e-20"))],
-            dec("3"),
-        )],
-    )
-    .unwrap();
-    let vals = check::check_raw(
-        &extreme_model,
-        std::slice::from_ref(&wide_val),
-        check::CheckMode::Relaxed,
-    )
-    .unwrap();
-    assert_eq!(
-        vals,
-        vec![number::Rational::from(3) + wide_val * number::Rational::from_decimal(&dec("1e-20"))]
-    );
-}
-
-#[test]
-fn check_problem_original_unscales_reordered_multi_objective_levels() {
-    use crate::scale;
-
-    let mut b = builder::Builder::new();
-    let x = b.add_integer(0, 10).unwrap();
-    // Objective 0: x (Minimize, sigma = 2, const = 10)
-    let o0 = b.objective(vec![(x, 1)]).unwrap();
-    // Objective 1: -x (Maximize, sigma = 5, const = 100)
-    let o1 = b.objective(vec![(x, -1)]).unwrap();
-    // Reorder: level 0 optimizes o1, level 1 optimizes o0.
-    b.level(objective::Level::new(
-        o1,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Earlier,
-    ))
-    .unwrap();
-    b.level(objective::Level::new(
-        o0,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let rescale = scale::Rescale::new(
-        vec![number::Rational::one()],
-        vec![
-            scale::ObjectiveRescale::new(
-                raw::RawSense::Minimize,
-                number::Rational::from(2),
-                number::Rational::from(10),
-            ),
-            scale::ObjectiveRescale::new(
-                raw::RawSense::Maximize,
-                number::Rational::from(5),
-                number::Rational::from(100),
-            ),
-        ],
-    );
-    let prob = b.build().unwrap().with_rescale(rescale);
-
-    // At x = 10: scaled o1 = -10 => unscaled = -(-10/5) + 100 = 102;
-    //            scaled o0 = 10  => unscaled = (10/2) + 10 = 15.
-    let vals = check::check_problem_original(
-        &prob,
-        &[number::Rational::from(10)],
-        check::CheckMode::Integral,
-    )
-    .unwrap();
-    assert_eq!(
-        vals,
-        vec![number::Rational::from(102), number::Rational::from(15)]
-    );
-}
-
-#[test]
-fn builder_rescale_indexes_by_objective_id_and_rejects_conflicts() {
-    // Unused ObjectiveId(0), Maximize level referencing ObjectiveId(1).
-    let mut b = builder::Builder::new();
-    let x = b.add_integer(0, 10).unwrap();
-    let _unused = b.objective(vec![(x, 1)]).unwrap();
-    b.add_level(
-        objective::Sense::Maximize,
-        vec![(x, 1)],
-        10,
-        objective::HoldRule::Exact,
-    )
-    .unwrap();
-    let prob = b.build().unwrap();
-    let vals = check::check_problem_original(
-        &prob,
-        &[number::Rational::from(3)],
-        check::CheckMode::Integral,
-    )
-    .unwrap();
-    assert_eq!(vals, vec![number::Rational::from(13)]);
-
-    // Two levels referencing the same ObjectiveId with conflicting sense/offset are rejected.
-    let mut conflict = builder::Builder::new();
-    let y = conflict.add_integer(0, 10).unwrap();
-    let o0 = conflict.objective(vec![(y, 1)]).unwrap();
-    conflict
-        .level(objective::Level::new(
-            o0,
-            0,
-            None,
-            objective::HoldRule::Exact,
-            None,
-            objective::Position::Earlier,
-        ))
-        .unwrap();
-    conflict
-        .level(objective::Level::new(
-            o0,
-            5,
-            None,
-            objective::HoldRule::Exact,
-            None,
-            objective::Position::Last,
-        ))
-        .unwrap();
-    // Force needs_rescale = true via a fractional continuous column bound.
-    let _c = conflict
-        .add_var(
-            scalar::Bounds::between(
-                number::Rational::new(1, 2).unwrap(),
-                number::Rational::from(2),
-            )
-            .unwrap(),
-            column::Integrality::Continuous,
-        )
-        .unwrap();
-    assert!(matches!(
-        conflict.build(),
-        Err(builder::Error::InvalidLevel { .. })
-    ));
-}
-
-#[test]
-fn check_problem_original_does_not_double_count_raw_level_offset_when_rescaled() {
-    let mut b = builder::Builder::new();
-    let x = b.add_integer(0, 10).unwrap();
-    // Fractional continuous bound forces needs_rescale = true.
-    let _c = b
-        .add_var(
-            scalar::Bounds::between(
-                number::Rational::new(1, 2).unwrap(),
-                number::Rational::from(2),
-            )
-            .unwrap(),
-            column::Integrality::Continuous,
-        )
-        .unwrap();
-    let o0 = b.objective(vec![(x, 3)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        7,
-        Some(1),
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let prob = b.build().unwrap();
-    assert!(prob.rescale().is_some());
-    assert_eq!(
-        prob.objectives()
-            .level(objective::LevelId::new(0))
-            .unwrap()
-            .offset(),
-        0
-    );
-
-    // At x = 2, c = 1: original objective = 3 * 2 + 7 = 13 (must not be 3 * 2 + 14 = 20).
-    let vals = check::check_problem_original(
-        &prob,
-        &[number::Rational::from(2), number::Rational::from(1)],
-        check::CheckMode::Integral,
-    )
-    .unwrap();
-    assert_eq!(vals, vec![number::Rational::from(13)]);
-}
-
-#[test]
-fn builder_raw_level_with_offset_matches_equivalent_scalar_level_on_same_objective() {
-    let mut b = builder::Builder::new();
-    let x = b.add_integer(0, 10).unwrap();
-    let o0 = b.objective(vec![(x, 2)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        5,
-        Some(1),
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Earlier,
-    ))
-    .unwrap();
-    // Force needs_rescale = true via a Maximize scalar level.
-    b.add_level(
-        objective::Sense::Maximize,
-        vec![(x, 1)],
-        10,
-        objective::HoldRule::Exact,
-    )
-    .unwrap();
-    let prob = b.build().unwrap();
-    assert!(prob.rescale().is_some());
-    // At x = 4: level 0 (Raw, offset 5) = 2 * 4 + 5 = 13; level 1 (Max, offset 10) = 14.
-    let vals = check::check_problem_original(
-        &prob,
-        &[number::Rational::from(4)],
-        check::CheckMode::Integral,
-    )
-    .unwrap();
-    assert_eq!(
-        vals,
-        vec![number::Rational::from(13), number::Rational::from(14)]
-    );
-}
-
-// `x + y <= hi` and `x - y >= lo` over free columns, with sides past the bound limit so that
-// scaling adds a constant column and one slack per row.
-fn split_row_problem() -> crate::problem::Problem {
-    let free =
-        |name: &str| raw::RawColumn::new(name, raw::RawVarKind::Continuous, raw::RawBounds::free());
-    let model = raw::RawModel::new(
-        "split",
-        vec![free("x"), free("y")],
-        vec![
-            raw::RawRow::at_most("hi", vec![(0, dec("1")), (1, dec("1"))], dec("1e17")),
-            raw::RawRow::at_least("lo", vec![(0, dec("1")), (1, dec("-1"))], dec("-3e16")),
-        ],
-        vec![raw::RawObjective::minimize("obj", vec![(0, dec("1"))])],
-    )
-    .unwrap();
-    let spec = crate::scale::ExactScaler::exact()
-        .scale(&model, None)
-        .unwrap();
-    assert_eq!(spec.columns.len(), 5);
-
-    crate::problem::Problem::from_scaled_spec(&spec).unwrap()
-}
-
-#[test]
-fn check_problem_original_solves_for_synthetic_slacks_exactly() {
-    let prob = split_row_problem();
-    let check_at = |x: number::Rational, y: number::Rational| {
-        check::check_problem_original(&prob, &[x, y], check::CheckMode::Relaxed)
-    };
-    let int = number::Rational::from;
-    let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
-
-    // Both rows tight, then both slack by a fraction.
-    let (x, y) = (
-        int(35_000_000_000_000_000_i128),
-        int(65_000_000_000_000_000_i128),
-    );
-    assert_eq!(check_at(x.clone(), y.clone()), Ok(vec![x.clone()]));
-    let inside = &y - &eps;
-    assert_eq!(check_at(x.clone(), inside), Ok(vec![x.clone()]));
-
-    // A breach of 1e-12 in either row is reported on that row.
-    let above = check_at(&x + &eps, y.clone());
-    assert!(matches!(above, Err(check::Violation::RowUpper(row)) if row.row == 0));
-    let below = check_at(&x - &eps, y);
-    assert!(matches!(below, Err(check::Violation::RowLower(row)) if row.row == 1));
-}
-
-#[test]
-fn extend_scaled_ray_moves_slacks_and_holds_the_constant() {
-    let prob = split_row_problem();
-    let int = |v: i128| number::Rational::from(v);
-    let ray = check::extend_scaled_ray(&prob, vec![int(-1), int(-2)]).unwrap();
-    let moved: Vec<_> = ray.iter().filter(|step| !step.is_zero()).cloned().collect();
-    assert_eq!(ray.len(), 5);
-    // x + y falls by 3 and x - y rises by 1, each taken up by its own slack.
-    assert_eq!(moved, [int(-1), int(-2), int(3), int(1)]);
-}
-
-#[test]
-fn extend_scaled_point_rejects_columns_that_scaling_did_not_add() {
-    let mut b = builder::Builder::new();
-    b.add_continuous(0_i64, 4_i64).unwrap();
-    b.add_continuous(0_i64, 4_i64).unwrap();
-    let prob = b.build().unwrap();
-    let one = number::Rational::one;
-    for len in [1, 3] {
-        assert!(matches!(
-            check::extend_scaled_point(&prob, vec![one(); len]),
-            Err(check::Violation::LengthMismatch { expected: 2, actual }) if actual == len
-        ));
     }
-}
-
-// `x` in `[0, 100]` followed by one `[0, inf)` column, with a row `x + slack` per entry of `rows`.
-fn trailing_slack_builder(
-    integrality: column::Integrality,
-    cost: i64,
-    rows: &[domain::Range],
-) -> builder::Builder {
-    let mut b = builder::Builder::new();
-    let x = b.add_continuous(0_i64, 100_i64).unwrap();
-    let col = column::Column::sided(column::Side::Finite(0), column::Side::Free, integrality);
-    let slack = b.sided(col.unwrap()).unwrap();
-    for &range in rows {
-        let origin = constraint::Origin::Model(constraint::Tag::new(0));
-        b.add_linear_domain(vec![(x, 1), (slack, 1)], range, origin)
-            .unwrap();
-    }
-    b.objective(vec![(x, 1)]).unwrap();
-    b.objective(vec![(slack, cost)]).unwrap();
-
-    b
-}
-
-fn assert_not_extended(b: builder::Builder, label: &str) {
-    let prob = b.build().unwrap();
-    let values = || vec![number::Rational::from(3)];
-    for result in [
-        check::extend_scaled_point(&prob, values()),
-        check::extend_scaled_ray(&prob, values()),
+    for (constraint, terms) in [
+        (
+            RawConstraint::Le(ratio(3, 2)),
+            vec![(X, ratio(1, 2)), (Y, ratio(1, 3))],
+        ),
+        (
+            RawConstraint::Ge(ratio(1, 4)),
+            vec![(X, ratio(-1, 2)), (Y, int(1)), (X, ratio(1, 4))],
+        ),
     ] {
+        raw.add_row(RawRow {
+            name: "row".to_owned(),
+            constraint,
+            terms,
+        })
+        .unwrap();
+    }
+    raw.add_objective(RawObjective {
+        name: "gain".to_owned(),
+        sense: ObjSense::Maximize,
+        offset: ratio(1, 2),
+        terms: vec![(X, int(1)), (Y, int(1))],
+    })
+    .unwrap();
+    raw
+}
+
+#[test]
+fn a_feasible_point_reports_every_objective() {
+    let raw = mixed();
+    let feasible = point(&[int(1), int(3)]);
+    let values = Ok(Ok(vec![ratio(9, 2)]));
+    assert_eq!(primal(&raw, &feasible, Requirement::Integral), values);
+
+    let scaled = scale_problem(&raw).unwrap();
+    let on_grid = IndexVec::try_from_iter(
+        feasible
+            .iter()
+            .map(|(col, value)| scaled.factors.scale_value(col, value).unwrap()),
+    )
+    .unwrap();
+    let values = primal(&scaled.problem, &on_grid, Requirement::Integral)
+        .unwrap()
+        .unwrap();
+    let value = values.first().unwrap();
+    let original = scaled.factors.unscale_objective(0, value);
+    assert_eq!(original, Ok(ratio(9, 2)));
+}
+
+#[test]
+fn violations_name_the_place_and_the_distance() {
+    let raw = mixed();
+    let check = |x, y| {
+        primal(&raw, &point(&[x, y]), Requirement::Integral)
+            .unwrap()
+            .unwrap_err()
+    };
+    assert_eq!(
+        check(ratio(-1, 7), int(1)),
+        Rejection::Bound {
+            col: X,
+            side: BoundSide::Lower,
+            excess: ratio(1, 7)
+        }
+    );
+    let value = ratio(1, 2);
+    assert_eq!(
+        check(value.clone(), int(1)),
+        Rejection::Fractional { col: X, value }
+    );
+    assert_eq!(
+        check(int(1), int(4)),
+        Rejection::Row {
+            row: R0,
+            side: BoundSide::Upper,
+            excess: ratio(1, 3)
+        }
+    );
+    assert_eq!(
+        check(int(1), ratio(1, 3)),
+        Rejection::Row {
+            row: R1,
+            side: BoundSide::Lower,
+            excess: ratio(1, 6)
+        }
+    );
+    let short = primal(&raw, &point(&[int(0)]), Requirement::Integral);
+    assert_eq!(
+        short,
+        Err(Error::PointLength {
+            expected: 2,
+            actual: 1
+        })
+    );
+    let fractional = point(&[ratio(1, 2), int(1)]);
+    assert_eq!(
+        primal(&raw, &fractional, Requirement::Relaxed),
+        Ok(Ok(vec![int(2)]))
+    );
+}
+
+#[test]
+fn a_violation_below_any_float_resolution_is_found() {
+    let mut raw = mixed();
+    let tiny = Rational::ONE.mul_pow2(-400);
+    let limit = RawConstraint::Le(int(3));
+    raw.rows.get_mut(R0).unwrap().constraint = limit;
+    raw.rows.get_mut(R0).unwrap().terms = vec![(Y, int(1))];
+    let past = point(&[int(1), int(3) + &tiny]);
+    assert_eq!(
+        primal(&raw, &past, Requirement::Integral),
+        Ok(Err(Rejection::Row {
+            row: R0,
+            side: BoundSide::Upper,
+            excess: tiny
+        }))
+    );
+}
+
+#[test]
+fn binary_columns_stay_within_zero_and_one_and_reject_disjoint_bounds() {
+    let mut raw = mixed();
+    raw.cols.get_mut(X).unwrap().kind = VarKind::Binary;
+    raw.cols.get_mut(X).unwrap().bounds = Interval::unbounded();
+    for (value, side) in [(-1, BoundSide::Lower), (2, BoundSide::Upper)] {
+        let excess = Rational::ONE;
         assert_eq!(
-            result,
-            Err(check::Violation::LengthMismatch {
-                expected: 2,
-                actual: 1
-            }),
-            "{label}"
+            primal(&raw, &point(&[int(value), int(1)]), Requirement::Integral),
+            Ok(Err(Rejection::Bound {
+                col: X,
+                side,
+                excess
+            }))
+        );
+    }
+
+    // Disjoint bounds like [2, 5] or [-3, -1] must fail model validation instead of clamping one side.
+    for (lo, hi) in [(2, 5), (-3, -1)] {
+        raw.cols.get_mut(X).unwrap().bounds =
+            Interval::new(Endpoint::Finite(int(lo)), Endpoint::Finite(int(hi))).unwrap();
+        assert_eq!(
+            primal(&raw, &point(&[int(0), int(1)]), Requirement::Integral),
+            Err(Error::InvalidBinaryBounds { col: X })
         );
     }
 }
 
 #[test]
-fn extend_scaled_point_accepts_one_free_continuous_slack_in_one_equality() {
-    let b = trailing_slack_builder(
-        column::Integrality::Continuous,
-        0,
-        &[domain::Range::Equal(7)],
+fn objective_claims_must_be_exact() {
+    let raw = mixed();
+    let at = point(&[int(1), int(3)]);
+    assert_eq!(objective(&raw, 0, &at, &ratio(9, 2)), Ok(Ok(())));
+    let claimed = ratio(9, 2) + Rational::ONE.mul_pow2(-90);
+    assert_eq!(
+        objective(&raw, 0, &at, &claimed),
+        Ok(Err(Rejection::Objective {
+            actual: ratio(9, 2),
+            claimed
+        }))
     );
-    let point = check::extend_scaled_point(&b.build().unwrap(), vec![number::Rational::from(3)]);
-    assert_eq!(point, Ok(vec![3.into(), 4.into()]));
+    assert_eq!(
+        objective(&raw, 1, &at, &Rational::ZERO),
+        Err(Error::UnknownObjective { index: 1 })
+    );
 }
 
 #[test]
-fn extend_scaled_point_rejects_a_slack_with_a_cost() {
-    // The cost is on the second objective only.
-    let equal = [domain::Range::Equal(7)];
-    let b = trailing_slack_builder(column::Integrality::Continuous, 1, &equal);
-    assert_not_extended(b, "cost");
+fn dual_bounds_hold_on_the_raw_model() {
+    let raw = mixed();
+    // Three times row 0 is 3x/2 + y <= 9/2, which covers x + y because x >= 0.
+    let multipliers = vec![(R0, int(3))];
+    let certificate = DualBound::new(0, int(5), multipliers.clone()).unwrap();
+    assert_eq!(dual(&raw, &certificate), Ok(Ok(int(5))));
+    let claimed = ratio(49, 10);
+    let certificate = DualBound::new(0, claimed.clone(), multipliers).unwrap();
+    assert_eq!(
+        dual(&raw, &certificate),
+        Ok(Err(Rejection::Proof(proof::Error::WeakBound {
+            implied: int(5),
+            claimed
+        })))
+    );
+
+    let refuse = |multipliers| {
+        let certificate = DualBound::new(0, int(100), multipliers).unwrap();
+        dual(&raw, &certificate).unwrap().unwrap_err()
+    };
+    let side = BoundSide::Upper;
+    assert_eq!(
+        refuse(vec![(R0, int(1))]),
+        Rejection::Proof(proof::Error::MissingBound { col: X, side })
+    );
+    assert_eq!(
+        refuse(vec![(R0, int(3)), (R1, int(1))]),
+        Rejection::Proof(proof::Error::MissingSide { row: R1, side })
+    );
+    let row = OrigRow::new(2);
+    assert_eq!(
+        refuse(vec![(row, int(1))]),
+        Rejection::Proof(proof::Error::UnknownRow { row })
+    );
 }
 
 #[test]
-fn extend_scaled_point_rejects_an_integer_slack() {
-    let equal = [domain::Range::Equal(7)];
-    let b = trailing_slack_builder(column::Integrality::Integer, 0, &equal);
-    assert_not_extended(b, "integer");
+fn farkas_proofs_hold_on_the_raw_model() {
+    let mut raw = mixed();
+    let certificate = Farkas::new(vec![(R0, int(-3)), (R1, int(1))]).unwrap();
+    assert!(matches!(
+        farkas(&raw, &certificate),
+        Ok(Err(Rejection::Proof(
+            proof::Error::MissingBound { .. } | proof::Error::NoContradiction { .. }
+        )))
+    ));
+    // y - x/4 >= 5 while 3x/2 + y <= 9/2.
+    raw.rows.get_mut(R1).unwrap().constraint = RawConstraint::Ge(int(5));
+    assert_eq!(farkas(&raw, &certificate), Ok(Ok(ratio(1, 2))));
 }
 
 #[test]
-fn extend_scaled_point_rejects_a_slack_outside_exactly_one_equality() {
-    let equal = domain::Range::Equal(7);
-    let ranged = domain::Range::between(0, 9).unwrap();
-    for (label, rows) in [
-        ("no row", &[][..]),
-        ("two equalities", &[equal, equal]),
-        ("equality then inequality", &[equal, ranged]),
-        ("inequality then equality", &[ranged, equal]),
-        ("inequality alone", &[ranged]),
-    ] {
-        let b = trailing_slack_builder(column::Integrality::Continuous, 0, rows);
-        assert_not_extended(b, label);
+fn rays_hold_on_the_raw_model() {
+    let mut raw = mixed();
+    let along = |x: i64, y: i64| Ray::new(vec![(X, int(x)), (Y, int(y))]).unwrap();
+    assert_eq!(
+        ray(&raw, 0, &along(1, 1)),
+        Ok(Err(Rejection::Proof(proof::Error::RayCrossesRow {
+            row: R0,
+            side: BoundSide::Upper
+        })))
+    );
+    raw.rows.get_mut(R0).unwrap().constraint = RawConstraint::Free;
+    assert_eq!(ray(&raw, 0, &along(1, 1)), Ok(Ok(int(2))));
+    assert_eq!(
+        ray(&raw, 0, &along(5, 1)),
+        Ok(Err(Rejection::Proof(proof::Error::RayCrossesRow {
+            row: R1,
+            side: BoundSide::Lower
+        })))
+    );
+    assert_eq!(
+        ray(&raw, 0, &along(-1, 1)),
+        Ok(Err(Rejection::Proof(proof::Error::RayCrossesBound {
+            col: X,
+            side: BoundSide::Lower
+        })))
+    );
+    raw.objectives.first_mut().unwrap().sense = ObjSense::Minimize;
+    assert_eq!(
+        ray(&raw, 0, &along(1, 1)),
+        Ok(Err(Rejection::Proof(proof::Error::RayNotImproving {
+            slope: int(2)
+        })))
+    );
+    let col = OrigCol::new(2);
+    let unknown = Ray::new(vec![(col, int(1))]).unwrap();
+    assert_eq!(
+        ray(&raw, 0, &unknown),
+        Ok(Err(Rejection::Proof(proof::Error::UnknownCol { col })))
+    );
+}
+
+#[test]
+fn unknown_columns_in_raw_rows_are_reported() {
+    let mut raw = mixed();
+    let col = OrigCol::new(9);
+    raw.rows.get_mut(R0).unwrap().terms.push((col, int(1)));
+    assert_eq!(
+        primal(&raw, &point(&[int(0), int(1)]), Requirement::Integral),
+        Err(Error::UnknownCol { col })
+    );
+}
+
+/// Sums the products one by one over rationals.
+fn naive(factors: &[(Rational, Rational)]) -> Rational {
+    let mut sum = Rational::ZERO;
+    for (coefficient, value) in factors {
+        sum += coefficient * value;
     }
+    sum
+}
+
+/// Checks value and comparisons of the evaluator against [`naive`].
+fn assert_evaluates(factors: &[(Rational, Rational)], limit: &Rational) {
+    let point = IndexVec::try_from_iter(factors.iter().map(|(_, value)| value.clone())).unwrap();
+    let terms: Terms<'_, OrigCol> = (0..)
+        .map(OrigCol::new)
+        .zip(factors)
+        .map(|(col, (coefficient, _))| (col, Cow::Borrowed(coefficient)))
+        .collect();
+    let expected = naive(factors);
+    let activity = Evaluator::new(&point).dot(&terms).unwrap();
+    assert_eq!(activity.value(), expected);
+    assert_eq!(activity.compare(limit), expected.cmp(limit));
+    assert!(activity.compare(&expected).is_eq());
+    let tiny = Rational::ONE.mul_pow2(-90);
+    assert!(activity.compare(&(&expected - &tiny)).is_gt());
+    assert!(activity.compare(&(&expected + &tiny)).is_lt());
 }
 
 #[test]
-fn extend_scaled_point_rejects_a_slack_in_an_indicator() {
-    let equal = domain::Range::Equal(7);
-    let mut b = builder::Builder::new();
-    let literal = b.add_binary().unwrap();
-    let col = column::Column::sided(
-        column::Side::Finite(0),
-        column::Side::Free,
-        column::Integrality::Continuous,
-    );
-    let slack = b.sided(col.unwrap()).unwrap();
-    let origin = constraint::Origin::Model(constraint::Tag::new(0));
-    b.add_linear_domain(vec![(literal, 1), (slack, 1)], equal, origin)
-        .unwrap();
-    b.add_indicator_domain(
-        literal,
-        constraint::ActiveOn::One,
-        constraint::IndicatorMode::If,
-        vec![(slack, 1)],
-        equal,
-        origin,
-    )
-    .unwrap();
-    assert_not_extended(b, "indicator");
+fn evaluation_survives_the_ends_of_the_fixed_widths() {
+    let least = Rational::from(i128::MIN);
+    let greatest = Rational::from(i128::MAX);
+    let beyond = Rational::ONE.mul_pow2(500);
+    let smallest = ratio(1, i128::MAX);
+    let extremes = [
+        Rational::ZERO,
+        Rational::ONE,
+        ratio(1, 3),
+        least,
+        greatest,
+        beyond.clone(),
+        -beyond,
+        Rational::ONE.mul_pow2(-500),
+        smallest,
+        Rational::ONE.mul_pow2(-126),
+    ];
+    for first in &extremes {
+        for second in &extremes {
+            let factors = [
+                (first.clone(), second.clone()),
+                (second.clone(), second.clone()),
+                (ratio(-1, 5), first.clone()),
+            ];
+            for limit in &extremes {
+                assert_evaluates(&factors, limit);
+            }
+        }
+    }
+    assert_evaluates(&[], &Rational::ZERO);
+}
+
+/// Rationals whose parts range from a few bits to beyond a word, with dyadic, decimal, and
+/// arbitrary denominators.
+fn arbitrary_value() -> impl Strategy<Value = Rational> {
+    let decimal = (any::<i32>(), 0_u32..12)
+        .prop_map(|(numerator, digits)| ratio(i128::from(numerator), 10_i128.pow(digits)));
+    prop_oneof![
+        (-9_i64..=9).prop_map(Rational::from),
+        decimal,
+        (any::<i64>(), -140_i32..140)
+            .prop_map(|(numerator, shift)| Rational::from(numerator).mul_pow2(shift)),
+        (any::<i128>(), 1..=i128::MAX)
+            .prop_map(|(numerator, denominator)| ratio(numerator, denominator)),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn scaled_evaluation_matches_rational_arithmetic(
+        factors in prop::collection::vec((arbitrary_value(), arbitrary_value()), 0..8),
+        limit in arbitrary_value(),
+    ) {
+        assert_evaluates(&factors, &limit);
+    }
 }

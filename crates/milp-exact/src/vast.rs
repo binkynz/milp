@@ -1,338 +1,286 @@
-//! Active-limb checked 3,584-bit sign-magnitude integer with Lehmer-accelerated GCD.
+//! Checked 3,584-bit signed integers for intermediates that outgrow [`Wide`].
 //!
-//! Used by wide free-column correction kernels once 384-bit steps overflow, without pulling in any
-//! arbitrary-precision heap dependency. Multi-limb GCD accelerates steps using Derrick H. Lehmer
-//! (1938), "Euclid's algorithm for large numbers", The American Mathematical Monthly
-//! 45(4):227-233, extracting 64-bit cofactors from the top active limbs.
+//! [`Vast`] covers `[-2^3583, 2^3583 - 1]` in 56 limbs, stored as a sign and a magnitude with an
+//! active limb count, so the cost of an operation follows the size of the values rather than the
+//! capacity. Zero is never negative. The type is about 450 bytes and deliberately not `Copy`. An
+//! operation whose exact result is out of range returns `None`.
 
 mod integer;
 mod limb;
 
 use std::cmp::Ordering;
+use std::fmt;
 
-pub(super) const LIMBS: usize = 56;
+use self::limb::Magnitude;
+use crate::integer::word;
+use crate::wide::{self, Wide};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Sign {
-    NonNegative,
-    Negative,
-}
-
-impl Sign {
-    #[inline]
-    pub(super) const fn from_negative(negative: bool) -> Sign {
-        if negative {
-            Sign::Negative
-        } else {
-            Sign::NonNegative
-        }
-    }
-
-    #[inline]
-    pub(super) const fn is_negative(self) -> bool {
-        matches!(self, Sign::Negative)
-    }
-
-    #[inline]
-    pub(super) const fn negated(self) -> Sign {
-        match self {
-            Sign::NonNegative => Sign::Negative,
-            Sign::Negative => Sign::NonNegative,
-        }
-    }
-}
-
-/// Signed 3,584-bit integer covering `[-2^3583, 2^3583 - 1]`, stored in sign-magnitude with an
-/// active limb count so arithmetic touches only limbs in use.
-#[derive(Clone, Copy, Debug)]
+/// A signed 3,584-bit integer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Vast {
-    pub(super) limbs: [u64; LIMBS],
-    pub(super) len: u8,
-    pub(super) sign: Sign,
+    is_negative: bool,
+    magnitude: Magnitude,
 }
-
-impl PartialEq for Vast {
-    #[inline]
-    fn eq(&self, other: &Vast) -> bool {
-        if self.len != other.len || self.sign != other.sign {
-            return false;
-        }
-        let len = usize::from(self.len);
-        self.limbs.get(..len) == other.limbs.get(..len)
-    }
-}
-
-impl Eq for Vast {}
 
 impl Vast {
-    /// Additive identity (`0`).
-    pub const ZERO: Vast = Vast {
-        limbs: [0; LIMBS],
-        len: 0,
-        sign: Sign::NonNegative,
+    /// Width of the equivalent two's-complement representation.
+    pub const BITS: u32 = limb::BITS;
+    /// Additive identity.
+    pub const ZERO: Self = Self {
+        is_negative: false,
+        magnitude: Magnitude::ZERO,
     };
-    /// Multiplicative identity (`1`).
-    pub const ONE: Vast = {
-        let mut limbs = [0; LIMBS];
-        limbs[0] = 1;
-        Vast {
-            limbs,
-            len: 1,
-            sign: Sign::NonNegative,
-        }
+    /// Multiplicative identity.
+    pub const ONE: Self = Self {
+        is_negative: false,
+        magnitude: Magnitude::ONE,
     };
-    pub(super) const BITS: u32 = 3584;
 
-    /// Converts an `i128` value without loss.
-    #[inline]
-    pub fn from_i128(value: i128) -> Vast {
-        if value == 0 {
-            return Vast::ZERO;
-        }
-        let sign = Sign::from_negative(value < 0);
-        let mag = value.unsigned_abs();
-        let lo = mag as u64;
-        let hi = (mag >> 64) as u64;
-        let mut limbs = [0_u64; LIMBS];
-        limbs[0] = lo;
-        limbs[1] = hi;
-        let len = if hi != 0 { 2 } else { 1 };
-        Vast { limbs, len, sign }
+    /// Converts without loss.
+    #[must_use]
+    pub fn from_i64(value: i64) -> Self {
+        Self::from_i128(i128::from(value))
     }
 
-    /// Returns the little-endian 64-bit limbs of `|self|` up to its highest nonzero limb (empty
-    /// for zero).
-    pub fn magnitude_limbs(&self) -> Vec<u64> {
-        self.limbs
-            .get(..usize::from(self.len))
-            .unwrap_or_default()
-            .to_vec()
+    /// Converts without loss.
+    #[must_use]
+    pub fn from_i128(value: i128) -> Self {
+        let bits = value.unsigned_abs();
+        let limbs = wide::limb::resize(&[word::low(bits), word::high(bits)]);
+        Self::in_range(Magnitude::new(&limbs), value < 0)
     }
 
-    #[inline]
-    pub(super) fn is_min(&self) -> bool {
-        self.sign.is_negative()
-            && usize::from(self.len) == LIMBS
-            && self.limbs[LIMBS - 1] == (1_u64 << 63)
+    /// Widens without loss.
+    #[must_use]
+    pub fn from_wide(value: &Wide) -> Self {
+        let limbs = wide::limb::resize(&value.magnitude());
+        Self::in_range(Magnitude::new(&limbs), value.is_negative())
     }
 
-    #[inline]
-    pub(super) fn from_mag_strict(limbs: [u64; LIMBS], len: usize, neg: bool) -> Option<Vast> {
-        if len == 0 {
-            return Some(Vast::ZERO);
-        }
-        if len == LIMBS && (limbs[LIMBS - 1] >> 63) != 0 {
+    /// Narrows to [`Wide`], or returns `None` when out of range.
+    #[must_use]
+    pub fn to_wide(&self) -> Option<Wide> {
+        let active = self.magnitude.active();
+        if active.len() > wide::LIMBS {
             return None;
         }
-        Some(Vast {
-            limbs,
-            len: u8::try_from(len).ok()?,
-            sign: Sign::from_negative(neg),
-        })
+        Wide::from_magnitude(wide::limb::resize(active), self.is_negative)
     }
 
-    #[inline]
-    pub(super) fn from_mag(limbs: [u64; LIMBS], len: usize, neg: bool) -> Option<Vast> {
-        if len == 0 {
-            return Some(Vast::ZERO);
-        }
-        if len == LIMBS {
-            let top = limbs[LIMBS - 1];
-            if top > (1_u64 << 63) {
-                return None;
-            }
-            if top == (1_u64 << 63)
-                && (!neg || limbs.get(..LIMBS - 1)?.iter().any(|&limb| limb != 0))
-            {
-                return None;
-            }
-        }
-        Some(Vast {
-            limbs,
-            len: u8::try_from(len).ok()?,
-            sign: Sign::from_negative(neg),
-        })
+    /// Narrows to `i128`, or returns `None` when out of range.
+    #[must_use]
+    pub fn to_i128(&self) -> Option<i128> {
+        self.to_wide().and_then(Wide::to_i128)
     }
 
-    pub(super) fn from_twos(limbs: [u64; LIMBS]) -> Vast {
-        let neg = limbs[LIMBS - 1] >> 63 == 1;
-        if !neg {
-            let len = limb::Limbs::trim(&limbs, LIMBS);
-            return Vast {
-                limbs,
-                len: len as u8,
-                sign: Sign::NonNegative,
-            };
+    /// Converts without loss to an arbitrary-precision integer.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn to_bigint(&self) -> num_bigint::BigInt {
+        let active = self.magnitude.active();
+        let mut bytes = Vec::with_capacity(active.len() * 8);
+        for &limb in active {
+            bytes.extend_from_slice(&limb.to_le_bytes());
         }
-        let mut mag = limbs;
-        limb::Limbs::negate_low(&mut mag, LIMBS);
-        let len = limb::Limbs::trim(&mag, LIMBS);
-        Vast {
-            limbs: mag,
-            len: len as u8,
-            sign: Sign::from_negative(len != 0),
-        }
-    }
-
-    pub(super) fn twos_complement(&self, words: usize) -> [u64; LIMBS] {
-        let mut out = [0_u64; LIMBS];
-        let copy = words.min(usize::from(self.len));
-        if let (Some(dst), Some(src)) = (out.get_mut(..copy), self.limbs.get(..copy)) {
-            dst.copy_from_slice(src);
-        }
-        if self.sign.is_negative() {
-            limb::Limbs::negate_low(&mut out, words);
-        }
-        out
-    }
-
-    #[inline]
-    pub(super) fn cmp_mag(&self, other: &Vast) -> Ordering {
-        self.len.cmp(&other.len).then_with(|| {
-            limb::Limbs::compare_within(&self.limbs, &other.limbs, usize::from(self.len))
-        })
-    }
-
-    /// Adds two single-limb values.
-    #[inline]
-    fn add_one_limb(&self, other: &Vast, other_neg: bool) -> Vast {
-        let a = self.limbs[0];
-        let b = other.limbs[0];
-        if self.sign.is_negative() == other_neg {
-            let sum = u128::from(a) + u128::from(b);
-            let lo = sum as u64;
-            let hi = (sum >> 64) as u64;
-            let mut limbs = [0_u64; LIMBS];
-            limbs[0] = lo;
-            limbs[1] = hi;
-            return Vast {
-                limbs,
-                len: if hi != 0 { 2 } else { 1 },
-                sign: self.sign,
-            };
-        }
-        let diff = a.abs_diff(b);
-        if diff == 0 {
-            return Vast::ZERO;
-        }
-        let mut limbs = [0_u64; LIMBS];
-        limbs[0] = diff;
-        Vast {
-            limbs,
-            len: 1,
-            sign: if a > b {
-                self.sign
-            } else {
-                Sign::from_negative(other_neg)
-            },
-        }
-    }
-
-    /// Adds two values of at most two limbs each.
-    #[inline]
-    fn add_two_limbs(&self, other: &Vast, other_neg: bool) -> Vast {
-        let a = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
-        let b = u128::from(other.limbs[0]) | (u128::from(other.limbs[1]) << 64);
-        let (mag, neg, carry) = if self.sign.is_negative() == other_neg {
-            let (sum, ov) = a.overflowing_add(b);
-            (sum, self.sign.is_negative(), ov)
-        } else if a >= b {
-            (a - b, self.sign.is_negative(), false)
+        let sign = if self.is_zero() {
+            num_bigint::Sign::NoSign
+        } else if self.is_negative {
+            num_bigint::Sign::Minus
         } else {
-            (b - a, other_neg, false)
+            num_bigint::Sign::Plus
         };
-        if mag == 0 && !carry {
-            return Vast::ZERO;
+        num_bigint::BigInt::from_bytes_le(sign, &bytes)
+    }
+
+    /// Narrows an arbitrary-precision integer to [`Vast`], or returns `None` when out of range.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn from_bigint(value: &num_bigint::BigInt) -> Option<Self> {
+        let mut mag = [0_u64; limb::LIMBS];
+        let mut digits = value.iter_u64_digits();
+        for slot in &mut mag {
+            match digits.next() {
+                Some(limb) => *slot = limb,
+                None => break,
+            }
         }
-        let mut limbs = [0_u64; LIMBS];
-        limbs[0] = mag as u64;
-        limbs[1] = (mag >> 64) as u64;
-        let len = if carry {
-            limbs[2] = 1;
-            3
-        } else if limbs[1] != 0 {
-            2
+        if digits.next().is_some() {
+            return None;
+        }
+        Self::from_magnitude(Magnitude::new(&mag), *value < num_bigint::BigInt::ZERO)
+    }
+
+    /// Whether the value is zero.
+    #[must_use]
+    pub const fn is_zero(&self) -> bool {
+        self.magnitude.is_zero()
+    }
+
+    /// Whether the value is below zero.
+    #[must_use]
+    pub const fn is_negative(&self) -> bool {
+        self.is_negative
+    }
+
+    /// Returns `self + other`, or `None` when out of range.
+    #[must_use]
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        self.add_signed(other, other.is_negative)
+    }
+
+    /// Returns `self - other`, or `None` when out of range.
+    #[must_use]
+    pub fn checked_sub(&self, other: &Self) -> Option<Self> {
+        self.add_signed(other, !other.is_negative)
+    }
+
+    /// Returns `-self`, or `None` for the most negative value.
+    #[must_use]
+    pub fn checked_neg(&self) -> Option<Self> {
+        Self::from_magnitude(self.magnitude.clone(), !self.is_negative)
+    }
+
+    /// Returns `|self|`, or `None` for the most negative value.
+    #[must_use]
+    pub fn checked_abs(&self) -> Option<Self> {
+        Self::from_magnitude(self.magnitude.clone(), false)
+    }
+
+    /// Returns `self * other`, or `None` when out of range.
+    #[must_use]
+    pub fn checked_mul(&self, other: &Self) -> Option<Self> {
+        let product = self.magnitude.mul(&other.magnitude)?;
+        Self::from_magnitude(product, self.is_negative != other.is_negative)
+    }
+
+    /// Returns the quotient truncated towards zero and the remainder, which takes the sign of
+    /// `self`; `None` for a zero divisor or a quotient out of range.
+    #[must_use]
+    pub fn div_rem(&self, divisor: &Self) -> Option<(Self, Self)> {
+        let (quotient, remainder) = self.magnitude.div_rem(&divisor.magnitude)?;
+        Some((
+            Self::from_magnitude(quotient, self.is_negative != divisor.is_negative)?,
+            Self::from_magnitude(remainder, self.is_negative)?,
+        ))
+    }
+
+    /// Non-negative greatest common divisor, with `gcd(0, 0) == 0`; `None` only when it is
+    /// `2^3583`.
+    #[must_use]
+    pub fn gcd(&self, other: &Self) -> Option<Self> {
+        Self::from_magnitude(self.magnitude.gcd(&other.magnitude)?, false)
+    }
+
+    /// Returns `self * 2^bits`, or `None` when out of range.
+    #[must_use]
+    pub fn shl(&self, bits: u32) -> Option<Self> {
+        Self::from_magnitude(self.magnitude.shl(bits)?, self.is_negative)
+    }
+
+    /// Returns `floor(self / 2^bits)`.
+    #[must_use]
+    pub fn shr(&self, bits: u32) -> Self {
+        Self::in_range(self.magnitude.shr(bits, self.is_negative), self.is_negative)
+    }
+
+    /// Adds `other` with its sign replaced by `other_negative`.
+    fn add_signed(&self, other: &Self, other_negative: bool) -> Option<Self> {
+        let (first, second) = (&self.magnitude, &other.magnitude);
+        if self.is_negative == other_negative {
+            return Self::from_magnitude(first.add(second)?, self.is_negative);
+        }
+        if first >= second {
+            Self::from_magnitude(first.sub(second)?, self.is_negative)
         } else {
-            1
-        };
-        Vast {
-            limbs,
-            len,
-            sign: Sign::from_negative(neg),
+            Self::from_magnitude(second.sub(first)?, other_negative)
         }
     }
 
-    #[inline]
-    pub(super) fn add_signed(&self, other: &Vast, other_neg: bool) -> Option<Vast> {
-        if self.len == 0 {
-            return Vast::from_mag(
-                other.limbs,
-                usize::from(other.len),
-                other_neg && other.len != 0,
-            );
+    /// Applies a sign, or returns `None` when out of range.
+    fn from_magnitude(magnitude: Magnitude, negative: bool) -> Option<Self> {
+        let most_negative = negative && magnitude.trailing_zeros() == Some(Self::BITS - 1);
+        (magnitude.bit_length() < Self::BITS || most_negative)
+            .then(|| Self::in_range(magnitude, negative))
+    }
+
+    /// Applies a sign to a magnitude known to be in range, keeping zero non-negative.
+    fn in_range(magnitude: Magnitude, negative: bool) -> Self {
+        Self {
+            is_negative: negative && !magnitude.is_zero(),
+            magnitude,
         }
-        if other.len == 0 {
-            return Some(*self);
-        }
-        let self_neg = self.sign.is_negative();
-        if self.len == 1 && other.len == 1 {
-            return Some(self.add_one_limb(other, other_neg));
-        }
-        if self.len <= 2 && other.len <= 2 {
-            return Some(self.add_two_limbs(other, other_neg));
-        }
-        if self_neg == other_neg {
-            let (out, len, overflow) = limb::Limbs::add_unsigned(
-                &self.limbs,
-                usize::from(self.len),
-                &other.limbs,
-                usize::from(other.len),
-            );
-            if overflow {
-                return None;
-            }
-            return Vast::from_mag(out, len, self_neg);
-        }
-        match self.cmp_mag(other) {
-            Ordering::Equal => Some(Vast::ZERO),
-            Ordering::Greater => {
-                let (out, len) = limb::Limbs::sub_unsigned(
-                    &self.limbs,
-                    usize::from(self.len),
-                    &other.limbs,
-                    usize::from(other.len),
-                );
-                Vast::from_mag(out, len, self_neg)
-            }
-            Ordering::Less => {
-                let (out, len) = limb::Limbs::sub_unsigned(
-                    &other.limbs,
-                    usize::from(other.len),
-                    &self.limbs,
-                    usize::from(self.len),
-                );
-                Vast::from_mag(out, len, other_neg)
-            }
-        }
+    }
+}
+
+impl From<i64> for Vast {
+    fn from(value: i64) -> Self {
+        Self::from_i64(value)
+    }
+}
+
+impl From<i128> for Vast {
+    fn from(value: i128) -> Self {
+        Self::from_i128(value)
+    }
+}
+
+impl From<Wide> for Vast {
+    fn from(value: Wide) -> Self {
+        Self::from_wide(&value)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl From<Vast> for num_bigint::BigInt {
+    fn from(value: Vast) -> Self {
+        value.to_bigint()
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<&num_bigint::BigInt> for Vast {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: &num_bigint::BigInt) -> Result<Self, Self::Error> {
+        Self::from_bigint(value).ok_or(crate::rational::Error::OutOfRange)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<num_bigint::BigInt> for Vast {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: num_bigint::BigInt) -> Result<Self, Self::Error> {
+        Self::try_from(&value)
     }
 }
 
 impl Ord for Vast {
-    #[inline]
-    fn cmp(&self, other: &Vast) -> Ordering {
-        match (self.sign, other.sign) {
-            (Sign::Negative, Sign::NonNegative) => Ordering::Less,
-            (Sign::NonNegative, Sign::Negative) => Ordering::Greater,
-            (Sign::NonNegative, Sign::NonNegative) => self.cmp_mag(other),
-            (Sign::Negative, Sign::Negative) => other.cmp_mag(self),
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.is_negative, other.is_negative) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => self.magnitude.cmp(&other.magnitude),
+            (true, true) => other.magnitude.cmp(&self.magnitude),
         }
     }
 }
 
 impl PartialOrd for Vast {
-    #[inline]
-    fn partial_cmp(&self, other: &Vast) -> Option<Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for Vast {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut limbs = self.magnitude.active().to_vec();
+        formatter.pad_integral(!self.is_negative, "", &wide::limb::decimal(&mut limbs))
     }
 }
 

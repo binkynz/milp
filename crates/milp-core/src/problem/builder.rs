@@ -1,628 +1,184 @@
-//! Canonical insertion-order builder for [`crate::problem::Problem`] with exact rational scaling,
-//! activity reachability checks, and structural validation.
-//!
-//! # References
-//!
-//! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer
-//!   programming problems. ORSA Journal on Computing 6(4):445-454.
+//! Incremental, validating construction of a [`Problem`].
 
-mod finalize;
-
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use num_traits::{One as _, ToPrimitive as _, Zero as _};
-use thiserror::Error;
+use super::{Column, Constraint, ConstraintKind, Error, Level, Metadata, Objective, Problem};
+use crate::coord::{ObjectiveId, OrigCol, OrigRow};
+use crate::domain::{Endpoint, VarKind};
+use crate::index::{CapacityError, IndexVec, TableKind};
+use crate::scale::{BOUND_LIMIT, COEFFICIENT_LIMIT};
 
-use milp_exact::{integer, number, rational};
-
-use crate::problem::{column, constraint, metadata, objective, scalar};
-use crate::{domain, invariant};
-
-#[derive(Clone, Debug, Default)]
-struct MatrixFields {
-    columns: Vec<column::Column>,
-    col_scales: Vec<number::Rational>,
-    constraints: Vec<constraint::Constraint>,
-}
-
-#[derive(Clone, Debug)]
-enum PendingLevel {
-    Raw(objective::Level),
-    Scalar {
-        objective: objective::ObjectiveId,
-        sense: objective::Sense,
-        constant: number::Rational,
-        sigma: number::Rational,
-        rule: objective::HoldRule,
-    },
-}
-
-#[derive(Clone, Debug, Default)]
-struct ObjectiveFields {
-    objectives: Vec<objective::Objective>,
-    levels: Vec<PendingLevel>,
-    tie: Vec<metadata::TieEntry>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct MetadataFields {
-    priorities: Option<metadata::PriorityOrder>,
-    annotations: Vec<metadata::AnnotationEntry>,
-}
-
-/// Builds an immutable [`crate::problem::Problem`] in canonical insertion order.
+/// Collects and checks the parts of a [`Problem`].
 ///
-/// Columns, constraints, objectives, and levels receive dense identifiers as inserted, and
-/// [`Builder::build`] validates cross-structure consistency across linear, indicator, and
-/// cardinality constraints, lexicographic levels, priorities, annotations, and rescaling maps.
-#[derive(Clone, Debug, Default)]
+/// Columns must be added before the rows and objectives that use them. Levels may be added at any
+/// time and are checked by [`build`](Self::build). A rejected part leaves the builder unchanged.
+#[derive(Clone, Debug)]
 pub struct Builder {
-    matrix: MatrixFields,
-    objectives: ObjectiveFields,
-    metadata: MetadataFields,
+    name: String,
+    cols: IndexVec<OrigCol, Column>,
+    rows: IndexVec<OrigRow, Constraint>,
+    objectives: Vec<Objective>,
+    levels: Vec<Level>,
 }
 
 impl Builder {
-    /// Creates an empty problem builder.
-    pub fn new() -> Builder {
-        Builder::default()
+    /// Starts an empty problem.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Builder {
+        Builder {
+            name: name.into(),
+            cols: IndexVec::new(),
+            rows: IndexVec::new(),
+            objectives: Vec::new(),
+            levels: Vec::new(),
+        }
     }
 
-    /// Adds a variable with exact [`scalar::Bounds`] and [`column::Integrality`].
+    /// Adds a column and returns its index.
     ///
-    /// Integer variables round fractional endpoints strictly inward (failing with
-    /// [`Error::EmptyBounds`] if empty); continuous variables with fractional endpoints scale by
-    /// the LCM of bound denominators so the solver IR stays purely integer while preserving exact
-    /// original coordinates in [`crate::problem::Problem::rescale`].
-    pub fn add_var<T: scalar::Scalar>(
-        &mut self,
-        bounds: scalar::Bounds<T>,
-        integrality: column::Integrality,
-    ) -> Result<column::Id, Error> {
-        let (lo_rat, hi_rat) = bounds.into_rationals();
-        if let (Some(lo), Some(hi)) = (&lo_rat, &hi_rat)
-            && lo > hi
-        {
-            return Err(Error::Scalar(scalar::ScalarError::CrossedRange));
+    /// # Errors
+    ///
+    /// Returns an error when a bound is past [`BOUND_LIMIT`], a binary column leaves `[0, 1]`, or
+    /// the column table is full.
+    pub fn add_col(&mut self, column: Column) -> Result<OrigCol, Error> {
+        let (lower, upper) = (column.bounds.lower(), column.bounds.upper());
+        for value in [lower, upper].into_iter().filter_map(Endpoint::as_finite) {
+            Self::check_bound(&column.name, *value)?;
         }
+        if column.kind == VarKind::Binary
+            && !(lower.as_finite().is_some_and(|&lower| lower >= 0)
+                && upper.as_finite().is_some_and(|&upper| upper <= 1))
+        {
+            return Err(Error::InvalidBinaryBound { name: column.name });
+        }
+        Ok(self
+            .cols
+            .push(column)
+            .map_err(|err| err.with_kind(TableKind::Columns))?)
+    }
 
-        let (col_scale, lo_side, hi_side) = match integrality {
-            column::Integrality::Integer => {
-                let lo_big = lo_rat.as_ref().map(number::Rational::ceil_bigint);
-                let hi_big = hi_rat.as_ref().map(number::Rational::floor_bigint);
-                if let (Some(lo), Some(hi)) = (&lo_big, &hi_big)
-                    && lo > hi
-                {
-                    return Err(Error::EmptyBounds);
+    /// Adds a row, merging repeated columns and dropping zeros, and returns its index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a column is unknown, a merged coefficient is past
+    /// [`COEFFICIENT_LIMIT`], a side is past [`BOUND_LIMIT`], a range is inverted, or the row table
+    /// is full.
+    pub fn add_row(&mut self, mut row: Constraint) -> Result<OrigRow, Error> {
+        match row.kind {
+            ConstraintKind::Le(rhs) | ConstraintKind::Eq(rhs) | ConstraintKind::Ge(rhs) => {
+                Self::check_bound(&row.name, rhs)?;
+            }
+            ConstraintKind::Range { lower, upper } => {
+                Self::check_bound(&row.name, lower)?;
+                Self::check_bound(&row.name, upper)?;
+                if lower > upper {
+                    return Err(Error::InvertedRange {
+                        name: row.name,
+                        lower,
+                        upper,
+                    });
                 }
-                let lo_side = finalize::big_to_side(lo_big.as_ref())?;
-                let hi_side = finalize::big_to_side(hi_big.as_ref())?;
-                (number::Rational::one(), lo_side, hi_side)
             }
-            column::Integrality::Continuous => {
-                let lo_big = lo_rat.map(number::Rational::into_big_rational);
-                let hi_big = hi_rat.map(number::Rational::into_big_rational);
-                let lcm = rational::Rational::common_denom(lo_big.iter().chain(hi_big.iter()));
-                let lo_scaled = lo_big.map(|r| rational::Rational::scale_to(&r, &lcm));
-                let hi_scaled = hi_big.map(|r| rational::Rational::scale_to(&r, &lcm));
-                let lo_side = finalize::big_to_side(lo_scaled.as_ref())?;
-                let hi_side = finalize::big_to_side(hi_scaled.as_ref())?;
-                let scale =
-                    number::Rational::from_big(num_rational::BigRational::from_integer(lcm));
-                (scale, lo_side, hi_side)
-            }
-        };
-
-        let col = column::Column::sided(lo_side, hi_side, integrality)
-            .map_err(|_| Error::BoundOutOfRange)?;
-        let slot = u32::try_from(self.matrix.columns.len())
-            .map_err(|_| invariant::Error::new(&"builder::add_var"))?;
-        self.matrix.columns.push(col);
-        self.matrix.col_scales.push(col_scale);
-
-        Ok(column::Id::new(slot))
-    }
-
-    /// Adds a binary integer column on `[0, 1]`.
-    pub fn add_binary(&mut self) -> Result<column::Id, Error> {
-        self.column(
-            domain::Bounds::new(0, 1).map_err(|_| Error::BoundOutOfRange)?,
-            column::Integrality::Integer,
-        )
-    }
-
-    /// Adds a finite-bounded integer column on `[lower, upper]`.
-    pub fn add_integer(&mut self, lower: i64, upper: i64) -> Result<column::Id, Error> {
-        let bounds = domain::Bounds::new(lower, upper).map_err(|err| match err {
-            domain::DomainError::InvertedBounds { .. } => {
-                Error::Scalar(scalar::ScalarError::CrossedRange)
-            }
-            _ => Error::BoundOutOfRange,
-        })?;
-
-        self.column(bounds, column::Integrality::Integer)
-    }
-
-    /// Adds a finite-bounded continuous column over exact [`scalar::Scalar`] endpoints `[lower, upper]`.
-    pub fn add_continuous<T: scalar::Scalar>(
-        &mut self,
-        lower: T,
-        upper: T,
-    ) -> Result<column::Id, Error> {
-        let bounds = scalar::Bounds::between(lower, upper)?;
-        self.add_var(bounds, column::Integrality::Continuous)
-    }
-
-    /// Adds a finite-bounded column and returns its [`column::Id`].
-    pub fn column(
-        &mut self,
-        bounds: domain::Bounds,
-        integrality: column::Integrality,
-    ) -> Result<column::Id, Error> {
-        self.add_column(column::Column::new(bounds, integrality))
-    }
-
-    /// Adds a column constructed via [`column::Column::sided`] (which may have free sides).
-    pub fn sided(&mut self, column: column::Column) -> Result<column::Id, Error> {
-        self.add_column(column)
-    }
-
-    /// Adds a pre-built [`column::Column`] and returns its [`column::Id`].
-    pub fn add_column(&mut self, column: column::Column) -> Result<column::Id, Error> {
-        let slot = u32::try_from(self.matrix.columns.len())
-            .map_err(|_| invariant::Error::new(&"builder::add_column"))?;
-
-        self.matrix.columns.push(column);
-        self.matrix.col_scales.push(number::Rational::one());
-        Ok(column::Id::new(slot))
-    }
-
-    /// Adds a linear constraint over exact [`scalar::Scalar`] coefficients and [`scalar::LinearRange`].
-    pub fn add_linear<T: scalar::Scalar>(
-        &mut self,
-        terms: impl IntoIterator<Item = (column::Id, T)>,
-        range: scalar::LinearRange<T>,
-        origin: constraint::Origin,
-    ) -> Result<constraint::Id, Error> {
-        let (lo_rat, hi_rat) = range.into_rationals()?;
-        let rat_terms = self.scale_terms_to_rational(terms)?;
-        let cleared = scalar::clear_rational_linear(rat_terms, lo_rat, hi_rat)?;
-
-        self.push_linear_checked(cleared.terms, cleared.range, origin)
-    }
-
-    /// Adds a linear constraint using integer coefficients and a [`domain::Range`] after checking
-    /// reachability and coefficient limits.
-    pub fn add_linear_domain(
-        &mut self,
-        terms: Vec<(column::Id, i64)>,
-        range: domain::Range,
-        origin: constraint::Origin,
-    ) -> Result<constraint::Id, Error> {
-        if self.terms_have_unit_scale(&terms)? {
-            let widened = terms.into_iter().map(|(id, c)| (id, i128::from(c)));
-            let summed = constraint::Sum::checked_coefficients(widened)
-                .ok_or(Error::CoefficientOutOfRange)?;
-            return self.push_linear_checked(summed.into_terms(), range, origin);
         }
-
-        let rat_terms = self.scale_terms_to_rational(terms)?;
-        let (lo, hi) = range.bounds();
-        let cleared = scalar::clear_rational_linear(
-            rat_terms,
-            lo.map(number::Rational::from),
-            hi.map(number::Rational::from),
-        )?;
-
-        self.push_linear_checked(cleared.terms, cleared.range, origin)
+        row.terms = self.merge_terms(&row.name, &row.terms)?;
+        Ok(self
+            .rows
+            .push(row)
+            .map_err(|err| err.with_kind(TableKind::Rows))?)
     }
 
-    /// Adds a native indicator constraint `(literal == active_on) <mode> (a^T x in range)` over
-    /// arbitrary linear [`scalar::Scalar`] terms, preserving polarity and expression structure
-    /// without eager Big-M lowering.
-    pub fn add_indicator<T: scalar::Scalar>(
-        &mut self,
-        literal: column::Id,
-        active_on: constraint::ActiveOn,
-        mode: constraint::IndicatorMode,
-        terms: impl IntoIterator<Item = (column::Id, T)>,
-        range: scalar::LinearRange<T>,
-        origin: constraint::Origin,
-    ) -> Result<constraint::Id, Error> {
-        self.validate_indicator_literal(literal)?;
-        let (lo_rat, hi_rat) = range.into_rationals()?;
-        let rat_terms = self.scale_terms_to_rational(terms)?;
-        let cleared = scalar::clear_rational_linear(rat_terms, lo_rat, hi_rat)?;
-        if cleared.terms.iter().any(|&(col, _)| col == literal) {
-            return Err(Error::InvalidIndicator {
-                reason: "indicator literal must not appear with non-zero weight in payload",
-            });
-        }
-
-        self.push_constraint(constraint::Constraint::indicator(
-            constraint::IndicatorConstraint::with_mode(
-                literal,
-                active_on,
-                mode,
-                cleared.terms,
-                cleared.range,
-            ),
-            origin,
-        ))
+    /// Adds an objective, merging repeated columns and dropping zeros, and returns its ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a column is unknown, a merged coefficient is past
+    /// [`COEFFICIENT_LIMIT`], or the objective count would exceed `u32::MAX`.
+    pub fn add_objective(&mut self, mut objective: Objective) -> Result<ObjectiveId, Error> {
+        objective.terms = self.merge_terms(&objective.name, &objective.terms)?;
+        let len = self.objectives.len();
+        let next_len = len
+            .checked_add(1)
+            .ok_or_else(|| CapacityError::u32_overflow(TableKind::Objectives, usize::MAX))?;
+        u32::try_from(next_len)
+            .map_err(|_| CapacityError::u32_overflow(TableKind::Objectives, next_len))?;
+        let raw = u32::try_from(len)
+            .map_err(|_| CapacityError::u32_overflow(TableKind::Objectives, next_len))?;
+        self.objectives.push(objective);
+        Ok(ObjectiveId::new(raw))
     }
 
-    /// Adds a native indicator constraint using integer payload coefficients and a [`domain::Range`].
-    pub fn add_indicator_domain(
-        &mut self,
-        literal: column::Id,
-        active_on: constraint::ActiveOn,
-        mode: constraint::IndicatorMode,
-        terms: Vec<(column::Id, i64)>,
-        range: domain::Range,
-        origin: constraint::Origin,
-    ) -> Result<constraint::Id, Error> {
-        self.validate_indicator_literal(literal)?;
-        let (cleared_terms, cleared_range) = if self.terms_have_unit_scale(&terms)? {
-            let widened = terms.into_iter().map(|(id, c)| (id, i128::from(c)));
-            let summed = constraint::Sum::checked_coefficients(widened)
-                .ok_or(Error::CoefficientOutOfRange)?;
-            (summed.into_terms(), range)
-        } else {
-            let rat_terms = self.scale_terms_to_rational(terms)?;
-            let (lo, hi) = range.bounds();
-            let cleared = scalar::clear_rational_linear(
-                rat_terms,
-                lo.map(number::Rational::from),
-                hi.map(number::Rational::from),
-            )?;
-            (cleared.terms, cleared.range)
-        };
-
-        if cleared_terms.iter().any(|&(col, _)| col == literal) {
-            return Err(Error::InvalidIndicator {
-                reason: "indicator literal must not appear with non-zero weight in payload",
-            });
-        }
-
-        self.push_constraint(constraint::Constraint::indicator(
-            constraint::IndicatorConstraint::with_mode(
-                literal,
-                active_on,
-                mode,
-                cleared_terms,
-                cleared_range,
-            ),
-            origin,
-        ))
+    /// Adds an objective to a priority level.
+    pub fn add_level(&mut self, level: Level) {
+        self.levels.push(level);
     }
 
-    /// Adds a first-class binary cardinality constraint `sum u_s <= k` / `>= k` / `== k`.
-    pub fn add_cardinality(
-        &mut self,
-        columns: impl IntoIterator<Item = column::Id>,
-        sense: constraint::CardinalitySense,
-        rhs: u32,
-        origin: constraint::Origin,
-    ) -> Result<constraint::Id, Error> {
-        let mut cols: Vec<column::Id> = columns.into_iter().collect();
-        for &col in &cols {
-            let info = self
-                .matrix
-                .columns
-                .get(col.slot())
-                .ok_or(Error::UnknownColumn(col))?;
-            if !info.is_binary_domain() {
-                return Err(Error::InvalidCardinality {
-                    reason: "cardinality members must be integer variables within [0, 1]",
+    /// Checks the levels, orders them by descending priority, and returns the finished problem.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a level refers to an unknown objective or has a weight that is not
+    /// positive.
+    pub fn build(mut self) -> Result<Problem, Error> {
+        for (index, level) in self.levels.iter().enumerate() {
+            if level.objective.index() >= self.objectives.len() {
+                return Err(Error::InvalidObjectiveIndex {
+                    index: level.objective.index(),
                 });
             }
+            if !level.weight.is_positive() {
+                return Err(Error::NonPositiveWeight { index });
+            }
         }
-        cols.sort();
-        if cols.windows(2).any(|pair| match pair {
-            [a, b] => a == b,
-            _ => false,
-        }) {
-            return Err(Error::InvalidCardinality {
-                reason: "cardinality constraint cannot contain duplicate columns",
-            });
-        }
-
-        let activity = constraint::sum::Activity::of_cardinality(&cols, &self.matrix.columns)
-            .ok_or_else(|| invariant::Error::new(&"builder::add_cardinality"))?;
-        if !activity.meets(sense.to_domain_range(rhs)) {
-            return Err(Error::Unreachable);
-        }
-
-        self.push_constraint(constraint::Constraint::cardinality(
-            constraint::CardinalityConstraint::new(cols, sense, rhs),
-            origin,
-        ))
+        self.levels.sort_by_key(|level| Reverse(level.priority));
+        Ok(Problem {
+            metadata: Metadata { name: self.name },
+            cols: self.cols,
+            rows: self.rows,
+            objectives: self.objectives,
+            levels: self.levels,
+        })
     }
 
-    /// Adds a pre-built [`constraint::Constraint`] after validating column references, bounds, and
-    /// reachability.
-    pub fn add_constraint(
-        &mut self,
-        constraint: constraint::Constraint,
-    ) -> Result<constraint::Id, Error> {
-        let origin = constraint.origin();
-        match constraint.kind() {
-            constraint::ConstraintKind::Linear(lin) => {
-                self.add_linear_domain(lin.terms().to_vec(), lin.range(), origin)
+    /// Sums repeated columns in `i128`, which cannot overflow for any slice of words.
+    fn merge_terms(
+        &self,
+        name: &str,
+        terms: &[(OrigCol, i64)],
+    ) -> Result<Vec<(OrigCol, i64)>, Error> {
+        let mut merged: BTreeMap<OrigCol, i128> = BTreeMap::new();
+        for &(col, value) in terms {
+            if col.index() >= self.cols.len() {
+                return Err(Error::InvalidColIndex {
+                    name: name.to_owned(),
+                    col,
+                });
             }
-            constraint::ConstraintKind::Indicator(ind) => self.add_indicator_domain(
-                ind.literal(),
-                ind.active_on(),
-                ind.mode(),
-                ind.terms().to_vec(),
-                ind.range(),
-                origin,
-            ),
-            constraint::ConstraintKind::Cardinality(card) => self.add_cardinality(
-                card.columns().iter().copied(),
-                card.sense(),
-                card.rhs(),
-                origin,
-            ),
+            *merged.entry(col).or_default() += i128::from(value);
         }
-    }
-
-    /// Adds an exact [`scalar::Scalar`] objective with given [`objective::Sense`], scaling and
-    /// converting into canonical minimized form.
-    pub fn add_objective<T: scalar::Scalar>(
-        &mut self,
-        sense: objective::Sense,
-        terms: impl IntoIterator<Item = (column::Id, T)>,
-    ) -> Result<(objective::ObjectiveId, number::Rational), Error> {
-        let mut combined: BTreeMap<column::Id, num_rational::BigRational> = BTreeMap::new();
-        for (col, scalar_val) in terms {
-            let col_scale = self
-                .matrix
-                .col_scales
-                .get(col.slot())
-                .ok_or(Error::UnknownColumn(col))?;
-            let val = scalar::into_scalar_value(scalar_val).into_rational();
-            if val.is_zero() {
-                continue;
-            }
-            let mut rat = val.into_big_rational() / col_scale.to_big_rational();
-            if sense == objective::Sense::Maximize {
-                rat = -rat;
-            }
-            let next = match combined.remove(&col) {
-                Some(prev) => prev + rat,
-                None => rat,
-            };
-            if !next.is_zero() {
-                combined.insert(col, next);
-            }
-        }
-
-        let common_den = rational::Rational::common_denom(combined.values());
-        let scaled_terms: Vec<(column::Id, num_bigint::BigInt)> = combined
+        merged
             .into_iter()
-            .map(|(col, rat)| (col, rational::Rational::scale_to(&rat, &common_den)))
-            .collect();
-
-        let mut gcd = num_bigint::BigInt::zero();
-        for (_, val) in &scaled_terms {
-            gcd = integer::gcd_bigint(&gcd, val);
-        }
-        let (divisor, sigma) = if gcd.is_zero() {
-            (num_bigint::BigInt::one(), number::Rational::one())
-        } else {
-            (
-                gcd.clone(),
-                number::Rational::from_big(num_rational::BigRational::new(common_den, gcd)),
-            )
-        };
-
-        let mut out_terms = Vec::with_capacity(scaled_terms.len());
-        for (col, val) in scaled_terms {
-            let reduced = val / &divisor;
-            let coeff = reduced.to_i64().ok_or(Error::CoefficientOutOfRange)?;
-            if !domain::Coefficient::admits(i128::from(coeff)) {
-                return Err(Error::CoefficientOutOfRange);
-            }
-            if coeff != 0 {
-                out_terms.push((col, coeff));
-            }
-        }
-
-        let id = self.objective(out_terms)?;
-        Ok((id, sigma))
+            .filter(|&(_, value)| value != 0)
+            .map(|(col, value)| match i64::try_from(value) {
+                Ok(word) if word.unsigned_abs() <= COEFFICIENT_LIMIT.unsigned_abs() => {
+                    Ok((col, word))
+                }
+                Ok(_) | Err(_) => Err(Error::CoefficientLimit {
+                    name: name.to_owned(),
+                    col,
+                    value,
+                }),
+            })
+            .collect()
     }
-
-    /// Adds a lexicographic objective level over exact [`scalar::Scalar`] terms and offset.
-    pub fn add_level<T: scalar::Scalar>(
-        &mut self,
-        sense: objective::Sense,
-        terms: impl IntoIterator<Item = (column::Id, T)>,
-        offset: T,
-        rule: objective::HoldRule,
-    ) -> Result<objective::LevelId, Error> {
-        let (obj_id, sigma) = self.add_objective(sense, terms)?;
-        let constant = scalar::into_scalar_value(offset).into_rational();
-        let slot = u32::try_from(self.objectives.levels.len())
-            .map_err(|_| invariant::Error::new(&"builder::add_level"))?;
-        self.objectives.levels.push(PendingLevel::Scalar {
-            objective: obj_id,
-            sense,
-            constant,
-            sigma,
-            rule,
-        });
-
-        Ok(objective::LevelId::new(slot))
-    }
-
-    /// Adds a low-level minimized linear objective over previously added columns.
-    pub fn objective(
-        &mut self,
-        terms: Vec<(column::Id, i64)>,
-    ) -> Result<objective::ObjectiveId, Error> {
-        for &(id, coeff) in &terms {
-            if self.matrix.columns.get(id.slot()).is_none() {
-                return Err(Error::UnknownColumn(id));
-            }
-            if coeff != 0 && !domain::Coefficient::admits(i128::from(coeff)) {
-                return Err(Error::CoefficientOutOfRange);
-            }
-        }
-        let slot = u32::try_from(self.objectives.objectives.len())
-            .map_err(|_| invariant::Error::new(&"builder::objective"))?;
-
-        self.objectives
-            .objectives
-            .push(objective::Objective::new(terms));
-        Ok(objective::ObjectiveId::new(slot))
-    }
-
-    /// Adds a low-level lexicographic [`objective::Level`] referencing previously added objective
-    /// and optional linear holding constraint.
-    pub fn level(&mut self, level: objective::Level) -> Result<objective::LevelId, Error> {
-        if self
-            .objectives
-            .objectives
-            .get(level.objective().slot())
-            .is_none()
-        {
-            return Err(Error::UnknownObjective(level.objective()));
-        }
-        if let Some(row_id) = level.row() {
-            let Some(c) = self.matrix.constraints.get(row_id.slot()) else {
-                return Err(Error::UnknownConstraint(row_id));
-            };
-            if c.as_linear().is_none() {
-                return Err(Error::InvalidLevel {
-                    reason: "level hold constraint must be linear",
-                });
-            }
-        }
-        let slot = u32::try_from(self.objectives.levels.len())
-            .map_err(|_| invariant::Error::new(&"builder::level"))?;
-
-        self.objectives.levels.push(PendingLevel::Raw(level));
-        Ok(objective::LevelId::new(slot))
-    }
-
-    /// Sets explicit branching priority classes for all currently added columns.
-    pub fn priorities(
-        &mut self,
-        classes: Vec<Option<metadata::PriorityClass>>,
-        indicators: Option<metadata::PriorityClass>,
-    ) -> Result<(), Error> {
-        if classes.len() != self.matrix.columns.len() {
-            return Err(Error::InvalidPriorities);
-        }
-
-        self.metadata.priorities = Some(metadata::PriorityOrder::new(classes, indicators));
-        Ok(())
-    }
-
-    /// Appends a tie-breaking entry on a finite-bounded integer column.
-    pub fn tie(&mut self, entry: metadata::TieEntry) -> Result<(), Error> {
-        let integer = self
-            .matrix
-            .columns
-            .get(entry.column().slot())
-            .is_some_and(|listed| {
-                listed.integrality() == column::Integrality::Integer && listed.finite().is_some()
+    fn check_bound(name: &str, value: i64) -> Result<(), Error> {
+        if value.unsigned_abs() > BOUND_LIMIT.unsigned_abs() {
+            return Err(Error::BoundLimit {
+                name: name.to_owned(),
+                value,
             });
-        if !integer {
-            return Err(Error::InvalidTie);
         }
-
-        self.objectives.tie.push(entry);
         Ok(())
     }
-
-    /// Attaches one steering annotation entry per column or per constraint under a unique key.
-    pub fn annotate(
-        &mut self,
-        key: metadata::AnnotationKey,
-        target: metadata::AnnotationTarget,
-        values: Vec<Option<u32>>,
-    ) -> Result<(), Error> {
-        let count = match target {
-            metadata::AnnotationTarget::Columns => self.matrix.columns.len(),
-            metadata::AnnotationTarget::Constraints => self.matrix.constraints.len(),
-        };
-        let declared = self
-            .metadata
-            .annotations
-            .iter()
-            .any(|listed| listed.key() == key);
-        if values.len() != count || declared {
-            return Err(Error::InvalidAnnotation);
-        }
-
-        self.metadata
-            .annotations
-            .push(metadata::AnnotationEntry::new(key, target, values));
-        Ok(())
-    }
-}
-
-/// Errors returned when adding elements to or validating a [`Builder`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum Error {
-    /// A constraint's range is empty over the columns' current bounds.
-    #[error("a constraint's range is out of reach of its columns' bounds")]
-    Unreachable,
-    /// A variable bound exceeded `±BOUND_LIMIT` (`2^53`).
-    #[error("column bound exceeds magnitude limit")]
-    BoundOutOfRange,
-    /// Integer rounding of fractional bounds yielded an empty interval.
-    #[error("inward integer rounding left empty variable bounds")]
-    EmptyBounds,
-    /// A coefficient exceeded `±COEFFICIENT_LIMIT` (`2^46`).
-    #[error("coefficient exceeds magnitude limit")]
-    CoefficientOutOfRange,
-    /// Exact arithmetic overflowed while clearing or building.
-    #[error("exact arithmetic overflow while building problem")]
-    Overflow,
-    /// Referenced a column identifier not present in the builder.
-    #[error("expression references unknown column {0:?}")]
-    UnknownColumn(column::Id),
-    /// Referenced a constraint identifier not present in the builder.
-    #[error("level references unknown constraint {0:?}")]
-    UnknownConstraint(constraint::Id),
-    /// Referenced an objective identifier not present in the builder.
-    #[error("level references unknown objective {0:?}")]
-    UnknownObjective(objective::ObjectiveId),
-    /// Indicator constraint failed validation.
-    #[error("invalid indicator constraint: {reason}")]
-    InvalidIndicator {
-        /// Diagnostic description.
-        reason: &'static str,
-    },
-    /// Cardinality constraint failed validation.
-    #[error("invalid cardinality constraint: {reason}")]
-    InvalidCardinality {
-        /// Diagnostic description.
-        reason: &'static str,
-    },
-    /// Lexicographic level metadata failed validation.
-    #[error("invalid lexicographic level: {reason}")]
-    InvalidLevel {
-        /// Diagnostic description.
-        reason: &'static str,
-    },
-    /// Tie-breaking entry referenced a non-integer or unbounded column.
-    #[error("tie-break entries require bounded integer columns")]
-    InvalidTie,
-    /// Priority vector length did not match column count.
-    #[error("priority classes length does not match column count")]
-    InvalidPriorities,
-    /// Annotation vector length mismatch or duplicate key.
-    #[error("invalid annotation entry")]
-    InvalidAnnotation,
-    /// Scalar input or clearing validation error.
-    #[error(transparent)]
-    Scalar(#[from] scalar::ScalarError),
-    /// Internal invariant fault.
-    #[error(transparent)]
-    Invariant(#[from] invariant::Error),
 }

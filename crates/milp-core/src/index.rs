@@ -1,41 +1,196 @@
-//! Dense typed-key tables (`index::Key` and `index::Vec`) and the [`define_slot_id!`] newtypes
-//! that key them.
+//! Sealed dense index keys, checked [`IndexVec`] tables, typed [`BitSet`] masks, and
+//! [`define_index_id!`].
+//!
+//! [`IndexVec`] exposes only checked lookups and iterators; panicking indexing operators
+//! (`Index` / `IndexMut`) are intentionally absent so out-of-range keys can never panic.
 
+mod bitset;
+mod packed_opt;
+mod range;
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::hash::Hash;
 use std::marker::PhantomData;
 
-use crate::invariant;
-
+pub use self::bitset::BitSet;
+pub use self::packed_opt::PackedOpt;
+pub use self::range::KeyRange;
 #[doc(inline)]
-pub use crate::define_slot_id;
+pub use crate::define_index_id;
+use crate::invariant::{self, Origin};
 
-/// Defines a dense `u32` slot identifier that implements [`index::Key`](crate::index::Key).
-///
-/// Naming a wider identifier in parentheses makes a coordinate of one particular space out of it:
-/// the coordinate converts explicitly, through `From` and `id()`, so two spaces never mix.
+/// Losslessly widens a `u32` to `usize` on 32-bit and 64-bit targets.
+#[must_use]
+#[cfg(target_pointer_width = "64")]
+pub(crate) const fn u32_to_usize(value: u32) -> usize {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+/// Losslessly widens a `u32` to `usize` on 32-bit and 64-bit targets.
+#[must_use]
+#[cfg(target_pointer_width = "32")]
+pub(crate) const fn u32_to_usize(value: u32) -> usize {
+    usize::from_le_bytes(value.to_le_bytes())
+}
+
+/// Closed set of dense tables and index spaces bounded by `u32::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TableKind {
+    /// Dense [`IndexVec`] table.
+    IndexTable,
+    /// Compressed sparse major line table.
+    Lines,
+    /// Compressed sparse nonzero storage.
+    Nonzeros,
+    /// Partial mapping between typed index spaces.
+    SpaceMap,
+    /// Problem column table.
+    Columns,
+    /// Problem constraint table.
+    Rows,
+    /// Problem objective table.
+    Objectives,
+    /// Certificate fact table.
+    Facts,
+    /// Level hold stack.
+    Holds,
+}
+
+impl TableKind {
+    /// Returns the stable lowercase label for this table kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TableKind::IndexTable => "index table",
+            TableKind::Lines => "lines",
+            TableKind::Nonzeros => "nonzeros",
+            TableKind::SpaceMap => "space map",
+            TableKind::Columns => "columns",
+            TableKind::Rows => "rows",
+            TableKind::Objectives => "objectives",
+            TableKind::Facts => "facts",
+            TableKind::Holds => "holds",
+        }
+    }
+
+    /// Converts `value` to a `u32` slot count, returning [`CapacityError`] on overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] when `value > u32::MAX`.
+    pub fn check_u32(self, value: usize) -> Result<u32, CapacityError> {
+        u32::try_from(value).map_err(|_| CapacityError::u32_overflow(self, value))
+    }
+}
+
+impl fmt::Display for TableKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Error returned when a `u32`-indexed table or sparse offset array would exceed `u32::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("{kind} count {count} exceeds maximum {max}")]
+pub struct CapacityError {
+    /// Table or index space that overflowed.
+    pub kind: TableKind,
+    /// Observed element count.
+    pub count: usize,
+    /// Maximum supported count (`u32::MAX`).
+    pub max: u32,
+}
+
+impl CapacityError {
+    /// Constructs a `u32::MAX` capacity overflow error for `kind` at observed `count`.
+    #[must_use]
+    pub const fn u32_overflow(kind: TableKind, count: usize) -> CapacityError {
+        CapacityError {
+            kind,
+            count,
+            max: u32::MAX,
+        }
+    }
+
+    /// Returns a copy of this error attributed to `kind`.
+    #[must_use]
+    pub const fn with_kind(self, kind: TableKind) -> CapacityError {
+        CapacityError { kind, ..self }
+    }
+}
+
+/// Error returned when two dense [`IndexVec`] operands have incompatible lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("vector length mismatch: expected {expected}, got {actual}")]
+pub struct DimensionError {
+    /// Length of the destination operand.
+    pub expected: usize,
+    /// Length of the source operand.
+    pub actual: usize,
+}
+
+fn checked_len(kind: TableKind, count: usize) -> Result<(), CapacityError> {
+    u32::try_from(count).map_err(|_| CapacityError::u32_overflow(kind, count))?;
+    Ok(())
+}
+
+fn checked_next_slot(kind: TableKind, len: usize) -> Result<u32, CapacityError> {
+    let overflow = || CapacityError::u32_overflow(kind, len.saturating_add(1));
+    let next_len = len.checked_add(1).ok_or_else(overflow)?;
+    u32::try_from(next_len).map_err(|_| overflow())?;
+    u32::try_from(len).map_err(|_| overflow())
+}
+
+/// Implementation detail sealing [`Key`] to types created by [`define_index_id!`].
+#[doc(hidden)]
+pub mod sealed {
+    /// Marker trait restricting external implementations of [`super::Key`].
+    pub trait Sealed {}
+}
+
+/// Sealed dense `u32`-backed identifier that keys an [`IndexVec`].
+pub trait Key: sealed::Sealed + Copy + Eq + Ord + Hash {
+    /// Returns the zero-based slot index as `usize`.
+    fn index(self) -> usize;
+
+    /// Returns the raw `u32` slot index.
+    fn get(self) -> u32;
+
+    /// Constructs a key from a zero-based `u32` slot index.
+    fn from_index(index: u32) -> Self;
+
+    /// Converts a `usize` slot index into a typed key when it fits in `u32`.
+    #[must_use]
+    fn try_from_usize(index: usize) -> Option<Self> {
+        u32::try_from(index).ok().map(Self::from_index)
+    }
+
+    /// Iterates over all keys in `0..count` in ascending order.
+    #[must_use]
+    fn range(count: u32) -> KeyRange<Self> {
+        KeyRange::new(0, count)
+    }
+}
+
+/// Defines a `#[repr(transparent)]` `u32` identifier implementing [`Key`].
 ///
 /// ```
-/// use milp_core::index::define_slot_id;
+/// use milp_core::index::{define_index_id, IndexVec, Key};
 ///
-/// define_slot_id! {
-///     /// Row of a ledger.
-///     pub struct Row;
-/// }
-/// define_slot_id! {
-///     /// Row of an archived ledger.
-///     pub struct ArchivedRow(Row);
+/// define_index_id! {
+///     /// Identifier for a table slot.
+///     pub struct Slot;
 /// }
 ///
-/// let archived = ArchivedRow::from(Row::new(7));
-/// assert_eq!((archived.slot(), archived.id()), (7, Row::new(7)));
-/// ```
-///
-/// ```compile_fail,E0308
-/// # milp_core::index::define_slot_id! { pub struct Row; }
-/// # milp_core::index::define_slot_id! { pub struct ArchivedRow(Row); }
-/// let live: Row = ArchivedRow::new(7);
+/// let mut table: IndexVec<Slot, i32> = IndexVec::new();
+/// let slot = table.push(42).expect("fits in u32");
+/// assert_eq!(table.get(slot), Some(&42));
+/// assert_eq!(slot.get(), 0);
 /// ```
 #[macro_export]
-macro_rules! define_slot_id {
+macro_rules! define_index_id {
     ($(#[$meta:meta])* $vis:vis struct $name:ident;) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,262 +198,395 @@ macro_rules! define_slot_id {
         $vis struct $name(u32);
 
         impl $name {
-            /// Wraps a zero-based slot index.
-            pub const fn new(slot: u32) -> Self {
-                Self(slot)
+            /// Wraps a zero-based `u32` slot index.
+            #[must_use]
+            pub const fn new(index: u32) -> Self {
+                Self(index)
             }
 
             /// Returns the raw `u32` slot index.
+            #[must_use]
             pub const fn get(self) -> u32 {
                 self.0
             }
 
-            /// Returns the slot index as `usize` for slice lookup.
-            pub fn slot(self) -> usize {
-                usize::try_from(self.0).unwrap_or(usize::MAX)
+            /// Returns the zero-based slot index as `usize` for checked slice lookup.
+            #[must_use]
+            pub const fn index(self) -> usize {
+                $crate::util::u32_to_usize(self.0)
             }
         }
+
+        impl $crate::index::sealed::Sealed for $name {}
 
         impl $crate::index::Key for $name {
-            fn slot(self) -> usize {
-                Self::slot(self)
+            fn index(self) -> usize {
+                Self::index(self)
             }
 
-            fn from_slot(slot: u32) -> Self {
-                Self::new(slot)
+            fn get(self) -> u32 {
+                Self::get(self)
             }
-        }
-    };
-    ($(#[$meta:meta])* $vis:vis struct $name:ident($id:ty);) => {
-        $crate::define_slot_id! {
-            $(#[$meta])*
-            $vis struct $name;
-        }
 
-        impl $name {
-            /// Returns the identifier without its space.
-            pub const fn id(self) -> $id {
-                <$id>::new(self.0)
-            }
-        }
-
-        impl From<$id> for $name {
-            fn from(id: $id) -> Self {
-                Self::new(id.get())
-            }
-        }
-
-        impl From<$name> for $id {
-            fn from(at: $name) -> Self {
-                at.id()
+            fn from_index(index: u32) -> Self {
+                Self::new(index)
             }
         }
     };
 }
 
-/// A dense identifier that indexes an [`index::Vec`](Vec) by its zero-based slot.
-pub trait Key: Copy {
-    /// Returns the zero-based slot index.
-    fn slot(self) -> usize;
-
-    /// Constructs a key from a zero-based `u32` slot index.
-    fn from_slot(slot: u32) -> Self;
-}
-
-/// A dense table keyed by a typed [`Key`] in slot order.
+/// Dense vector keyed by a sealed [`Key`] with exclusively checked accessors.
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "canonical type name required at crate::index"
+)]
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub struct Vec<I, T> {
-    values: std::vec::Vec<T>,
-    key: PhantomData<fn(I)>,
+pub struct IndexVec<K, V> {
+    values: Vec<V>,
+    marker: PhantomData<fn(K)>,
 }
 
-// Copying into an existing vector reuses its allocation, which a hot start's copy back relies on.
-impl<I, T: Clone> Clone for Vec<I, T> {
-    fn clone(&self) -> Vec<I, T> {
-        Vec {
+impl<K, V: Clone> Clone for IndexVec<K, V> {
+    fn clone(&self) -> IndexVec<K, V> {
+        IndexVec {
             values: self.values.clone(),
-            key: PhantomData,
+            marker: PhantomData,
         }
     }
 
-    fn clone_from(&mut self, source: &Vec<I, T>) {
+    fn clone_from(&mut self, source: &IndexVec<K, V>) {
         self.values.clone_from(&source.values);
     }
 }
 
-impl<I: Key, T> Vec<I, T> {
-    /// Creates an empty dense table.
-    pub fn new() -> Vec<I, T> {
-        Vec {
-            values: std::vec::Vec::new(),
-            key: PhantomData,
+impl<K: Key, V> IndexVec<K, V> {
+    /// Creates an empty table.
+    #[must_use]
+    pub fn new() -> IndexVec<K, V> {
+        IndexVec {
+            values: Vec::new(),
+            marker: PhantomData,
         }
     }
 
-    /// Creates an empty dense table preallocated for at least `capacity` entries.
-    pub fn with_capacity(capacity: usize) -> Vec<I, T> {
-        Vec {
-            values: std::vec::Vec::with_capacity(capacity),
-            key: PhantomData,
+    /// Creates an empty table with preallocated storage for at least `capacity` items.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> IndexVec<K, V> {
+        IndexVec {
+            values: Vec::with_capacity(capacity),
+            marker: PhantomData,
         }
     }
 
-    /// Looks up the entry at `key`, or `None` if out of range.
-    pub fn get(&self, key: I) -> Option<&T> {
-        self.values.get(key.slot())
+    /// Returns a shared reference to the element at `key`, or `None` if out of bounds.
+    #[must_use]
+    pub fn get(&self, key: K) -> Option<&V> {
+        self.values.get(key.index())
     }
 
-    /// Returns a mutable reference to the entry at `key`, or `None` if out of range.
-    pub fn get_mut(&mut self, key: I) -> Option<&mut T> {
-        self.values.get_mut(key.slot())
+    /// Returns a mutable reference to the element at `key`, or `None` if out of bounds.
+    #[must_use]
+    pub fn get_mut(&mut self, key: K) -> Option<&mut V> {
+        self.values.get_mut(key.index())
     }
 
-    /// Looks up the entry at `key`, returning an [`invariant::Error`] if out of range.
-    pub fn get_checked(&self, key: I) -> Result<&T, invariant::Error> {
+    /// Returns a shared reference to the element at `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`invariant::Error`] if `key` is out of bounds.
+    pub fn get_checked(&self, key: K) -> Result<&V, invariant::Error> {
         self.values
-            .get(key.slot())
-            .ok_or_else(|| invariant::Error::new(&"index::Vec::get_checked"))
+            .get(key.index())
+            .ok_or_else(|| invariant::Error::new(Origin::Core, "index key out of bounds"))
     }
 
-    /// Returns a mutable reference to the entry at `key`, returning an [`invariant::Error`] if
-    /// out of range.
-    pub fn get_checked_mut(&mut self, key: I) -> Result<&mut T, invariant::Error> {
+    /// Returns a mutable reference to the element at `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`invariant::Error`] if `key` is out of bounds.
+    pub fn get_checked_mut(&mut self, key: K) -> Result<&mut V, invariant::Error> {
         self.values
-            .get_mut(key.slot())
-            .ok_or_else(|| invariant::Error::new(&"index::Vec::get_checked_mut"))
+            .get_mut(key.index())
+            .ok_or_else(|| invariant::Error::new(Origin::Core, "index key out of bounds"))
     }
 
-    /// Returns the number of stored entries as `usize`.
+    /// Returns the number of stored elements.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
-    /// Returns `true` when the table holds no entries.
+    /// Returns `true` when the table holds no elements.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
-    /// Returns the number of stored entries, saturating at `u32::MAX`.
-    pub fn count(&self) -> u32 {
-        u32::try_from(self.values.len()).unwrap_or(u32::MAX)
+    /// Returns the allocated element capacity.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.values.capacity()
     }
 
-    /// Returns the next slot index if it still fits in `u32`.
-    pub fn next(&self) -> Option<u32> {
-        u32::try_from(self.values.len()).ok()
+    /// Appends `value` and returns its newly assigned key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if the table length would exceed `u32::MAX`.
+    pub fn push(&mut self, value: V) -> Result<K, CapacityError> {
+        let raw = checked_next_slot(TableKind::IndexTable, self.values.len())?;
+        self.values.push(value);
+        Ok(K::from_index(raw))
     }
 
-    /// Iterates over `(key, &value)` pairs in slot order.
-    pub fn iter(&self) -> impl Iterator<Item = (I, &T)> + '_ {
-        (0_u32..)
-            .zip(self.values.iter())
-            .map(|(slot, value)| (I::from_slot(slot), value))
+    /// Appends `value` without returning its newly assigned key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if the table length would exceed `u32::MAX`.
+    pub fn push_discard(&mut self, value: V) -> Result<(), CapacityError> {
+        self.push(value).map(|_| ())
     }
 
-    /// Iterates mutably over `(key, &mut value)` pairs in slot order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (I, &mut T)> + '_ {
-        (0_u32..)
-            .zip(self.values.iter_mut())
-            .map(|(slot, value)| (I::from_slot(slot), value))
+    /// Collects items from `iter`, failing cleanly if the element count would exceed `u32::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if `iter` yields more than `u32::MAX` elements.
+    pub fn try_from_iter(
+        iter: impl IntoIterator<Item = V>,
+    ) -> Result<IndexVec<K, V>, CapacityError> {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let max_len = u32_to_usize(u32::MAX);
+        let mut values = Vec::with_capacity(lower.min(max_len));
+        for value in iter {
+            checked_next_slot(TableKind::IndexTable, values.len())?;
+            values.push(value);
+        }
+        Ok(IndexVec {
+            values,
+            marker: PhantomData,
+        })
     }
 
-    /// Returns the underlying dense slice in slot order.
-    pub fn values(&self) -> &[T] {
-        &self.values
+    /// Removes and returns the last `(key, value)` pair, or `None` if empty or if
+    /// `self.len() > u32::MAX` (without mutating the table).
+    pub fn pop(&mut self) -> Option<(K, V)> {
+        let len = self.values.len();
+        if len == 0 || u32::try_from(len).is_err() {
+            return None;
+        }
+        let value = self.values.pop()?;
+        let raw = u32::try_from(self.values.len()).ok()?;
+        Some((K::from_index(raw), value))
     }
 
-    /// Returns a mutable view of the underlying dense slice in slot order.
-    pub fn values_mut(&mut self) -> &mut [T] {
-        &mut self.values
-    }
-
-    /// Clears all stored entries while preserving allocated capacity.
+    /// Removes all elements while keeping allocated capacity.
     pub fn clear(&mut self) {
         self.values.clear();
     }
 
-    /// Replaces the table with `count` clones of `value`, reusing existing capacity.
-    pub fn fill(&mut self, count: u32, value: T)
-    where
-        T: Clone,
-    {
-        self.values.clear();
-        self.values.resize(count as usize, value);
+    /// Reserves capacity for at least `additional` more elements.
+    pub fn reserve(&mut self, additional: usize) {
+        self.values.reserve(additional);
     }
 
-    /// Appends `value` at the next slot and returns its key.
-    pub fn push(&mut self, value: T) -> I {
-        let key = I::from_slot(self.count());
-
-        self.values.push(value);
-        key
-    }
-
-    /// Releases excess capacity held by the backing vector.
+    /// Shrinks backing storage to fit the current length.
     pub fn shrink_to_fit(&mut self) {
         self.values.shrink_to_fit();
     }
-}
 
-impl<I, T> FromIterator<T> for Vec<I, T> {
-    fn from_iter<V: IntoIterator<Item = T>>(values: V) -> Vec<I, T> {
-        Vec {
-            values: values.into_iter().collect(),
-            key: PhantomData,
+    /// Truncates the table to at most `len` elements.
+    pub fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+    }
+
+    /// Replaces the table contents with `count` clones of `value`, reusing capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if `count` exceeds `u32::MAX`.
+    pub fn try_fill(&mut self, count: usize, value: V) -> Result<(), CapacityError>
+    where
+        V: Clone,
+    {
+        checked_len(TableKind::IndexTable, count)?;
+        self.values.clear();
+        self.values.resize(count, value);
+        Ok(())
+    }
+
+    /// Constructs a table holding `count` clones of `value`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapacityError`] if `count` exceeds `u32::MAX`.
+    pub fn try_constant(count: usize, value: V) -> Result<IndexVec<K, V>, CapacityError>
+    where
+        V: Clone,
+    {
+        checked_len(TableKind::IndexTable, count)?;
+        let mut out = IndexVec::with_capacity(count);
+        out.values.resize(count, value);
+        Ok(out)
+    }
+
+    /// Replaces the table contents with `count` clones of `value`, reusing capacity.
+    ///
+    /// Callers with untrusted lengths should prefer [`IndexVec::try_fill`] so counts exceeding
+    /// `u32::MAX` are rejected explicitly.
+    pub fn fill(&mut self, count: usize, value: V)
+    where
+        V: Clone,
+    {
+        self.values.clear();
+        self.values.resize(count, value);
+    }
+
+    /// Constructs a table holding `count` clones of `value`.
+    ///
+    /// Callers with untrusted lengths should prefer [`IndexVec::try_constant`] so counts
+    /// exceeding `u32::MAX` are rejected explicitly.
+    #[must_use]
+    pub fn constant(count: usize, value: V) -> IndexVec<K, V>
+    where
+        V: Clone,
+    {
+        let mut out = IndexVec::with_capacity(count);
+        out.fill(count, value);
+        out
+    }
+
+    /// Swaps the entries stored at `a` and `b`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`invariant::Error`] if either key is out of bounds.
+    pub fn swap(&mut self, a: K, b: K) -> Result<(), invariant::Error> {
+        let len = self.values.len();
+        let ia = a.index();
+        let ib = b.index();
+        if ia >= len || ib >= len {
+            return Err(invariant::Error::new(
+                Origin::Core,
+                "index swap key out of bounds",
+            ));
+        }
+        self.values.swap(ia, ib);
+        Ok(())
+    }
+
+    /// Returns the underlying dense slice in key order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[V] {
+        &self.values
+    }
+
+    /// Returns a mutable view of the underlying dense slice in key order.
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [V] {
+        &mut self.values
+    }
+
+    /// Iterates over all stored keys in ascending order.
+    pub fn keys(&self) -> impl Iterator<Item = K> + '_ {
+        (0_u32..).take(self.values.len()).map(K::from_index)
+    }
+
+    /// Iterates over `(key, &value)` pairs in ascending key order.
+    pub fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
+        (0_u32..)
+            .zip(self.values.iter())
+            .map(|(slot, value)| (K::from_index(slot), value))
+    }
+
+    /// Iterates over `(key, &mut value)` pairs in ascending key order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (K, &mut V)> + '_ {
+        (0_u32..)
+            .zip(self.values.iter_mut())
+            .map(|(slot, value)| (K::from_index(slot), value))
+    }
+
+    /// Transforms every entry in place of key order, preserving the table length invariant.
+    #[must_use]
+    pub fn map_values<U>(&self, f: impl FnMut(&V) -> U) -> IndexVec<K, U> {
+        IndexVec {
+            values: self.values.iter().map(f).collect(),
+            marker: PhantomData,
         }
     }
 }
 
-impl<I: Key, T> Default for Vec<I, T> {
-    fn default() -> Vec<I, T> {
-        Vec::new()
+impl<K: Key, V> Default for IndexVec<K, V> {
+    fn default() -> IndexVec<K, V> {
+        IndexVec::new()
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::index;
+/// Deduplicated first-in first-out worklist holding each key in `0..len` at most once.
+#[derive(Clone, Debug)]
+pub struct Worklist<K: Key> {
+    queue: VecDeque<K>,
+    queued: BitSet<K>,
+}
 
-    index::define_slot_id! {
-        struct Slot;
+impl<K: Key> Worklist<K> {
+    /// Creates an empty worklist covering keys `0..len`.
+    #[must_use]
+    pub fn new(len: u32) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            queued: BitSet::new(len),
+        }
     }
 
-    #[test]
-    fn dense_table_tracks_keys_iterations_and_fills() {
-        let mut table: index::Vec<Slot, i64> = index::Vec::with_capacity(4);
-        assert!(table.is_empty());
-        assert_eq!(table.len(), 0);
-        assert_eq!(table.next(), Some(0));
-
-        let k0 = table.push(10);
-        let k1 = table.push(20);
-        assert_eq!(k0, Slot(0));
-        assert_eq!(k1, Slot(1));
-        assert_eq!(table.get(k1), Some(&20));
-        assert_eq!(table.get_checked(k1), Ok(&20));
-        assert!(table.get_checked(Slot(9)).is_err());
-        if let Ok(entry) = table.get_checked_mut(k0) {
-            *entry = 11;
+    /// Creates an empty worklist covering keys `0..len` with preallocated queue storage for at
+    /// least `queue_capacity` entries.
+    #[must_use]
+    pub fn with_capacity(len: u32, queue_capacity: usize) -> Self {
+        Self {
+            queue: VecDeque::with_capacity(queue_capacity),
+            queued: BitSet::new(len),
         }
-        assert_eq!(table.get_checked(k0), Ok(&11));
-        assert!(table.get_checked_mut(Slot(9)).is_err());
-        if let Ok(entry) = table.get_checked_mut(k0) {
-            *entry = 10;
+    }
+
+    /// Enqueues `key` if it is in `0..len` and not already present.
+    ///
+    /// Returns `true` when `key` was newly enqueued.
+    pub fn push(&mut self, key: K) -> bool {
+        if self.queued.insert(key) {
+            self.queue.push_back(key);
+            true
+        } else {
+            false
         }
+    }
 
-        for (k, v) in table.iter_mut() {
-            *v += i64::from(k.get());
-        }
-        assert_eq!(table.values(), &[10, 21]);
+    /// Removes and returns the oldest queued key, or `None` when empty.
+    pub fn pop(&mut self) -> Option<K> {
+        let key = self.queue.pop_front()?;
+        self.queued.remove(key);
+        Some(key)
+    }
 
-        table.fill(3, 7);
-        assert_eq!(table.len(), 3);
-        assert_eq!(
-            table.iter().collect::<std::vec::Vec<_>>(),
-            vec![(Slot(0), &7), (Slot(1), &7), (Slot(2), &7)]
-        );
+    /// Returns `true` when no keys are currently queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
 
-        table.clear();
-        assert!(table.is_empty());
+    /// Returns the number of keys currently queued.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Removes all queued keys while keeping allocated capacity.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.queued.clear();
     }
 }

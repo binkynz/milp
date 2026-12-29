@@ -2,3 +2,9 @@
 fail-fast = false
 failure-output = "immediate-final"
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.fast]
+fail-fast = false
+failure-output = "immediate-final"
+default-filter = "not test(/^slow_|::slow_|^deep_|::deep_/)"
+slow-timeout = { period = "15s", terminate-after = 4 }

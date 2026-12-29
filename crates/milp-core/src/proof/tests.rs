@@ -1,1221 +1,670 @@
-//! Unit tests for recession ray verification, exact Farkas/dual bound certificates, and VIPR
-//! proof DAGs.
+//! Unit tests for Farkas, dual bound, ray, and VIPR certificates.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
-use milp_exact::number;
+use milp_exact::Rational;
 
-use crate::domain;
-use crate::problem::{self, builder, column, constraint, objective, scalar, value};
-use crate::proof::{self, farkas, vipr};
-use crate::space::{self, hold, lazy};
+use super::vipr::{Certificate, Derivation, Fact, FactId, Goal, ProofStep, Solution, Statement};
+use super::{DualBound, Error, Farkas, Ray};
+use crate::coord::{OrigCol, OrigRow};
+use crate::domain::{BoundSide, Endpoint, Interval, ObjSense, RelSense, VarKind};
+use crate::problem::{Builder, Column, Constraint, ConstraintKind, Objective, Problem};
+use crate::row_origin::RowRef;
 
-fn col(slot: u32) -> column::Id {
-    column::Id::new(slot)
+const X: OrigCol = OrigCol::new(0);
+const Y: OrigCol = OrigCol::new(1);
+
+fn int(value: i64) -> Rational {
+    Rational::from(value)
 }
 
-fn cid(slot: u32) -> constraint::Id {
-    constraint::Id::new(slot)
+fn half(numerator: i128) -> Rational {
+    Rational::new(numerator, 2).unwrap()
 }
 
-fn first_level() -> objective::LevelId {
-    objective::LevelId::new(0)
+fn row(id: u32, multiplier: i64) -> (OrigRow, Rational) {
+    (OrigRow::new(id), int(multiplier))
 }
 
-struct StubLazy {
-    id: lazy::Id,
-    support: Vec<column::Id>,
-    owned: Vec<column::Id>,
-    up_locks: Option<u32>,
+fn fact(id: u32) -> FactId {
+    FactId::new(id)
 }
 
-impl lazy::LazyFamily for StubLazy {
-    fn id(&self) -> lazy::Id {
-        self.id
-    }
-
-    fn capabilities(&self) -> lazy::Capabilities {
-        lazy::Capabilities::IntegralOnly
-    }
-
-    fn support(&self) -> &[column::Id] {
-        &self.support
-    }
-
-    fn owned(&self) -> &[column::Id] {
-        &self.owned
-    }
-
-    fn check(&self, _: &space::Point, _: &mut lazy::Meter) -> lazy::Verdict {
-        lazy::Verdict::Holds
-    }
-
-    fn complete(&self, pt: &space::Point, _: &mut lazy::Meter) -> Option<space::Point> {
-        Some(pt.clone())
-    }
-
-    fn separate(
-        &self,
-        _: &space::Relaxed,
-        _: &mut Vec<constraint::LinearConstraint>,
-        _: &mut lazy::Meter,
-    ) {
-    }
-
-    fn locks(&self, _: column::Id) -> Option<lazy::Locks> {
-        self.up_locks.map(|up| lazy::Locks::new(0, up))
-    }
+fn at_least(lower: i64) -> Interval<i64> {
+    Interval::new(Endpoint::Finite(lower), Endpoint::Unbounded).unwrap()
 }
 
-#[test]
-fn ray_check_validates_ordering_bounds_constraints_holds_and_lazy_locks() {
-    let mut b = builder::Builder::new();
-    let x = b
-        .sided(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Free,
-                column::Integrality::Continuous,
-            )
-            .unwrap(),
-        )
+fn within(lower: i64, upper: i64) -> Interval<i64> {
+    Interval::new(Endpoint::Finite(lower), Endpoint::Finite(upper)).unwrap()
+}
+
+type Costs = (ObjSense, i64, Vec<(OrigCol, i64)>);
+
+fn problem(
+    cols: &[(VarKind, Interval<i64>)],
+    rows: &[(ConstraintKind, Vec<(OrigCol, i64)>)],
+    (sense, offset, costs): Costs,
+) -> Problem {
+    let mut builder = Builder::new("test");
+    for (index, &(kind, bounds)) in cols.iter().enumerate() {
+        let name = format!("x{index}");
+        builder.add_col(Column { name, kind, bounds }).unwrap();
+    }
+    for (id, (kind, terms)) in (0..).zip(rows) {
+        builder
+            .add_row(Constraint {
+                name: format!("r{id}"),
+                origin: RowRef::Original(OrigRow::new(id)),
+                kind: *kind,
+                terms: terms.clone(),
+            })
+            .unwrap();
+    }
+    builder
+        .add_objective(Objective {
+            name: "cost".to_owned(),
+            sense,
+            offset: int(offset),
+            terms: costs,
+        })
         .unwrap();
-    let y = b
-        .sided(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Finite(10),
-                column::Integrality::Integer,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let origin = constraint::Origin::Model(constraint::Tag::new(0));
-    let c0 = b
-        .add_linear(vec![(x, 1), (y, -1)], scalar::LinearRange::ge(0), origin)
-        .unwrap();
-    let o0 = b.objective(vec![(x, -2)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let problem = b.build().unwrap();
-
-    // Valid improving ray (+x).
-    let good = proof::Ray::new(vec![(x, 1)]);
-    assert_eq!(good.check(&problem, first_level(), &[], &[]), Ok(()));
-
-    // Rejection cases matching legacy certification invariants.
-    assert_eq!(
-        proof::Ray::new(vec![]).check(&problem, first_level(), &[], &[]),
-        Err(proof::Refusal::Empty)
-    );
-    assert_eq!(
-        proof::Ray::new(vec![(x, -1)]).check(&problem, first_level(), &[], &[]),
-        Err(proof::Refusal::Column(x))
-    );
-    assert_eq!(
-        proof::Ray::new(vec![(y, 1)]).check(&problem, first_level(), &[], &[]),
-        Err(proof::Refusal::Column(y))
-    );
-    assert_eq!(
-        proof::Ray::new(vec![(x, 0)]).check(&problem, first_level(), &[], &[]),
-        Err(proof::Refusal::Column(x))
-    );
-    assert_eq!(
-        proof::Ray::new(vec![(y, 1), (x, 1)]).check(&problem, first_level(), &[], &[]),
-        Err(proof::Refusal::Order)
-    );
-    assert_eq!(
-        proof::Ray::new(vec![(x, 1), (x, 1)]).check(&problem, first_level(), &[], &[]),
-        Err(proof::Refusal::Order)
-    );
-    assert_eq!(
-        proof::Ray::new(vec![(col(9), 1)]).check(&problem, first_level(), &[], &[]),
-        Err(proof::Refusal::Unknown(col(9)))
-    );
-
-    // Held column box and held constraint upper cap block stepping +x.
-    let held_box = hold::Effect::new(vec![(x, 100)], vec![]);
-    assert_eq!(
-        good.check(&problem, first_level(), &[held_box], &[]),
-        Err(proof::Refusal::Held(x))
-    );
-    let held_row = hold::Effect::new(vec![], vec![(c0, 50)]);
-    assert_eq!(
-        good.check(&problem, first_level(), &[held_row], &[]),
-        Err(proof::Refusal::Constraint(c0))
-    );
-
-    // Opaque or locked lazy family blocks stepping +x.
-    let opaque = StubLazy {
-        id: lazy::Id::new(0),
-        support: vec![x],
-        owned: vec![],
-        up_locks: None,
-    };
-    let locked = StubLazy {
-        id: lazy::Id::new(0),
-        support: vec![],
-        owned: vec![x],
-        up_locks: Some(1),
-    };
-    let unlocked = StubLazy {
-        id: lazy::Id::new(0),
-        support: vec![x],
-        owned: vec![],
-        up_locks: Some(0),
-    };
-    assert_eq!(
-        good.check(&problem, first_level(), &[], &[&opaque]),
-        Err(proof::Refusal::Lazy(lazy::Id::new(0)))
-    );
-    assert_eq!(
-        good.check(&problem, first_level(), &[], &[&locked]),
-        Err(proof::Refusal::Lazy(lazy::Id::new(0)))
-    );
-    assert_eq!(
-        good.check(&problem, first_level(), &[], &[&unlocked]),
-        Ok(())
-    );
+    builder.build().unwrap()
 }
 
-#[test]
-fn ray_check_at_enforces_active_indicator_payload_at_base_point() {
-    let mut b = builder::Builder::new();
-    let s = b.add_binary().unwrap();
-    let x = b
-        .sided(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Free,
-                column::Integrality::Continuous,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let origin = constraint::Origin::Model(constraint::Tag::new(0));
-    b.add_indicator(
-        s,
-        constraint::ActiveOn::One,
-        constraint::IndicatorMode::If,
-        vec![(x, 1)],
-        scalar::LinearRange::le(10),
-        origin,
-    )
-    .unwrap();
-    let o0 = b.objective(vec![(x, -1)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let problem = b.build().unwrap();
-
-    let ray = proof::Ray::new(vec![(x, 1)]);
-    // Indicator is not fixed globally active (`s` is [0, 1]), so global ray check passes,
-    // `check_at` passes when `s = 0`, and refuses when `s = 1` activates `x <= 10`.
-    assert_eq!(ray.check(&problem, first_level(), &[], &[]), Ok(()));
-    assert_eq!(
-        ray.check_at(
-            &problem,
-            &space::Point::new(vec![0, 0]),
-            first_level(),
-            &[],
-            &[]
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        ray.check_at(
-            &problem,
-            &space::Point::new(vec![1, 0]),
-            first_level(),
-            &[],
-            &[]
-        ),
-        Err(proof::Refusal::Indicator(cid(0)))
-    );
-}
-
-#[test]
-fn farkas_and_dual_bound_certificates_verify_exact_infeasibility_and_lp_bounds() {
-    // System: x >= 0, y >= 0, -x - y <= -4 (i.e. x + y >= 4), x + y <= 3.
-    let mut b = builder::Builder::new();
-    let x = b.add_integer(0, 10).unwrap();
-    let y = b.add_integer(0, 10).unwrap();
-    let origin = constraint::Origin::Model(constraint::Tag::new(0));
-    b.add_linear(vec![(x, 1), (y, 1)], scalar::LinearRange::ge(4), origin)
-        .unwrap();
-    b.add_linear(vec![(x, 1), (y, 1)], scalar::LinearRange::le(3), origin)
-        .unwrap();
-    let o0 = b.objective(vec![(x, 3), (y, 5)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        2,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let problem = b.build().unwrap();
-
-    // Multiplier -1 on c0 (x+y >= 4) and +1 on c1 (x+y <= 3):
-    // 0 = (-1)*(x+y) + (+1)*(x+y) <= (-1)*4 + (+1)*3 = -1 -> contradiction!
-    let valid_farkas = farkas::FarkasCertificate::new(
-        vec![
-            (cid(0), number::Rational::from(-1)),
-            (cid(1), number::Rational::one()),
+/// `x, y >= 0` with `x + y <= 4` and `x - y = 1`, maximizing `2x + y + 10`; the optimum is `16.5`.
+fn bounded() -> Problem {
+    problem(
+        &[
+            (VarKind::Continuous, at_least(0)),
+            (VarKind::Continuous, at_least(0)),
         ],
-        vec![],
-        problem.validity(),
-    );
-    assert_eq!(valid_farkas.verify(&problem), Ok(()));
+        &[
+            (ConstraintKind::Le(4), vec![(X, 1), (Y, 1)]),
+            (ConstraintKind::Eq(1), vec![(X, 1), (Y, -1)]),
+        ],
+        (ObjSense::Maximize, 10, vec![(X, 2), (Y, 1)]),
+    )
+}
 
-    // Insufficient certificate only using c1 (x + y <= 3, with y >= 0 box gives 0 <= 3).
-    let weak_farkas = farkas::FarkasCertificate::new(
-        vec![(cid(1), number::Rational::one())],
-        vec![],
-        problem.validity(),
-    );
-    assert!(matches!(
-        weak_farkas.verify(&problem),
-        Err(farkas::FarkasError::NoContradiction { .. })
-    ));
+#[test]
+fn multipliers_and_entries_must_be_canonical() {
+    let order = Error::UnorderedRow {
+        row: OrigRow::new(1),
+    };
+    assert_eq!(Farkas::new(vec![row(1, 1), row(1, 1)]), Err(order.clone()));
+    assert_eq!(Farkas::new(vec![row(2, 1), row(1, 1)]), Err(order));
+    let zero = Error::ZeroMultiplier {
+        row: OrigRow::new(0),
+    };
+    assert_eq!(DualBound::new(0, int(0), vec![row(0, 0)]), Err(zero));
+    let entries = vec![(Y, int(1)), (X, int(1))];
+    assert_eq!(Ray::new(entries), Err(Error::UnorderedCol { col: X }));
+    let zero = vec![(X, int(0))];
+    assert_eq!(Ray::new(zero), Err(Error::ZeroStep { col: X }));
+}
 
-    // Dual bound on min 3x + 5y + 2 using multiplier +3 on c0 (x + y >= 4):
-    // reduced costs (0, 2) >= 0, box min 0, row bound 12 + offset 2 = 14 >= 14.
-    let dual = farkas::DualBoundCertificate::new(
-        first_level(),
-        number::Rational::from(14),
-        vec![(cid(0), number::Rational::from(3))],
-        vec![],
-        problem.validity(),
+#[test]
+fn dual_bounds_follow_the_objective_sense() {
+    let problem = bounded();
+    let multipliers = vec![(OrigRow::new(0), half(3)), (OrigRow::new(1), half(1))];
+    let certificate = DualBound::new(0, half(33), multipliers.clone()).unwrap();
+    assert_eq!(certificate.verify(&problem), Ok(half(33)));
+    let loose = DualBound::new(0, int(100), multipliers.clone()).unwrap();
+    assert_eq!(loose.verify(&problem), Ok(half(33)));
+    let tight = DualBound::new(0, int(16), multipliers).unwrap();
+    assert_eq!(
+        tight.verify(&problem),
+        Err(Error::WeakBound {
+            implied: half(33),
+            claimed: int(16)
+        })
     );
-    assert_eq!(dual.verify(&problem), Ok(number::Rational::from(14)));
-    assert_eq!(dual.bound_ratio(), Some(value::Value::from(14)));
+}
 
-    // Unused Arc import guard via problem::with_families check.
-    let fam: Arc<dyn lazy::LazyFamily + Send + Sync> = Arc::new(StubLazy {
-        id: lazy::Id::new(0),
-        support: vec![x],
-        owned: vec![y],
-        up_locks: Some(0),
+#[test]
+fn dual_bounds_need_the_sides_and_bounds_they_use() {
+    let problem = bounded();
+    let verify = |index, multipliers| {
+        let certificate = DualBound::new(index, int(100), multipliers).unwrap();
+        certificate.verify(&problem).unwrap_err()
+    };
+    assert_eq!(verify(1, vec![]), Error::UnknownObjective { index: 1 });
+    assert_eq!(
+        verify(0, vec![]),
+        Error::MissingBound {
+            col: X,
+            side: BoundSide::Upper
+        }
+    );
+    assert_eq!(
+        verify(0, vec![row(0, -1)]),
+        Error::MissingSide {
+            row: OrigRow::new(0),
+            side: BoundSide::Lower
+        }
+    );
+    let unknown = OrigRow::new(7);
+    assert_eq!(
+        verify(0, vec![row(7, 1)]),
+        Error::UnknownRow { row: unknown }
+    );
+}
+
+#[test]
+fn farkas_needs_a_strict_contradiction() {
+    let sum = vec![(X, 1), (Y, 1)];
+    let build = |upper| {
+        let cols = [(VarKind::Continuous, within(0, 1)); 2];
+        let rows = [(ConstraintKind::Ge(upper), sum.clone())];
+        problem(&cols, &rows, (ObjSense::Minimize, 0, vec![]))
+    };
+    let certificate = Farkas::new(vec![row(0, 2)]).unwrap();
+    assert_eq!(certificate.verify(&build(3)), Ok(int(2)));
+    assert_eq!(
+        certificate.verify(&build(2)),
+        Err(Error::NoContradiction { bound: int(0) })
+    );
+    let empty = Farkas::new(vec![]).unwrap();
+    assert_eq!(
+        empty.verify(&build(3)),
+        Err(Error::NoContradiction { bound: int(0) })
+    );
+}
+
+#[test]
+fn rays_respect_bounds_and_rows_and_improve() {
+    let build = |sense| {
+        problem(
+            &[
+                (VarKind::Integer, at_least(0)),
+                (VarKind::Continuous, at_least(0)),
+            ],
+            &[(ConstraintKind::Le(4), vec![(X, 1), (Y, -2)])],
+            (sense, 0, vec![(X, 1), (Y, -1)]),
+        )
+    };
+    let maximize = build(ObjSense::Maximize);
+    let ray = |x: i64, y: i64| {
+        let entries = [(X, int(x)), (Y, int(y))];
+        Ray::new(entries.into_iter().filter(|(_, v)| !v.is_zero()).collect()).unwrap()
+    };
+    assert_eq!(ray(2, 1).verify(&maximize, 0), Ok(int(1)));
+    assert_eq!(
+        ray(2, 1).verify(&build(ObjSense::Minimize), 0),
+        Err(Error::RayNotImproving { slope: int(1) })
+    );
+    for sense in [ObjSense::Minimize, ObjSense::Maximize] {
+        assert_eq!(
+            ray(1, 1).verify(&build(sense), 0),
+            Err(Error::RayNotImproving { slope: int(0) })
+        );
+    }
+    assert_eq!(
+        ray(3, 1).verify(&maximize, 0),
+        Err(Error::RayCrossesRow {
+            row: OrigRow::new(0),
+            side: BoundSide::Upper
+        })
+    );
+    assert_eq!(
+        ray(0, -1).verify(&maximize, 0),
+        Err(Error::RayCrossesBound {
+            col: Y,
+            side: BoundSide::Lower
+        })
+    );
+    assert_eq!(
+        ray(0, 0).verify(&maximize, 0),
+        Err(Error::RayNotImproving { slope: int(0) })
+    );
+    assert_eq!(
+        ray(2, 1).verify(&maximize, 3),
+        Err(Error::UnknownObjective { index: 3 })
+    );
+}
+
+fn statement(terms: &[(OrigCol, i64)], sense: RelSense, rhs: Rational) -> Statement {
+    let terms = terms.iter().map(|&(col, value)| (col, int(value)));
+    Statement::new(terms, sense, rhs)
+}
+
+#[test]
+fn statements_merge_terms_and_compare_by_dominance() {
+    use RelSense::{Eq, Ge, Le};
+    let merged = statement(&[(Y, 1), (X, 2), (X, -2), (Y, 1)], Le, int(3));
+    assert_eq!(merged.terms(), [(Y, int(2))]);
+
+    let on_x = |sense, rhs| statement(&[(X, 1)], sense, int(rhs));
+    for (first, second, expected) in [
+        (on_x(Le, 2), on_x(Le, 3), true),
+        (on_x(Le, 3), on_x(Le, 2), false),
+        (on_x(Ge, 3), on_x(Ge, 2), true),
+        (on_x(Ge, 2), on_x(Ge, 3), false),
+        (on_x(Eq, 2), on_x(Le, 2), true),
+        (on_x(Eq, 2), on_x(Ge, 3), false),
+        (on_x(Eq, 2), on_x(Eq, 2), true),
+        (on_x(Le, 2), on_x(Eq, 2), false),
+        (on_x(Le, 2), on_x(Ge, 2), false),
+        (on_x(Le, 2), statement(&[(Y, 1)], Le, int(2)), false),
+        (statement(&[], Ge, half(1)), on_x(Eq, 5), true),
+        (statement(&[], Eq, int(1)), on_x(Eq, 5), true),
+        (statement(&[], Ge, int(0)), on_x(Le, 5), false),
+        (on_x(Le, 2), statement(&[], Le, int(0)), true),
+        (on_x(Le, 2), statement(&[], Ge, int(1)), false),
+    ] {
+        assert_eq!(first.dominates(&second), expected, "{first:?} {second:?}");
+    }
+}
+
+fn derive(statement: Statement, step: ProofStep) -> Derivation {
+    let name = String::new();
+    Derivation {
+        fact: Fact { name, statement },
+        step,
+    }
+}
+
+fn combination(multipliers: &[(u32, Rational)]) -> Vec<(FactId, Rational)> {
+    let entries = multipliers.iter();
+    entries
+        .map(|(id, value)| (fact(*id), value.clone()))
+        .collect()
+}
+
+/// `min y` over integers `x, y` in `[0, 5]` with `2x - 2y <= 1` and `2x + 2y >= 5`.
+///
+/// Axioms: 0 and 1 are the rows, 2 and 3 bound `x`, 4 and 5 bound `y`. The relaxation reaches
+/// `y = 1`, and splitting on `x` as well as rounding both prove it.
+fn integer_problem() -> Problem {
+    problem(
+        &[(VarKind::Integer, within(0, 5)); 2],
+        &[
+            (ConstraintKind::Le(1), vec![(X, 2), (Y, -2)]),
+            (ConstraintKind::Ge(5), vec![(X, 2), (Y, 2)]),
+        ],
+        (ObjSense::Minimize, 7, vec![(Y, 1)]),
+    )
+}
+
+fn split_proof() -> Certificate {
+    use RelSense::{Ge, Le};
+    let goal = Goal::Range(Interval::point(int(2)));
+    let mut certificate = Certificate::for_problem(&integer_problem(), 0, goal).unwrap();
+    assert_eq!(certificate.axioms().len(), 6);
+    certificate.solutions_mut().push(Solution {
+        name: "best".to_owned(),
+        values: BTreeMap::from([(X, int(1)), (Y, int(2))]),
     });
-    let _with_fam = problem
-        .with_families(lazy::Families::new(vec![fam]))
-        .unwrap();
-
-    // Verify CutoffUsage converts strictly to level-scoped validity only on matching view.
-    let view = objective::View::new(first_level(), objective::Position::Last);
-    assert_eq!(
-        vipr::CutoffUsage::Global.into_validity(None),
-        Some(problem::Problem::default().validity())
-    );
-    assert_eq!(
-        vipr::CutoffUsage::AtLevel(first_level()).into_validity(Some(view)),
-        Some(view.at_cutoff())
-    );
-    assert_eq!(
-        vipr::CutoffUsage::AtLevel(objective::LevelId::new(9)).into_validity(Some(view)),
-        None
-    );
-}
-
-#[test]
-fn vipr_dag_verifies_chvatal_rounding_and_complementary_unsplit_discharge() {
-    // Classic unsplit/rounding example: 2x + 2y >= 1 on integers x, y -> rounding yields x + y >= 1;
-    // split on binary z in {0, 1}: (z <= 0) => x >= 1, (z >= 1) => x >= 1 -> global x >= 1.
-    let mut b = builder::Builder::new();
-    let x = b.add_integer(0, 5).unwrap();
-    let y = b.add_integer(0, 5).unwrap();
-    let z = b.add_binary().unwrap();
-    let origin = constraint::Origin::Model(constraint::Tag::new(0));
-    b.add_linear(vec![(x, 2), (y, 2)], scalar::LinearRange::ge(1), origin)
-        .unwrap();
-    b.add_linear(vec![(x, 1), (z, 1)], scalar::LinearRange::ge(1), origin)
-        .unwrap();
-    b.add_linear(vec![(x, 1), (z, -1)], scalar::LinearRange::ge(0), origin)
-        .unwrap();
-    let o0 = b.objective(vec![(x, 1)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let problem = b.build().unwrap();
-
-    let sid = vipr::ProofStepId::new;
-    let half = number::Rational::new(1, 2).unwrap();
-    let one = number::Rational::one();
-    let neg_one = number::Rational::from(-1);
-
-    let dag = vipr::ProofDag::new(vec![
-        // 0: Axiom 2x + 2y >= 1
-        vipr::ProofStep::new(
-            sid(0),
-            vipr::ProofConstraint::new(
-                vec![
-                    (x, number::Rational::from(2)),
-                    (y, number::Rational::from(2)),
-                ],
-                vipr::ProofSense::GreaterEqual,
-                one.clone(),
-            ),
-            vipr::ProofStepKind::Axiom(vipr::AxiomSource::Constraint(cid(0))),
+    let y_two = || statement(&[(Y, 1)], Ge, int(2));
+    *certificate.steps_mut() = vec![
+        derive(statement(&[(X, 1)], Le, int(1)), ProofStep::Assumption),
+        derive(statement(&[(X, 1)], Ge, int(2)), ProofStep::Assumption),
+        // 2y >= 5 - 2x >= 3, so y >= 1.5, and rounding gives y >= 2.
+        derive(
+            y_two(),
+            ProofStep::Rounded(combination(&[(1, half(1)), (6, int(-1))])),
         ),
-        // 1: CG rounded derivation: 0.5*(2x + 2y >= 1) => x + y >= 1
-        vipr::ProofStep::new(
-            sid(1),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone()), (y, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                one.clone(),
-            ),
-            vipr::ProofStepKind::Derived(vipr::Derivation::new(vec![(sid(0), half)], true)),
+        // 2y >= 2x - 1 >= 3 in the other case.
+        derive(
+            y_two(),
+            ProofStep::Rounded(combination(&[(0, half(-1)), (7, int(1))])),
         ),
-        // 2: Axiom x + z >= 1
-        vipr::ProofStep::new(
-            sid(2),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone()), (z, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                one.clone(),
-            ),
-            vipr::ProofStepKind::Axiom(vipr::AxiomSource::Constraint(cid(1))),
+        derive(
+            y_two(),
+            ProofStep::Unsplit {
+                first: fact(8),
+                first_case: fact(6),
+                second: fact(9),
+                second_case: fact(7),
+            },
         ),
-        // 3: Axiom x - z >= 0
-        vipr::ProofStep::new(
-            sid(3),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone()), (z, neg_one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                number::Rational::zero(),
-            ),
-            vipr::ProofStepKind::Axiom(vipr::AxiomSource::Constraint(cid(2))),
-        ),
-        // 4: Left branch assumption z <= 0
-        vipr::ProofStep::new(
-            sid(4),
-            vipr::ProofConstraint::new(
-                vec![(z, one.clone())],
-                vipr::ProofSense::LessEqual,
-                number::Rational::zero(),
-            ),
-            vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Branch),
-        ),
-        // 5: Left consequence: (x + z >= 1) + (-1)*(z <= 0) => x >= 1
-        vipr::ProofStep::new(
-            sid(5),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                one.clone(),
-            ),
-            vipr::ProofStepKind::Derived(vipr::Derivation::new(
-                vec![(sid(2), one.clone()), (sid(4), neg_one)],
-                false,
-            )),
-        ),
-        // 6: Right branch assumption z >= 1
-        vipr::ProofStep::new(
-            sid(6),
-            vipr::ProofConstraint::new(
-                vec![(z, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                one.clone(),
-            ),
-            vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Branch),
-        ),
-        // 7: Right consequence: (x - z >= 0) + (1)*(z >= 1) => x >= 1
-        vipr::ProofStep::new(
-            sid(7),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                one.clone(),
-            ),
-            vipr::ProofStepKind::Derived(vipr::Derivation::new(
-                vec![(sid(3), one.clone()), (sid(6), one)],
-                false,
-            )),
-        ),
-        // 8: Unsplit discharging assumptions 4 (z <= 0) and 6 (z >= 1) -> global x >= 1
-        vipr::ProofStep::new(
-            sid(8),
-            vipr::ProofConstraint::new(
-                vec![(x, number::Rational::one())],
-                vipr::ProofSense::GreaterEqual,
-                number::Rational::one(),
-            ),
-            vipr::ProofStepKind::Unsplit(vipr::UnsplitRule {
-                left: sid(5),
-                left_assumption: sid(4),
-                right: sid(7),
-                right_assumption: sid(6),
-            }),
-        ),
-    ]);
-
-    let claim = vipr::ProofClaim::Optimality {
-        level: first_level(),
-        objective: value::Value::from(1),
-        proof_step: sid(8),
-        validity: problem.validity(),
-    };
-    assert_eq!(dag.verify(&problem, &claim), Ok(()));
-
-    // Stopping at step 5 leaves assumption 4 undischarged.
-    let open_claim = vipr::ProofClaim::DualBound {
-        level: first_level(),
-        bound: number::Rational::one(),
-        proof_step: sid(5),
-        validity: problem.validity(),
-    };
-    assert_eq!(
-        dag.verify(&problem, &open_claim),
-        Err(vipr::ViprError::UndischargedAssumption {
-            root: sid(5),
-            assumption: sid(4),
-        })
-    );
-}
-
-#[test]
-fn ray_checks_only_if_inactive_iff_and_held_levels() {
-    let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
-
-    // Unfixed `OnlyIf`: ray `(x: 1)` on `y in {0, 1}, x >= 0, y == 1 <- x >= 10` is INVALID
-    // when anchored at `(y=0, x=0)` (`Ray::check_at`), while anchored at `(y=1, x=0)` (`y == 1`
-    // satisfies `OnlyIf`) it is VALID.
-    let mut b = builder::Builder::new();
-    let y = b.add_binary().unwrap();
-    let x = b
-        .add_column(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Free,
-                column::Integrality::Integer,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    b.add_indicator_domain(
-        y,
-        constraint::ActiveOn::One,
-        constraint::IndicatorMode::OnlyIf,
-        vec![(x, 1)],
-        domain::Range::AtLeast(10),
-        tag(0),
-    )
-    .unwrap();
-    b.add_level(
-        objective::Sense::Minimize,
-        vec![(x, -1)],
-        0,
-        objective::HoldRule::exact(),
-    )
-    .unwrap();
-    let prob_only_if = b.build().unwrap();
-    let ray_x = proof::Ray::new(vec![(x, 1)]);
-    let base_zero = space::Point::new(vec![0, 0]);
-    assert!(
-        ray_x
-            .check_at(&prob_only_if, &base_zero, first_level(), &[], &[])
-            .is_err()
-    );
-    // When `y = 1` at base point `(y=1, x=0)`, `OnlyIf` is already satisfied for all `x`: valid!
-    let base_one = space::Point::new(vec![1, 0]);
-    assert!(
-        ray_x
-            .check_at(&prob_only_if, &base_one, first_level(), &[], &[])
-            .is_ok()
-    );
-
-    // Fixed inactive `Iff` (`y in 0..=0`, `y == 1 <=> x >= 10`) rejects `r = (x: 1)` both in
-    // `check` and `check_at`.
-    let mut bi = builder::Builder::new();
-    let yi = bi.add_integer(0, 0).unwrap();
-    let xi = bi
-        .add_column(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Free,
-                column::Integrality::Integer,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    bi.add_indicator_domain(
-        yi,
-        constraint::ActiveOn::One,
-        constraint::IndicatorMode::Iff,
-        vec![(xi, 1)],
-        domain::Range::AtLeast(10),
-        tag(0),
-    )
-    .unwrap();
-    bi.add_level(
-        objective::Sense::Minimize,
-        vec![(xi, -1)],
-        0,
-        objective::HoldRule::exact(),
-    )
-    .unwrap();
-    let prob_fixed_iff = bi.build().unwrap();
-    let ray_xi = proof::Ray::new(vec![(xi, 1)]);
-    assert!(
-        ray_xi
-            .check(&prob_fixed_iff, first_level(), &[], &[])
-            .is_err()
-    );
-    assert!(
-        ray_xi
-            .check_at(&prob_fixed_iff, &base_zero, first_level(), &[], &[])
-            .is_err()
-    );
-
-    // Held-level filtering (`HeldLevels::AllEarlier` vs `HeldLevels::Only(&[])` for DropHold):
-    // Level 0: `min y`; Level 1: `min -x` with `x - y <= 0, x >= 0, y >= 0`.
-    let mut bl = builder::Builder::new();
-    let x_l = bl
-        .add_column(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Free,
-                column::Integrality::Continuous,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let y_l = bl
-        .add_column(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Free,
-                column::Integrality::Continuous,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    bl.add_linear_domain(vec![(x_l, 1), (y_l, -1)], domain::Range::AtMost(0), tag(0))
-        .unwrap();
-    bl.add_level(
-        objective::Sense::Minimize,
-        vec![(y_l, 1)],
-        0,
-        objective::HoldRule::exact(),
-    )
-    .unwrap();
-    bl.add_level(
-        objective::Sense::Minimize,
-        vec![(x_l, -1)],
-        0,
-        objective::HoldRule::exact(),
-    )
-    .unwrap();
-    let prob_lex = bl.build().unwrap();
-    let level1 = objective::LevelId::new(1);
-    let ray_xy = proof::Ray::new(vec![(x_l, 1), (y_l, 1)]);
-    assert!(
-        ray_xy
-            .check_with_held_levels(&prob_lex, level1, &[], &[], proof::HeldLevels::AllEarlier)
-            .is_err()
-    );
-    assert!(
-        ray_xy
-            .check_with_held_levels(&prob_lex, level1, &[], &[], proof::HeldLevels::Only(&[]))
-            .is_ok()
-    );
-
-    // Exact fractional continuous coordinates in `check_at_rationals` must not be zeroed:
-    // `w1 = 9/10, w2 = 3/5` makes `2*w1 + 2*w2 + 2*u1 - 2*u2 = 3 > 2` (outside `<= 2`),
-    // whereas zeroing `w1, w2` would falsely evaluate `0 <= 2` (inside) and reject the ray.
-    let mut br = builder::Builder::new();
-    let w1 = br
-        .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
-        .unwrap();
-    let w2 = br
-        .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
-        .unwrap();
-    let u1 = br
-        .add_column(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Free,
-                column::Integrality::Integer,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let u2 = br
-        .add_column(
-            column::Column::sided(
-                column::Side::Finite(0),
-                column::Side::Free,
-                column::Integrality::Integer,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let yr = br.add_binary().unwrap();
-    br.add_linear_domain(vec![(u1, 1), (u2, -1)], domain::Range::Equal(0), tag(0))
-        .unwrap();
-    br.add_indicator_domain(
-        yr,
-        constraint::ActiveOn::One,
-        constraint::IndicatorMode::OnlyIf,
-        vec![(w1, 2), (w2, 2), (u1, 2), (u2, -2)],
-        domain::Range::AtMost(2),
-        tag(1),
-    )
-    .unwrap();
-    br.add_level(
-        objective::Sense::Minimize,
-        vec![(u1, -1)],
-        0,
-        objective::HoldRule::exact(),
-    )
-    .unwrap();
-    let prob_rat = br.build().unwrap();
-    let base_rat = vec![
-        number::Rational::new(9, 10).unwrap(),
-        number::Rational::new(3, 5).unwrap(),
-        number::Rational::from(10_i128),
-        number::Rational::from(10_i128),
-        number::Rational::from(0_i128),
     ];
-    let ray_u = proof::Ray::new(vec![(u1, 1), (u2, 1)]);
-    assert!(
-        ray_u
-            .check_at_rationals(&prob_rat, &base_rat, first_level(), &[], &[])
-            .is_ok()
+    certificate
+}
+
+#[test]
+fn a_split_proof_verifies_against_its_problem() {
+    let verified = split_proof().verify().unwrap();
+    assert_eq!(verified.check_against(&integer_problem(), 0), Ok(()));
+    assert!(split_proof().verify_against(&integer_problem(), 0).is_ok());
+}
+
+#[test]
+fn open_assumptions_never_prove_the_goal() {
+    let mut certificate = split_proof();
+    certificate.steps_mut().pop();
+    assert_eq!(
+        certificate.clone().verify(),
+        Err(Error::OpenAssumption {
+            fact: fact(9),
+            assumption: fact(7)
+        })
+    );
+    certificate.steps_mut().truncate(2);
+    assert_eq!(certificate.verify(), Err(Error::UnprovedGoal));
+
+    // Swapping the cases discharges the wrong assumptions, so both stay open.
+    let mut certificate = split_proof();
+    certificate.steps_mut().get_mut(4).unwrap().step = ProofStep::Unsplit {
+        first: fact(8),
+        first_case: fact(7),
+        second: fact(9),
+        second_case: fact(6),
+    };
+    assert_eq!(
+        certificate.verify(),
+        Err(Error::OpenAssumption {
+            fact: fact(10),
+            assumption: fact(6)
+        })
     );
 }
 
 #[test]
-fn vipr_cutoff_assumption_cannot_widen_to_all_levels_or_after() {
-    let mut b = builder::Builder::new();
-    let x = b.add_integer(0, 10).unwrap();
-    let tag = constraint::Origin::Model(constraint::Tag::new(0));
-    b.add_linear(vec![(x, 1)], scalar::LinearRange::ge(5), tag)
-        .unwrap();
-    let o0 = b.objective(vec![(x, 1)]).unwrap();
-    let o1 = b.objective(vec![(x, 2)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Earlier,
-    ))
-    .unwrap();
-    b.level(objective::Level::new(
-        o1,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let problem = b.build().unwrap();
-    let lvl0 = objective::LevelId::new(0);
-    let lvl1 = objective::LevelId::new(1);
-    let sid = vipr::ProofStepId::new;
-    let one = number::Rational::one();
+fn splits_must_cover_every_integer_point() {
+    use RelSense::{Ge, Le};
+    let invalid = Err(Error::InvalidSplit { step: fact(10) });
+    let with_case = |statement: Statement| {
+        let mut certificate = split_proof();
+        certificate.steps_mut().get_mut(1).unwrap().fact.statement = statement;
+        // Keep the second branch derivable so that only the split itself is at fault.
+        *certificate.steps_mut().get_mut(3).unwrap() = derive(
+            certificate.steps().get(3).unwrap().fact.statement.clone(),
+            ProofStep::Rounded(combination(&[(1, half(1)), (6, int(-1))])),
+        );
+        certificate
+    };
+    for statement in [
+        statement(&[(X, 1)], Ge, int(3)),
+        statement(&[(X, 1)], Ge, half(3)),
+        statement(&[(X, 2)], Ge, int(2)),
+        statement(&[(Y, 1)], Ge, int(2)),
+        statement(&[(X, 1)], Le, int(2)),
+    ] {
+        assert_eq!(with_case(statement).verify(), invalid);
+    }
 
-    // Derive contradiction from axiom x >= 5 and cutoff assumption 2x <= 8 at level 1.
-    let dag = vipr::ProofDag::new(vec![
-        vipr::ProofStep::new(
-            sid(0),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                number::Rational::from(5),
-            ),
-            vipr::ProofStepKind::Axiom(vipr::AxiomSource::Constraint(cid(0))),
-        ),
-        vipr::ProofStep::new(
-            sid(1),
-            vipr::ProofConstraint::new(
-                vec![(x, number::Rational::from(2))],
-                vipr::ProofSense::LessEqual,
-                number::Rational::from(8),
-            ),
-            vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Cutoff(lvl1)),
-        ),
-        vipr::ProofStep::new(
-            sid(2),
-            vipr::ProofConstraint::new(
-                vec![],
-                vipr::ProofSense::GreaterEqual,
-                number::Rational::from(2),
-            ),
-            vipr::ProofStepKind::Derived(vipr::Derivation::new(
-                vec![
-                    (sid(0), number::Rational::from(2)),
-                    (sid(1), number::Rational::from(-1)),
-                ],
-                false,
-            )),
-        ),
-    ]);
+    let mut continuous = split_proof();
+    continuous.vars_mut().get_mut(X).unwrap().is_integral = false;
+    assert_eq!(continuous.verify(), invalid);
 
-    // Reject widening to AllLevels.
-    let claim_all = vipr::ProofClaim::Infeasible {
-        proof_step: sid(2),
-        validity: problem.validity(),
+    let mut not_assumed = split_proof();
+    not_assumed.steps_mut().get_mut(4).unwrap().step = ProofStep::Unsplit {
+        first: fact(8),
+        first_case: fact(3),
+        second: fact(9),
+        second_case: fact(7),
     };
-    assert_eq!(
-        dag.verify(&problem, &claim_all),
-        Err(vipr::ViprError::CutoffValidityMismatch {
-            step: sid(1),
-            level: lvl1,
-        })
-    );
+    assert_eq!(not_assumed.verify(), invalid);
+}
 
-    // Reject widening to After(lvl0), which covers lvl1, lvl2, ...
-    let view0 = objective::View::new(lvl0, objective::Position::Earlier);
-    let claim_after0 = vipr::ProofClaim::Infeasible {
-        proof_step: sid(2),
-        validity: view0.after(),
+#[test]
+fn split_cases_must_be_integral_assumptions() {
+    let invalid = Err(Error::InvalidSplit { step: fact(8) });
+    let split = |below: Statement, above: Statement, first_case: u32| {
+        let mut certificate = split_proof();
+        certificate.set_goal(Goal::Range(Interval::unbounded()));
+        *certificate.steps_mut() = vec![
+            derive(below, ProofStep::Assumption),
+            derive(above, ProofStep::Assumption),
+            derive(
+                statement(&[(Y, 1)], RelSense::Ge, int(0)),
+                ProofStep::Unsplit {
+                    first: fact(4),
+                    first_case: fact(first_case),
+                    second: fact(4),
+                    second_case: fact(7),
+                },
+            ),
+        ];
+        certificate.verify()
     };
-    assert_eq!(
-        dag.verify(&problem, &claim_after0),
-        Err(vipr::ViprError::CutoffValidityMismatch {
-            step: sid(1),
-            level: lvl1,
-        })
-    );
+    let below = |rhs| statement(&[(X, 1)], RelSense::Le, rhs);
+    let above = |rhs| statement(&[(X, 1)], RelSense::Ge, rhs);
+    assert!(split(below(int(5)), above(int(6)), 6).is_ok());
+    // The bound x <= 5 fits as a case, but it was not assumed.
+    assert_eq!(split(below(int(5)), above(int(6)), 3), invalid);
+    // One apart, but x = 1 lies in neither case.
+    assert_eq!(split(below(half(1)), above(half(3)), 6), invalid);
+}
 
-    // Reject strictly scoped Reach::Level(lvl1) when no cutoff value is bound.
-    let view1 = objective::View::new(lvl1, objective::Position::Last);
-    let claim_lvl1 = vipr::ProofClaim::Infeasible {
-        proof_step: sid(2),
-        validity: view1.at_cutoff(),
+#[test]
+fn a_branch_that_rests_on_the_other_case_stays_open() {
+    let mut certificate = split_proof();
+    certificate.steps_mut().get_mut(4).unwrap().step = ProofStep::Unsplit {
+        first: fact(8),
+        first_case: fact(6),
+        second: fact(8),
+        second_case: fact(7),
     };
     assert_eq!(
-        dag.verify(&problem, &claim_lvl1),
-        Err(vipr::ViprError::InvalidCutoff {
-            step: sid(1),
-            level: lvl1,
+        certificate.verify(),
+        Err(Error::OpenAssumption {
+            fact: fact(10),
+            assumption: fact(6)
         })
-    );
-
-    // Accept strictly scoped Reach::Level(lvl1) when matching cutoff 2x <= 8 is bound.
-    let cutoff_8 = number::Rational::from(8);
-    assert_eq!(
-        dag.verify_with_cutoff(&problem, &claim_lvl1, Some((lvl1, &cutoff_8))),
-        Ok(())
-    );
-    // Reject looser claimed cutoff (10) than assumed (8) and mismatched level.
-    let cutoff_10 = number::Rational::from(10);
-    assert_eq!(
-        dag.verify_with_cutoff(&problem, &claim_lvl1, Some((lvl1, &cutoff_10))),
-        Err(vipr::ViprError::InvalidCutoff {
-            step: sid(1),
-            level: lvl1,
-        })
-    );
-    assert_eq!(
-        dag.verify_with_cutoff(&problem, &claim_lvl1, Some((lvl0, &cutoff_8))),
-        Err(vipr::ViprError::InvalidCutoff {
-            step: sid(1),
-            level: lvl1,
-        })
-    );
-    // Reject DualBound above claimed cutoff proved from a cutoff contradiction.
-    let over_bound = vipr::ProofClaim::DualBound {
-        level: lvl1,
-        bound: number::Rational::from(9),
-        proof_step: sid(2),
-        validity: view1.at_cutoff(),
-    };
-    assert_eq!(
-        dag.verify_with_cutoff(&problem, &over_bound, Some((lvl1, &cutoff_8))),
-        Err(vipr::ViprError::ClaimNotEntailed)
-    );
-    // One-step fake contradiction disguised as a cutoff assumption is rejected.
-    let fake = vipr::ProofDag::new(vec![vipr::ProofStep::new(
-        sid(0),
-        vipr::ProofConstraint::new(vec![], vipr::ProofSense::GreaterEqual, one.clone()),
-        vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Cutoff(lvl0)),
-    )]);
-    let fake_claim = vipr::ProofClaim::Infeasible {
-        proof_step: sid(0),
-        validity: view0.at_cutoff(),
-    };
-    assert_eq!(
-        fake.verify(&problem, &fake_claim),
-        Err(vipr::ViprError::InvalidCutoff {
-            step: sid(0),
-            level: lvl0,
-        })
-    );
-    assert_eq!(
-        fake.verify_with_cutoff(
-            &problem,
-            &fake_claim,
-            Some((lvl0, &number::Rational::from(5)))
-        ),
-        Err(vipr::ViprError::InvalidCutoff {
-            step: sid(0),
-            level: lvl0,
-        })
-    );
-    // Cutoff assumption cannot be discharged via Unsplit.
-    let unsplit_cutoff = vipr::ProofDag::new(vec![
-        vipr::ProofStep::new(
-            sid(0),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone())],
-                vipr::ProofSense::LessEqual,
-                number::Rational::from(4),
-            ),
-            vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Cutoff(lvl0)),
-        ),
-        vipr::ProofStep::new(
-            sid(1),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                number::Rational::from(5),
-            ),
-            vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Branch),
-        ),
-        vipr::ProofStep::new(
-            sid(2),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                number::Rational::from(0),
-            ),
-            vipr::ProofStepKind::Axiom(vipr::AxiomSource::ColumnLower(x)),
-        ),
-        vipr::ProofStep::new(
-            sid(3),
-            vipr::ProofConstraint::new(
-                vec![(x, one.clone())],
-                vipr::ProofSense::GreaterEqual,
-                number::Rational::from(0),
-            ),
-            vipr::ProofStepKind::Unsplit(vipr::UnsplitRule {
-                left: sid(2),
-                left_assumption: sid(0),
-                right: sid(2),
-                right_assumption: sid(1),
-            }),
-        ),
-    ]);
-    let unsplit_claim = vipr::ProofClaim::DualBound {
-        level: lvl0,
-        bound: number::Rational::zero(),
-        proof_step: sid(3),
-        validity: view0.at_cutoff(),
-    };
-    assert_eq!(
-        unsplit_cutoff.verify_with_cutoff(
-            &problem,
-            &unsplit_claim,
-            Some((lvl0, &number::Rational::from(4))),
-        ),
-        Err(vipr::ViprError::InvalidSplit { step: sid(3) })
     );
 }
 
 #[test]
-fn farkas_and_ray_reject_zero_duplicate_out_of_range_wrong_sign_and_overflow() {
-    let mut b = builder::Builder::new();
-    let x = b
-        .sided(
-            column::Column::sided(
-                column::Side::Free,
-                column::Side::Free,
-                column::Integrality::Continuous,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    let tag = constraint::Origin::Model(constraint::Tag::new(0));
-    b.add_linear(vec![(x, 1)], scalar::LinearRange::le(5), tag)
-        .unwrap();
-    let o0 = b.objective(vec![(x, 1)]).unwrap();
-    b.level(objective::Level::new(
-        o0,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let problem = b.build().unwrap();
-    let one = number::Rational::one();
+fn steps_must_follow_from_facts_before_them() {
+    use RelSense::{Eq, Ge, Le};
+    let verify = |derivation: Derivation| {
+        let mut certificate = split_proof();
+        certificate.set_goal(Goal::Range(Interval::unbounded()));
+        *certificate.steps_mut() = vec![derivation];
+        certificate.verify()
+    };
+    let step = fact(6);
+    let linear = |entries: &[(u32, Rational)]| ProofStep::Linear(combination(entries));
+    let rounded = |entries: &[(u32, Rational)]| ProofStep::Rounded(combination(entries));
+    let on_y = |sense, rhs| statement(&[(Y, 1)], sense, rhs);
 
-    // Zero multiplier rejected.
+    // Adding the rows with signs -1 and 1 gives 4y >= 4.
+    let sum = [
+        (0, Rational::new(-1, 4).unwrap()),
+        (1, Rational::new(1, 4).unwrap()),
+    ];
+    assert!(verify(derive(on_y(Ge, int(1)), linear(&sum))).is_ok());
+    assert!(verify(derive(on_y(Ge, int(0)), linear(&sum))).is_ok());
+    for wrong in [on_y(Ge, int(2)), on_y(Le, int(1)), on_y(Eq, int(1))] {
+        let refused = Err(Error::NotImplied { step });
+        assert_eq!(verify(derive(wrong, linear(&sum))), refused);
+    }
     assert_eq!(
-        farkas::FarkasCertificate::new(
-            vec![(cid(0), number::Rational::zero())],
-            vec![],
-            problem.validity(),
-        )
-        .verify(&problem),
-        Err(farkas::FarkasError::ZeroMultiplier(cid(0)))
+        verify(derive(
+            on_y(Ge, int(1)),
+            linear(&[(0, int(1)), (1, int(1))])
+        )),
+        Err(Error::MixedSenses {
+            step,
+            fact: fact(1)
+        })
     );
-
-    // Duplicate constraint ID rejected.
-    assert_eq!(
-        farkas::FarkasCertificate::new(
-            vec![(cid(0), one.clone()), (cid(0), one.clone())],
-            vec![],
-            problem.validity(),
-        )
-        .verify(&problem),
-        Err(farkas::FarkasError::Order)
-    );
-
-    // Out-of-range constraint ID rejected.
-    assert_eq!(
-        farkas::FarkasCertificate::new(vec![(cid(9), one.clone())], vec![], problem.validity(),)
-            .verify(&problem),
-        Err(farkas::FarkasError::UnknownConstraint(cid(9)))
-    );
-
-    // Negative multiplier on AtMost row lacks finite lower side.
-    assert_eq!(
-        farkas::FarkasCertificate::new(
-            vec![(cid(0), number::Rational::from(-1))],
-            vec![],
-            problem.validity(),
-        )
-        .verify(&problem),
-        Err(farkas::FarkasError::InfiniteConstraintSide(cid(0)))
-    );
-
-    // Positive multiplier on AtMost row leaves free variable coefficient non-zero.
-    assert_eq!(
-        farkas::FarkasCertificate::new(vec![(cid(0), one.clone())], vec![], problem.validity(),)
-            .verify(&problem),
-        Err(farkas::FarkasError::InfiniteColumnBound(x))
-    );
-
-    // Ray with i128::MIN step on row/obj with coefficient -1 overflows cleanly.
-    let mut bo = builder::Builder::new();
-    let fx = bo
-        .sided(
-            column::Column::sided(
-                column::Side::Free,
-                column::Side::Free,
-                column::Integrality::Continuous,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    bo.add_linear(vec![(fx, -1)], scalar::LinearRange::le(0), tag)
-        .unwrap();
-    let ob = bo.objective(vec![(fx, 1)]).unwrap();
-    bo.level(objective::Level::new(
-        ob,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .unwrap();
-    let prob_ovf = bo.build().unwrap();
-    assert_eq!(
-        proof::Ray::new(vec![(fx, i128::MIN)]).check(&prob_ovf, first_level(), &[], &[]),
-        Err(proof::Refusal::Overflow)
-    );
-}
-
-#[test]
-fn farkas_and_dual_bound_enforce_held_cap_origin_and_reach() {
-    let mut b = builder::Builder::new();
-    let x = b.add_integer(0, 10).unwrap();
-    let model_row = b
-        .add_linear(
-            vec![(x, 1)],
-            scalar::LinearRange::le(10),
-            constraint::Origin::Model(constraint::Tag::new(0)),
-        )
-        .unwrap();
-    let lvl0 = b
-        .add_level(
-            objective::Sense::Minimize,
-            vec![(x, 1)],
-            0,
-            objective::HoldRule::Exact,
-        )
-        .unwrap();
-    let lvl1 = b
-        .add_level(
-            objective::Sense::Minimize,
-            vec![(x, -1)],
-            0,
-            objective::HoldRule::Exact,
-        )
-        .unwrap();
-    let problem = b.build().unwrap();
-    let hold_row = problem.objectives().level(lvl0).unwrap().row().unwrap();
-    let one = number::Rational::one();
-    let view0 = objective::View::new(lvl0, objective::Position::Earlier);
-    let view1 = objective::View::new(lvl1, objective::Position::Last);
-
-    // Model constraint cannot be capped via held_caps.
-    assert_eq!(
-        farkas::FarkasCertificate::new(
-            vec![(model_row, one.clone())],
-            vec![(model_row, -100)],
-            problem.validity(),
-        )
-        .verify(&problem),
-        Err(farkas::FarkasError::InvalidHeldCap(model_row))
-    );
-    // Unknown constraint in held_caps is rejected.
-    assert_eq!(
-        farkas::FarkasCertificate::new(
-            vec![(model_row, one.clone())],
-            vec![(cid(99), -100)],
-            view0.after(),
-        )
-        .verify(&problem),
-        Err(farkas::FarkasError::UnknownConstraint(cid(99)))
-    );
-    // Level hold row cannot be used under AllLevels or Level(lvl0).
-    for validity in [problem.validity(), view0.at_cutoff()] {
+    // A zero multiplier has no direction.
+    let zero = linear(&[(0, int(0)), (4, int(1))]);
+    assert!(verify(derive(on_y(Ge, int(0)), zero)).is_ok());
+    for later in [6, 7] {
         assert_eq!(
-            farkas::FarkasCertificate::new(
-                vec![(hold_row, one.clone())],
-                vec![(hold_row, -1)],
-                validity,
-            )
-            .verify(&problem),
-            Err(farkas::FarkasError::InvalidHeldCap(hold_row))
+            verify(derive(on_y(Ge, int(0)), linear(&[(later, int(1))]))),
+            Err(Error::UnknownFact {
+                step,
+                fact: fact(later)
+            })
         );
     }
-    // Level hold row IS accepted under After(lvl0) and Level(lvl1).
-    for validity in [view0.after(), view1.at_cutoff()] {
-        assert_eq!(
-            farkas::FarkasCertificate::new(
-                vec![(hold_row, one.clone())],
-                vec![(hold_row, -1)],
-                validity,
-            )
-            .verify(&problem),
-            Ok(())
-        );
+    assert_eq!(
+        verify(derive(on_y(Ge, int(1)), rounded(&[(4, half(1))]))),
+        Err(Error::UnroundableStep { step })
+    );
+    // x + y >= 2.5 rounds up, and -x - y <= -2.5 rounds down to the same fact.
+    let both = [(X, 1), (Y, 1)];
+    let up = derive(statement(&both, Ge, int(3)), rounded(&[(1, half(1))]));
+    assert!(verify(up).is_ok());
+    let negated = [(X, -1), (Y, -1)];
+    let down = derive(statement(&negated, Le, int(-3)), rounded(&[(1, half(-1))]));
+    assert!(verify(down).is_ok());
+}
+
+#[test]
+fn equalities_only_round_when_already_integral() {
+    let equality = |rhs| {
+        let cols = [(VarKind::Integer, within(0, 5))];
+        let rows = [(ConstraintKind::Eq(rhs), vec![(X, 2)])];
+        let problem = problem(&cols, &rows, (ObjSense::Minimize, 0, vec![]));
+        let goal = Goal::Range(Interval::unbounded());
+        let mut certificate = Certificate::for_problem(&problem, 0, goal).unwrap();
+        *certificate.steps_mut() = vec![derive(
+            statement(&[(X, 1)], RelSense::Eq, half(i128::from(rhs))),
+            ProofStep::Rounded(combination(&[(0, half(1))])),
+        )];
+        certificate.verify()
+    };
+    assert!(equality(4).is_ok());
+    assert_eq!(equality(3), Err(Error::UnroundableStep { step: fact(3) }));
+}
+
+#[test]
+fn solution_steps_state_the_best_objective_value() {
+    use RelSense::{Ge, Le};
+    let verify = |statement: Statement, keep: bool| {
+        let mut certificate = split_proof();
+        certificate.set_goal(Goal::Range(Interval::unbounded()));
+        *certificate.steps_mut() = vec![derive(statement, ProofStep::Solution)];
+        let worse = Solution {
+            name: "worse".to_owned(),
+            values: BTreeMap::from([(X, int(3)), (Y, int(3))]),
+        };
+        certificate.solutions_mut().push(worse);
+        if !keep {
+            certificate.solutions_mut().clear();
+        }
+        certificate.verify()
+    };
+    let step = fact(6);
+    let on_y = |sense, rhs| statement(&[(Y, 1)], sense, int(rhs));
+    assert!(verify(on_y(Le, 2), true).is_ok());
+    assert!(verify(on_y(Le, 3), true).is_ok());
+    for wrong in [on_y(Le, 1), on_y(Ge, 2)] {
+        assert_eq!(verify(wrong, true), Err(Error::NotImplied { step }));
     }
-    // DualBoundCertificate rejects model row, invalid reach, and earlier >= self.level.
     assert_eq!(
-        farkas::DualBoundCertificate::new(
-            lvl1,
-            number::Rational::from(100),
-            vec![(model_row, number::Rational::from(-1))],
-            vec![(model_row, -100)],
-            view0.after(),
-        )
-        .verify(&problem),
-        Err(farkas::FarkasError::InvalidHeldCap(model_row))
+        verify(on_y(Le, 2), false),
+        Err(Error::MissingSolution { step })
+    );
+}
+
+#[test]
+fn solutions_are_checked_exactly() {
+    let verify = |x: Rational, y: Rational| {
+        let mut certificate = split_proof();
+        certificate.solutions_mut().get_mut(0).unwrap().values = BTreeMap::from([(X, x), (Y, y)]);
+        certificate.verify()
+    };
+    assert_eq!(
+        verify(half(3), int(2)),
+        Err(Error::FractionalSolution { index: 0, col: X })
     );
     assert_eq!(
-        farkas::DualBoundCertificate::new(
-            lvl0,
-            number::Rational::from(100),
-            vec![(hold_row, number::Rational::from(-1))],
-            vec![(hold_row, -100)],
-            view0.after(),
-        )
-        .verify(&problem),
-        Err(farkas::FarkasError::InvalidHeldCap(hold_row))
+        verify(int(1), int(1)),
+        Err(Error::InfeasibleSolution {
+            index: 0,
+            fact: fact(1)
+        })
     );
-    // Valid DualBoundCertificate on lvl1 using hold_row cap x <= 2 => -x >= -2.
+    assert_eq!(verify(int(1), int(3)), Err(Error::UnattainedGoal));
+
+    let mut none = split_proof();
+    none.solutions_mut().clear();
+    assert_eq!(none.verify(), Err(Error::UnattainedGoal));
+    let mut unknown = split_proof();
+    let col = OrigCol::new(2);
+    unknown
+        .solutions_mut()
+        .get_mut(0)
+        .unwrap()
+        .values
+        .insert(col, int(0));
+    assert_eq!(unknown.verify(), Err(Error::UnknownCol { col }));
+}
+
+#[test]
+fn certificates_about_other_problems_are_refused() {
+    let problem = integer_problem();
+    let refuse = |change: &dyn Fn(&mut Certificate)| {
+        let mut certificate = split_proof();
+        change(&mut certificate);
+        certificate.verify_against(&problem, 0).unwrap_err()
+    };
     assert_eq!(
-        farkas::DualBoundCertificate::new(
-            lvl1,
-            number::Rational::from(-2),
-            vec![(hold_row, number::Rational::from(-1))],
-            vec![(hold_row, 2)],
-            view0.after(),
-        )
-        .verify(&problem),
-        Ok(number::Rational::from(-2))
-    );
-    // DualBoundCertificate rejects validity scope excluding the bounded level.
-    assert_eq!(
-        farkas::DualBoundCertificate::new(
-            lvl0,
-            number::Rational::from(0),
-            vec![],
-            vec![],
-            view1.at_cutoff(),
-        )
-        .verify(&problem),
-        Err(farkas::FarkasError::InvalidScope(lvl0))
-    );
-    // Held cap with Origin::Level(lvl0) that does not match level(lvl0).row() is rejected.
-    let mut b2 = builder::Builder::new();
-    let x2 = b2.add_integer(0, 10).unwrap();
-    let lvl0_2 = b2
-        .add_level(
-            objective::Sense::Minimize,
-            vec![(x2, 1)],
-            0,
-            objective::HoldRule::Exact,
-        )
-        .unwrap();
-    let lvl1_2 = b2
-        .add_level(
-            objective::Sense::Minimize,
-            vec![(x2, -1)],
-            0,
-            objective::HoldRule::Exact,
-        )
-        .unwrap();
-    let fake_hold = b2
-        .add_linear(
-            vec![(x2, 1)],
-            scalar::LinearRange::le(10),
-            constraint::Origin::Level(lvl0_2),
-        )
-        .unwrap();
-    let prob2 = b2.build().unwrap();
-    let view0_2 = objective::View::new(lvl0_2, objective::Position::Earlier);
-    assert_eq!(
-        farkas::DualBoundCertificate::new(
-            lvl1_2,
-            number::Rational::from(-2),
-            vec![(fake_hold, number::Rational::from(-1))],
-            vec![(fake_hold, 2)],
-            view0_2.after(),
-        )
-        .verify(&prob2),
-        Err(farkas::FarkasError::InvalidHeldCap(fake_hold))
+        refuse(&|c| c.vars_mut().get_mut(Y).unwrap().is_integral = false),
+        Error::ForeignVariables
     );
     assert_eq!(
-        farkas::FarkasCertificate::new(
-            vec![(fake_hold, one)],
-            vec![(fake_hold, -1)],
-            view0_2.after(),
-        )
-        .verify(&prob2),
-        Err(farkas::FarkasError::InvalidHeldCap(fake_hold))
+        refuse(&|c| c.objective_mut().terms = vec![(X, int(1))]),
+        Error::ForeignObjective
     );
+    assert_eq!(
+        refuse(&|c| c.objective_mut().sense = ObjSense::Maximize),
+        Error::ForeignObjective
+    );
+    assert_eq!(
+        refuse(&|c| c.axioms_mut().get_mut(5).unwrap().statement =
+            statement(&[(Y, 1)], RelSense::Le, int(4))),
+        Error::ForeignAxiom { fact: fact(5) }
+    );
+    // Dropping an axiom is allowed, but then a point that violates it is still no solution.
+    assert_eq!(
+        refuse(&|c| {
+            c.axioms_mut().remove(1);
+            c.solutions_mut().get_mut(0).unwrap().values = BTreeMap::new();
+        }),
+        Error::ForeignSolution { index: 0 }
+    );
+    assert_eq!(
+        split_proof().verify_against(&problem, 1),
+        Err(Error::UnknownObjective { index: 1 })
+    );
+}
+
+#[test]
+fn equalities_may_be_listed_as_inequalities() {
+    let problem = bounded();
+    let goal = Goal::Range(Interval::new(Endpoint::Unbounded, Endpoint::Finite(half(13))).unwrap());
+    let mut certificate = Certificate::for_problem(&problem, 0, goal).unwrap();
+    certificate.axioms_mut().get_mut(1).unwrap().statement =
+        statement(&[(X, 1), (Y, -1)], RelSense::Le, int(1));
+    // The objective without its constant is at most 6.5.
+    *certificate.steps_mut() = vec![derive(
+        statement(&[(X, 2), (Y, 1)], RelSense::Le, half(13)),
+        ProofStep::Linear(combination(&[(0, half(3)), (1, half(1))])),
+    )];
+    assert!(certificate.verify_against(&problem, 0).is_ok());
+}
+
+#[test]
+fn contradictions_prove_infeasibility() {
+    let problem = problem(
+        &[(VarKind::Integer, within(0, 5))],
+        &[(ConstraintKind::Range { lower: 3, upper: 3 }, vec![(X, 2)])],
+        (ObjSense::Minimize, 0, vec![(X, 1)]),
+    );
+    let mut certificate = Certificate::for_problem(&problem, 0, Goal::Infeasible).unwrap();
+    assert_eq!(certificate.clone().verify(), Err(Error::UnprovedGoal));
+    let on_x = |sense, rhs| statement(&[(X, 1)], sense, int(rhs));
+    *certificate.steps_mut() = vec![
+        derive(
+            on_x(RelSense::Ge, 2),
+            ProofStep::Rounded(combination(&[(0, half(1))])),
+        ),
+        derive(
+            on_x(RelSense::Le, 1),
+            ProofStep::Rounded(combination(&[(1, half(1))])),
+        ),
+        derive(
+            statement(&[], RelSense::Ge, int(1)),
+            ProofStep::Linear(combination(&[(4, int(1)), (5, int(-1))])),
+        ),
+    ];
+    assert!(certificate.verify_against(&problem, 0).is_ok());
 }

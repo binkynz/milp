@@ -1,0 +1,27 @@
+error: `clippy::indexing_slicing` may only be suppressed inside allowlisted kernel modules
+  --> $DIR/indexing_slicing_allowlist.rs:19:5
+   |
+LL |     #[expect(clippy::indexing_slicing)]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use checked `.get()`/`.get_mut()` or move tight verified loops into an allowlisted module
+   = note: `#[deny(indexing_slicing_allowlist)]` on by default
+
+error: `clippy::indexing_slicing` may only be suppressed inside allowlisted kernel modules
+  --> $DIR/indexing_slicing_allowlist.rs:24:5
+   |
+LL |     #[allow(clippy::indexing_slicing)]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use checked `.get()`/`.get_mut()` or move tight verified loops into an allowlisted module
+
+error: `clippy::indexing_slicing` may only be suppressed inside allowlisted kernel modules
+  --> $DIR/indexing_slicing_allowlist.rs:29:5
+   |
+LL |     #[cfg_attr(unix, expect(clippy::indexing_slicing))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use checked `.get()`/`.get_mut()` or move tight verified loops into an allowlisted module
+
+error: aborting due to 3 previous errors
+

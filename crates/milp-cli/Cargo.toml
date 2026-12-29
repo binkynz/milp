@@ -5,27 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-publish = false
-description = "Command-line interface for solving, checking, and verifying VIPR proofs on exact LP and MILP instances"
-readme = "README.md"
+readme = "../../README.md"
+description = "Command-line interface for solving and verifying exact-certified LP and MILP instances"
+keywords = ["milp", "cli", "exact", "vipr", "optimization"]
+categories = ["command-line-utilities", "mathematics", "science"]
 
-[[bin]]
-name = "milp"
-path = "src/main.rs"
-doc = false
+[dependencies]
+milp = { workspace = true, features = ["threads"] }
+clap = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
-
-[dependencies]
-clap.workspace = true
-milp = { workspace = true, features = ["mps", "vipr", "num-rational-interop"] }
-milp-exact = { workspace = true, features = ["bigint"] }
-milp-format = { workspace = true, features = ["mps", "vipr"] }
-serde_json.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
-flate2.workspace = true
-insta.workspace = true

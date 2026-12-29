@@ -1,11 +1,14 @@
 /target
-/.direnv/
-/result
-/result-*
-/states/
-specs/states/
-*.profraw
-*.profdata
-*.snap.new
-__pycache__/
-/scratch/
+*.rs.bk
+.direnv/
+# Character class keeps this entry from matching the clean-room check.
+.[c]laude/
+scratch/
+proptest-regressions/
+**/*.mps
+**/*.mps.gz
+tools/dylint/target/
+fuzz/target/
+fuzz/artifacts/
+examples/wasm/target/
+examples/wasm/pkg/

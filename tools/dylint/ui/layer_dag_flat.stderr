@@ -1,0 +1,27 @@
+error: module `base` (layer 0) must not import from `mid` (layer 1)
+  --> $DIR/layer_dag_flat.rs:6:5
+   |
+LL |     use crate::mid::Mid;
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: base(0) <- mid(1) <- top(2)
+   = note: `#[deny(module_layers)]` on by default
+
+error: module `mid` (layer 1) must not import from `top` (layer 2)
+  --> $DIR/layer_dag_flat.rs:12:5
+   |
+LL |     use crate::top::Top;
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: base(0) <- mid(1) <- top(2)
+
+error: unclassified module `rogue` in crate `layered_flat` has no entry in `MODULE_LAYERS`
+  --> $DIR/layer_dag_flat.rs:23:5
+   |
+LL | mod rogue {}
+   |     ^^^^^
+   |
+   = help: add `rogue` to the layer table: base(0) <- mid(1) <- top(2)
+
+error: aborting due to 3 previous errors
+

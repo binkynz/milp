@@ -1,0 +1,149 @@
+error: `.map_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:28:5
+   |
+LL |     u32::try_from(x).map_or(0, |v| v)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+   = note: `#[deny(swallowed_conversion_error)]` on by default
+
+error: `.map_or_else()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:32:5
+   |
+LL |     u32::try_from(x).map_or_else(|_| 0, |v| v)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+
+error: `.unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:37:5
+   |
+LL |     u32::try_from(x).unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+
+error: `.unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:41:5
+   |
+LL |     u32::try_from(x).unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+
+error: `.unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u64, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:45:5
+   |
+LL | /     u64::try_from(x)
+LL | |         .or_else(|_| u64::try_from(x % 7))
+LL | |         .unwrap_or(0)
+   | |_____________________^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+
+error: `.unwrap_or_default()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:51:5
+   |
+LL |     x.try_into().unwrap_or_default()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+
+error: `.unwrap_or_else()` silently discards a fallible conversion error in `std::result::Result<Num, CustomErr>`
+  --> $DIR/swallowed_conversion.rs:55:5
+   |
+LL |     Num::try_from(x).unwrap_or_else(|_| Num(0))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+
+error: `let Ok(...)` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:59:8
+   |
+LL |     if let Ok(val) = u32::try_from(x) { val } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, match explicitly on `Err`, or use a lossless/checked conversion helper
+
+error: `let Ok(...)` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:63:16
+   |
+LL |     if flag && let Ok(val) = u32::try_from(x) { val } else { 0 }
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, match explicitly on `Err`, or use a lossless/checked conversion helper
+
+error: `.ok().unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:67:5
+   |
+LL |     u32::try_from(x).ok().unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a lossless/checked conversion helper
+
+error: `.ok().unwrap_or_default()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:71:5
+   |
+LL |     u32::try_from(x).ok().unwrap_or_default()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a lossless/checked conversion helper
+
+error: `.ok().unwrap_or_else()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:75:5
+   |
+LL |     u32::try_from(x).ok().unwrap_or_else(|| 7)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a lossless/checked conversion helper
+
+error: `.ok().map_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:79:5
+   |
+LL |     u32::try_from(x).ok().map_or(0, |v| v)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a lossless/checked conversion helper
+
+error: `.ok().map_or_else()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:83:5
+   |
+LL |     u32::try_from(x).ok().map_or_else(|| 0, |v| v)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return an `Option`, or use a lossless/checked conversion helper
+
+error: `Result::unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:87:5
+   |
+LL |     Result::unwrap_or(u32::try_from(x), 0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+
+error: `let _ = ...` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:91:5
+   |
+LL |     let _ = u32::try_from(x);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, match explicitly on `Err`, or use a lossless/checked conversion helper
+
+error: `_ = ...` silently discards a fallible conversion error in `std::result::Result<u32, std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:95:5
+   |
+LL |     _ = u32::try_from(x);
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, match explicitly on `Err`, or use a lossless/checked conversion helper
+
+error: `.unwrap_or()` silently discards a fallible conversion error in `std::result::Result<u32, &std::num::TryFromIntError>`
+  --> $DIR/swallowed_conversion.rs:99:5
+   |
+LL |     res.unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?`, return a `Result`/`Option` via `.ok()`, or use a lossless/checked conversion helper
+
+error: aborting due to 18 previous errors
+

@@ -1,949 +1,508 @@
-//! Paired benchmark ledger comparison (`milp-bench diff`) and regression gates.
+//! Paired [`Ledger`] comparison (`Ledger::diff`) and typed regression [`Gate`] checks.
 
-mod eval;
-mod gate;
-mod report;
+use std::collections::BTreeMap;
+use std::fmt;
 
-use std::fs;
-use std::path::Path;
-use std::process::ExitCode;
+use milp_core::util::{u64_to_f64, usize_to_u64};
+use milp_exact::decimal::Decimal;
 
-/// Aggregate summary counters across a paired set of benchmark rows.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SummaryCounts {
-    /// Total rows tallied.
-    pub total: usize,
-    /// Rows with `verdict == "exact"`.
-    pub exact: usize,
-    /// Rows with `verdict == "exact"` or `"pass"`.
-    pub proven: usize,
-    /// Rows with a finite primal objective.
-    pub inc: usize,
-    /// Rows with a finite dual bound.
-    pub bnd: usize,
-    /// Rows with `verdict == "wrong"` or `"error"`.
-    pub wrong: usize,
-    /// Rows with `timeout` status/verdict.
-    pub timeout: usize,
-    /// Cumulative settled lexicographic levels across rows.
-    pub levels_done: usize,
+use crate::ledger::{Counts, Ledger, Row, Status, SuiteTag, Verdict};
+
+/// Soundness disagreement detected between paired terminal rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Flip {
+    /// Two terminal runs reported different statuses.
+    Status {
+        /// Instance identifier (`suite/name`).
+        instance: String,
+        /// Baseline status.
+        base: Status,
+        /// Candidate status.
+        cand: Status,
+    },
+    /// Two optimal runs disagreed on the exact objective value.
+    Objective {
+        /// Instance identifier (`suite/name`).
+        instance: String,
+        /// Baseline objective literal.
+        base: String,
+        /// Candidate objective literal.
+        cand: String,
+    },
 }
 
-impl SummaryCounts {
-    /// Creates zeroed [`SummaryCounts`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            total: 0,
-            exact: 0,
-            proven: 0,
-            inc: 0,
-            bnd: 0,
-            wrong: 0,
-            timeout: 0,
-            levels_done: 0,
+impl fmt::Display for Flip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status {
+                instance,
+                base,
+                cand,
+            } => write!(f, "{instance}: status flip {base} -> {cand}"),
+            Self::Objective {
+                instance,
+                base,
+                cand,
+            } => write!(f, "{instance}: objective flip {base} -> {cand}"),
         }
-    }
-
-    pub(super) fn tally(rows: &[&crate::BenchRow]) -> Self {
-        let mut c = Self {
-            total: rows.len(),
-            ..Self::new()
-        };
-        for r in rows {
-            if r.outcome.verdict == "exact" {
-                c.exact += 1;
-            }
-            if matches!(r.outcome.verdict.as_str(), "exact" | "pass") {
-                c.proven += 1;
-            }
-            if r.anytime.has_incumbent
-                || (r.outcome.objective != "-" && !r.outcome.objective.is_empty())
-            {
-                c.inc += 1;
-            }
-            if r.outcome.bound != "-" && !r.outcome.bound.is_empty() {
-                c.bnd += 1;
-            }
-            if r.is_wrong() {
-                c.wrong += 1;
-            }
-            if r.outcome.verdict == "timeout" || r.outcome.status == "timeout" {
-                c.timeout += 1;
-            }
-            c.levels_done = c.levels_done.saturating_add(r.anytime.levels_done);
-        }
-        c
     }
 }
 
-/// Parses a unified benchmark TSV ledger file into [`crate::BenchRow`] entries.
-pub fn read_tsv(path: &Path) -> Result<Vec<crate::BenchRow>, crate::BenchError> {
-    let text = fs::read_to_string(path).map_err(|source| crate::BenchError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let mut rows = Vec::new();
-    let mut saw_header = false;
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !saw_header && trimmed.starts_with("suite\t") {
-            saw_header = true;
-            continue;
-        }
-        rows.push(crate::BenchRow::parse_tsv_line(line, idx + 1)?);
-    }
-
-    Ok(rows)
+/// Typed regression-gate violation returned by [`Gate::violations`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Violation {
+    /// Status or objective flip between paired terminal runs.
+    Flip(Flip),
+    /// Candidate ledger contained `Wrong` or `Error` rows.
+    CandidateWrong {
+        /// Gate name.
+        gate: &'static str,
+        /// Number of wrong/error rows.
+        count: usize,
+    },
+    /// Netlib exact count regressed.
+    ExactRegressed {
+        /// Baseline exact count.
+        base: usize,
+        /// Candidate exact count.
+        cand: usize,
+    },
+    /// A paired Netlib instance lost its `Exact` verdict.
+    LostExact {
+        /// Instance identifier (`suite/name`).
+        instance: String,
+        /// Candidate verdict.
+        cand: Verdict,
+    },
+    /// A paired Netlib instance regressed to `Unsolved` or `Open`.
+    RegressedToUnsolved {
+        /// Instance identifier (`suite/name`).
+        instance: String,
+        /// Baseline verdict.
+        base: Verdict,
+        /// Candidate verdict.
+        cand: Verdict,
+    },
+    /// MIPLIB proven count regressed.
+    ProvenRegressed {
+        /// Baseline proven count.
+        base: usize,
+        /// Candidate proven count.
+        cand: usize,
+    },
+    /// MIPLIB dual-bound count regressed.
+    BoundRegressed {
+        /// Baseline bounded count.
+        base: usize,
+        /// Candidate bounded count.
+        cand: usize,
+    },
+    /// MIPLIB incumbent count dropped beyond `allowed`.
+    IncumbentDropped {
+        /// Baseline incumbent count.
+        base: usize,
+        /// Candidate incumbent count.
+        cand: usize,
+        /// Maximum allowed drop.
+        allowed: usize,
+    },
 }
 
-/// Regression gate applied by [`evaluate_diff`].
-#[non_exhaustive]
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Flip(flip) => write!(f, "flip detected: {flip}"),
+            Self::CandidateWrong { gate, count } => {
+                write!(f, "{gate} gate: candidate has {count} wrong/error rows")
+            }
+            Self::ExactRegressed { base, cand } => {
+                write!(f, "netlib gate: exact count regressed {base} -> {cand}")
+            }
+            Self::LostExact { instance, cand } => {
+                write!(f, "netlib gate: {instance} lost exact verdict (-> {cand})")
+            }
+            Self::RegressedToUnsolved {
+                instance,
+                base,
+                cand,
+            } => write!(f, "netlib gate: {instance} regressed ({base} -> {cand})"),
+            Self::ProvenRegressed { base, cand } => {
+                write!(f, "miplib gate: proven count regressed {base} -> {cand}")
+            }
+            Self::BoundRegressed { base, cand } => {
+                write!(f, "miplib gate: bounded count regressed {base} -> {cand}")
+            }
+            Self::IncumbentDropped {
+                base,
+                cand,
+                allowed,
+            } => write!(
+                f,
+                "miplib gate: incumbent count dropped {base} -> {cand} (allowed {allowed})"
+            ),
+        }
+    }
+}
+
+/// Regression gate policy evaluated against a [`Diff`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Gate {
-    /// Report paired metrics without asserting a suite gate.
+    /// Report paired metrics without failing on regressions.
     #[default]
     None,
-    /// Enforce Netlib exact-count and no-loss regression checks.
+    /// Enforce Netlib exact-count, flip-free, and no-loss checks.
     Netlib,
-    /// Enforce MIPLIB proven/incumbent/bounded/wrong regression checks (zero incumbent drop).
-    Miplib,
-    /// Enforce MIPLIB regression checks allowing up to `max_inc_drop` lost incumbents.
-    MiplibWithIncDrop {
+    /// Enforce MIPLIB proven, bound, incumbent, and soundness checks.
+    Miplib {
         /// Maximum allowed drop in incumbent count.
         max_inc_drop: usize,
     },
-    /// Enforce panel regression checks (hard-fails on `wrong > 0`, `proven` drop, or `bnd` drop;
-    /// allows up to `max_inc_drop` lost incumbents only when `proven` strictly increases or
-    /// `dual_wl.wins > dual_wl.losses` and `gap.geomean_gap_ratio < 0.99`).
-    Panel {
-        /// Maximum allowed drop in incumbent count when compensated by proven/dual/gap gains.
-        max_inc_drop: usize,
-    },
-    /// Enforce smooth aggregate low-budget regression gate across permutations.
-    LowBudget,
-    /// Enforce statistical development gate for multi-permutation dev panels and root-only sweeps.
-    ///
-    /// Hard-fails on `wrong > 0`, status/objective flips, `bnd` drops, non-finite `gap_integral`,
-    /// co-moving gap regressions (`gap_integral > 1.015x` and `geomean_gap_ratio > 1.015x`), or
-    /// standalone terminal gap regressions (`geomean_gap_ratio > 1.05x`). Allows up to
-    /// `max_inc_drop` (default `max(1, base_inc / 100)`) lost incumbents only when compensated by
-    /// `proven`, `gap_integral`, `Dual W/L` + `geomean_gap_ratio`, or `published_dual_gap` gains,
-    /// and allows at most 1 proven drop on multi-permutation runs when both `gap_integral` and
-    /// `geomean_gap_ratio` improve by at least 1%.
-    Dev {
-        /// Optional override for maximum allowed incumbent count drop.
-        max_inc_drop: Option<usize>,
-    },
 }
 
-/// Wall-clock timing comparison over instances verified `exact` in both ledgers.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ExactComparison {
-    /// Number of paired instances verified `exact` in both ledgers.
-    pub count: usize,
-    /// Total base wall-clock milliseconds across commonly exact instances.
-    pub base_ms: u128,
-    /// Total candidate wall-clock milliseconds across commonly exact instances.
-    pub cand_ms: u128,
-    /// Shifted geometric mean wall-clock ratio across commonly exact instances.
-    pub geomean_ratio: f64,
-}
-
-/// Objective or dual-bound win/loss tally over paired instances with finite numeric values.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WinLossComparison {
-    /// Number of paired instances where both base and candidate reported a finite numeric value.
-    pub common: usize,
-    /// Number of paired instances where candidate strictly improved over baseline beyond tolerance.
-    pub wins: usize,
-    /// Number of paired instances where candidate strictly regressed from baseline beyond tolerance.
-    pub losses: usize,
-}
-
-impl WinLossComparison {
-    /// Number of common instances within the tie tolerance.
+impl Gate {
+    /// Returns all typed [`Violation`]s detected against `diff`.
     #[must_use]
-    pub const fn ties(&self) -> usize {
-        self.common.saturating_sub(self.wins + self.losses)
+    pub fn violations(&self, diff: &Diff) -> Vec<Violation> {
+        let mut out = Vec::new();
+        if *self != Self::None {
+            for flip in &diff.flips {
+                out.push(Violation::Flip(flip.clone()));
+            }
+        }
+        match *self {
+            Self::None => {}
+            Self::Netlib => Self::check_netlib(diff, &mut out),
+            Self::Miplib { max_inc_drop } => Self::check_miplib(diff, max_inc_drop, &mut out),
+        }
+        out
+    }
+
+    /// Prints any violations and panics if the gate fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`Self::violations`] is non-empty.
+    pub fn assert(&self, diff: &Diff) {
+        let violations = self.violations(diff);
+        if !violations.is_empty() {
+            println!("gate_failures:");
+            for v in &violations {
+                println!("  {v}");
+            }
+            panic!("{} regression gate violation(s)", violations.len());
+        }
+    }
+
+    fn check_netlib(diff: &Diff, out: &mut Vec<Violation>) {
+        if diff.all_cand_wrong > 0 {
+            out.push(Violation::CandidateWrong {
+                gate: "netlib",
+                count: diff.all_cand_wrong,
+            });
+        }
+        if diff.cand_counts.exact < diff.base_counts.exact {
+            out.push(Violation::ExactRegressed {
+                base: diff.base_counts.exact,
+                cand: diff.cand_counts.exact,
+            });
+        }
+        for (name, base, cand) in &diff.paired_verdicts {
+            if *base == Verdict::Exact && *cand != Verdict::Exact {
+                out.push(Violation::LostExact {
+                    instance: name.clone(),
+                    cand: *cand,
+                });
+            } else if !matches!(
+                base,
+                Verdict::Unsolved | Verdict::Open | Verdict::Unrepresentable
+            ) && matches!(cand, Verdict::Unsolved | Verdict::Open)
+            {
+                out.push(Violation::RegressedToUnsolved {
+                    instance: name.clone(),
+                    base: *base,
+                    cand: *cand,
+                });
+            }
+        }
+    }
+
+    fn check_miplib(diff: &Diff, max_inc_drop: usize, out: &mut Vec<Violation>) {
+        if diff.all_cand_wrong > 0 {
+            out.push(Violation::CandidateWrong {
+                gate: "miplib",
+                count: diff.all_cand_wrong,
+            });
+        }
+        if diff.cand_counts.proven < diff.base_counts.proven {
+            out.push(Violation::ProvenRegressed {
+                base: diff.base_counts.proven,
+                cand: diff.cand_counts.proven,
+            });
+        }
+        if diff.cand_counts.bnd < diff.base_counts.bnd {
+            out.push(Violation::BoundRegressed {
+                base: diff.base_counts.bnd,
+                cand: diff.cand_counts.bnd,
+            });
+        }
+        let inc_drop = diff.base_counts.inc.saturating_sub(diff.cand_counts.inc);
+        if inc_drop > max_inc_drop {
+            out.push(Violation::IncumbentDropped {
+                base: diff.base_counts.inc,
+                cand: diff.cand_counts.inc,
+                allowed: max_inc_drop,
+            });
+        }
     }
 }
 
-/// Relative optimality-gap comparison across paired rows having both objective and bound in both
-/// base and candidate ledgers.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GapComparison {
-    /// Number of paired rows having finite objective and bound in both ledgers.
-    pub common: usize,
-    /// Arithmetic mean relative gap `|obj - bnd| / max(1.0, |obj|)` across baseline pairs.
-    pub mean_base_gap: f64,
-    /// Arithmetic mean relative gap `|obj - bnd| / max(1.0, |obj|)` across candidate pairs.
-    pub mean_cand_gap: f64,
-    /// Shifted geometric mean gap ratio `(cand_gap + 0.01) / (base_gap + 0.01)` across common pairs.
-    pub geomean_gap_ratio: f64,
-}
-
-/// Dual-bound gap to the published optimal value (`|opt - bound| / max(1.0, |opt|)`) across
-/// paired rows with a finite dual bound in both ledgers and a published `opt:<val>` reference.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct DualGapComparison {
-    /// Number of paired rows with finite bounds in both ledgers and a published `opt:<val>`.
-    pub common: usize,
-    /// Arithmetic mean `|opt - bound| / max(1.0, |opt|)` across baseline pairs.
-    pub mean_base_gap: f64,
-    /// Arithmetic mean `|opt - bound| / max(1.0, |opt|)` across candidate pairs.
-    pub mean_cand_gap: f64,
-    /// Shifted geometric mean ratio `(cand_gap + 0.01) / (base_gap + 0.01)` across common pairs.
-    pub geomean_ratio: f64,
-}
-
-/// Paired comparison of an anytime integral (`gap_integral` or `primal_integral`) over `[0, 1]`.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct IntegralComparison {
-    /// Number of paired rows where both base and candidate reported the integral.
-    pub common: usize,
-    /// Arithmetic mean across baseline pairs.
-    pub mean_base: f64,
-    /// Arithmetic mean across candidate pairs.
-    pub mean_cand: f64,
-    /// Shifted geometric mean ratio `(cand + 1e-3) / (base + 1e-3)` across common pairs.
-    pub geomean_ratio: f64,
-    /// Count of pairs where candidate strictly improved (lower integral by `> 1e-8`).
-    pub better: usize,
-    /// Count of pairs within tie tolerance (`<= 1e-8`).
-    pub same: usize,
-    /// Count of pairs where candidate strictly regressed (higher integral by `> 1e-8`).
-    pub worse: usize,
-}
-
-/// Paired comparison of online tree-size estimate progress and error when present.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct TreeEstimateComparison {
-    /// Number of paired rows where both base and candidate reported `tree_progress_final`.
-    pub progress_common: usize,
-    /// Arithmetic mean `tree_progress_final` across baseline pairs.
-    pub mean_base_progress: f64,
-    /// Arithmetic mean `tree_progress_final` across candidate pairs.
-    pub mean_cand_progress: f64,
-    /// Number of paired rows where both base and candidate reported `tree_estimate_error`.
-    pub error_common: usize,
-    /// Arithmetic mean `tree_estimate_error` across baseline pairs.
-    pub mean_base_error: f64,
-    /// Arithmetic mean `tree_estimate_error` across candidate pairs.
-    pub mean_cand_error: f64,
-    /// Count of pairs where candidate reduced `tree_estimate_error` by `> 1e-8`.
-    pub error_better: usize,
-    /// Count of pairs with `tree_estimate_error` within tie tolerance (`<= 1e-8`).
-    pub error_same: usize,
-    /// Count of pairs where candidate increased `tree_estimate_error` by `> 1e-8`.
-    pub error_worse: usize,
-}
-
-/// Aggregate deterministic work, level-adjusted gap, anytime integrals, tree estimate, and root
-/// phase-share comparison.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct AnytimeComparison {
-    /// Total baseline deterministic work units across paired rows.
-    pub base_work: u128,
-    /// Total candidate deterministic work units across paired rows.
-    pub cand_work: u128,
-    /// Shifted geometric mean work ratio `(cand + 1000) / (base + 1000)` across paired rows.
-    pub geomean_work_ratio: f64,
-    /// Number of comparable pairs contributing to `level_adjusted_gap_ratio`.
-    pub level_gap_common: usize,
-    /// Level-adjusted shifted geometric mean relative gap ratio across comparable pairs.
-    pub level_adjusted_gap_ratio: f64,
-    /// Mean root heuristic work share (%) on candidate rows with phase telemetry.
-    pub cand_mean_root_heur_pct: Option<f64>,
-    /// Mean root LP work share (%) on candidate rows with phase telemetry.
-    pub cand_mean_root_lp_pct: Option<f64>,
-    /// Paired primal-dual gap integral comparison when present.
-    pub gap_integral: IntegralComparison,
-    /// Paired primal integral comparison when present.
-    pub primal_integral: IntegralComparison,
-    /// Paired tree-size estimate progress and error comparison when present.
-    pub tree_estimate: TreeEstimateComparison,
-}
-
-/// Per-instance aggregation across multi-permutation paired rows.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PermutationInstanceAggregate {
-    /// Benchmark suite (`"netlib"`, `"miplib"`, `"multilevel"`, or `"canary"`).
-    pub suite: String,
-    /// Base instance name (with any `#p<k>` permutation suffix stripped).
-    pub instance: String,
-    /// Number of paired permutation rows aggregated for this instance.
-    pub count: usize,
-    /// Baseline rows verified `exact` or `pass`.
-    pub base_proven: usize,
-    /// Candidate rows verified `exact` or `pass`.
-    pub cand_proven: usize,
-    /// Baseline rows with a finite primal objective.
-    pub base_inc: usize,
-    /// Candidate rows with a finite primal objective.
-    pub cand_inc: usize,
-    /// Baseline rows with a finite dual bound.
-    pub base_bnd: usize,
-    /// Candidate rows with a finite dual bound.
-    pub cand_bnd: usize,
-    /// Mean baseline wall-clock milliseconds across the paired permutations.
-    pub base_mean_wall_ms: f64,
-    /// Mean candidate wall-clock milliseconds across the paired permutations.
-    pub cand_mean_wall_ms: f64,
-    /// Mean baseline relative gap across baseline permutations having both objective and bound.
-    pub base_mean_gap: Option<f64>,
-    /// Mean candidate relative gap across candidate permutations having both objective and bound.
-    pub cand_mean_gap: Option<f64>,
-}
-
-/// Gains, losses, objective/feasibility flips, budget overruns, and gate violations collected by
-/// [`evaluate_diff`].
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DiffFindings {
-    /// Formatted outcome improvements from base to candidate.
-    pub gains: Vec<String>,
-    /// Formatted outcome regressions from base to candidate.
-    pub losses: Vec<String>,
-    /// Formatted objective/status flips detected between base and candidate.
-    pub flips: Vec<String>,
-    /// Formatted work-budget overrun warnings surfaced during diff evaluation.
-    pub budget_overruns: Vec<String>,
-    /// Descriptions of violated gate assertions, empty when passing.
-    pub gate_failures: Vec<String>,
-}
-
-/// Summary of a paired ledger comparison.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiffSummary {
-    /// Number of paired rows present in both ledgers.
+/// Paired comparison summary produced by [`Ledger::diff`].
+#[derive(Clone, Debug)]
+pub struct Diff {
+    /// Number of paired instances matched by `(suite, instance)`.
     pub paired: usize,
-    /// Aggregate outcome counts for the base ledger across paired rows.
-    pub base_counts: SummaryCounts,
-    /// Aggregate outcome counts for the candidate ledger across paired rows.
-    pub cand_counts: SummaryCounts,
-    /// Shifted geometric mean wall-clock ratio (`(cand + 10ms) / (base + 10ms)`) over paired rows.
-    pub geomean_wall_ratio: f64,
-    /// Timing and count breakdown over instances verified `exact` in both ledgers.
-    pub common_exact: ExactComparison,
-    /// Dual-bound win/loss tally over common bounded rows.
-    pub dual_wl: WinLossComparison,
-    /// Primal-objective win/loss tally over common incumbent rows.
-    pub primal_wl: WinLossComparison,
-    /// Relative gap comparison over rows with both objective and bound in both ledgers.
-    pub gap: GapComparison,
-    /// Dual-bound gap to published `opt:<val>` over paired bounded rows.
-    pub published_dual_gap: DualGapComparison,
-    /// Aggregate deterministic work, level-adjusted gap, and root phase-share telemetry.
-    pub anytime: AnytimeComparison,
-    /// Per-instance multi-permutation aggregation in sorted `(suite, instance)` order.
-    pub permutation_summary: Vec<PermutationInstanceAggregate>,
-    /// Per-instance gains, losses, flips, and gate violations.
-    pub findings: DiffFindings,
+    /// Total rows in the baseline ledger.
+    pub base_total: usize,
+    /// Total rows in the candidate ledger.
+    pub cand_total: usize,
+    /// Total candidate rows with `Wrong` or `Error` verdicts (paired or unpaired).
+    pub all_cand_wrong: usize,
+    /// Baseline aggregate counts over paired rows.
+    pub base_counts: Counts,
+    /// Candidate aggregate counts over paired rows.
+    pub cand_counts: Counts,
+    /// Count of pairs where both runs are proven terminal.
+    pub common_proven: usize,
+    /// Sum of baseline deterministic work across common proven rows.
+    pub common_base_work: u64,
+    /// Sum of candidate deterministic work across common proven rows.
+    pub common_cand_work: u64,
+    /// Sum of baseline iterations across common proven rows.
+    pub common_base_iters: u64,
+    /// Sum of candidate iterations across common proven rows.
+    pub common_cand_iters: u64,
+    /// Shifted geometric mean ratio of candidate/baseline work (`+1_000` shift).
+    pub geomean_work_ratio: f64,
+    /// Shifted geometric mean ratio of candidate/baseline iterations (`+10` shift).
+    pub geomean_iter_ratio: f64,
+    /// Soundness flips (status or objective disagreements).
+    pub flips: Vec<Flip>,
+    /// Verdict transitions between baseline and candidate.
+    pub transitions: Vec<String>,
+    /// Largest deterministic work regressions.
+    pub top_regressions: Vec<String>,
+    /// Largest deterministic work improvements.
+    pub top_improvements: Vec<String>,
+    /// Verdict pairs `(label, base, cand)` for gate evaluation.
+    pub paired_verdicts: Vec<(String, Verdict, Verdict)>,
 }
 
-/// Evaluates paired benchmark rows and optional regression gate checks.
-pub fn evaluate_diff(
-    base_rows: &[crate::BenchRow],
-    cand_rows: &[crate::BenchRow],
-    gate: Gate,
-) -> Result<DiffSummary, crate::BenchError> {
-    eval::evaluate_diff_impl(base_rows, cand_rows, gate, None)
+impl Diff {
+    fn index(rows: &[Row]) -> BTreeMap<(SuiteTag, String), &Row> {
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let _ = map.insert((row.id.suite, row.id.instance.clone()), row);
+        }
+        map
+    }
 }
 
-/// Evaluates paired benchmark rows and optional regression gate checks against an explicit
-/// deterministic work-unit `budget` (or `None` to use per-row `work_limit:`/`budget:` metadata).
-pub fn evaluate_diff_with_budget(
-    base_rows: &[crate::BenchRow],
-    cand_rows: &[crate::BenchRow],
-    gate: Gate,
-    budget: Option<u64>,
-) -> Result<DiffSummary, crate::BenchError> {
-    eval::evaluate_diff_impl(base_rows, cand_rows, gate, budget)
+impl Ledger {
+    /// Computes a deterministic paired [`Diff`] against `candidate`, matching rows by
+    /// `(suite, instance)`.
+    #[must_use]
+    pub fn diff(&self, candidate: &Self) -> Diff {
+        let base_map = Diff::index(self.rows());
+        let cand_map = Diff::index(candidate.rows());
+        let mut paired_base = Vec::new();
+        let mut paired_cand = Vec::new();
+        for (key, brow) in &base_map {
+            if let Some(crow) = cand_map.get(key) {
+                paired_base.push(*brow);
+                paired_cand.push(*crow);
+            }
+        }
+        let mut acc = PairAcc::default();
+        for (b, c) in paired_base.iter().zip(&paired_cand) {
+            acc.record(b, c);
+        }
+        let (geomean_work_ratio, geomean_iter_ratio) = acc.ratios();
+        let (top_regressions, top_improvements) = acc.top_deltas();
+        Diff {
+            paired: paired_base.len(),
+            base_total: self.rows().len(),
+            cand_total: candidate.rows().len(),
+            all_cand_wrong: candidate.wrong_count(),
+            base_counts: Counts::tally(paired_base),
+            cand_counts: Counts::tally(paired_cand),
+            common_proven: acc.common_count,
+            common_base_work: acc.base_work,
+            common_cand_work: acc.cand_work,
+            common_base_iters: acc.base_iters,
+            common_cand_iters: acc.cand_iters,
+            geomean_work_ratio,
+            geomean_iter_ratio,
+            flips: acc.flips,
+            transitions: acc.transitions,
+            top_regressions,
+            top_improvements,
+            paired_verdicts: acc.paired_verdicts,
+        }
+    }
 }
 
-/// Executes `milp-bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib|--gate-panel|--gate-low-budget|--gate-dev]`.
-pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
-    if args.max_inc_drop.is_some() && !args.gate_miplib && !args.gate_panel && !args.gate_dev {
-        return Err(crate::BenchError::InvalidArg(
-            "--max-inc-drop requires --gate-miplib, --gate-panel, or --gate-dev".to_owned(),
-        ));
+impl fmt::Display for Diff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "paired: {} instances (base={}, cand={})",
+            self.paired, self.base_total, self.cand_total
+        )?;
+        for (label, c) in [("base", self.base_counts), ("cand", self.cand_counts)] {
+            writeln!(
+                f,
+                "{label}: exact={} proven={} inc={} bnd={} unsolved={} unrep={} refused={} wrong={}",
+                c.exact, c.proven, c.inc, c.bnd, c.unsolved, c.unrepresentable, c.refused, c.wrong
+            )?;
+        }
+        write!(
+            f,
+            "common_proven: n={} work={} -> {} (geomean_ratio={:.4}x) iters={} -> {} \
+             (geomean_ratio={:.4}x)",
+            self.common_proven,
+            self.common_base_work,
+            self.common_cand_work,
+            self.geomean_work_ratio,
+            self.common_base_iters,
+            self.common_cand_iters,
+            self.geomean_iter_ratio
+        )?;
+        if !self.flips.is_empty() {
+            writeln!(f, "\nflips:")?;
+            for flip in &self.flips {
+                writeln!(f, "  {flip}")?;
+            }
+        }
+        for (title, items) in [
+            ("transitions", &self.transitions),
+            ("top_regressions", &self.top_regressions),
+            ("top_improvements", &self.top_improvements),
+        ] {
+            if !items.is_empty() {
+                writeln!(f, "\n{title}:")?;
+                for item in items {
+                    writeln!(f, "  {item}")?;
+                }
+            }
+        }
+        Ok(())
     }
-    if args.raw_work_limit == Some(0) {
-        return Err(crate::BenchError::InvalidArg(
-            "--raw-work-limit must be at least 1".to_owned(),
-        ));
-    }
-    let explicit_budget = if let Some(raw) = args.raw_work_limit {
-        Some(raw)
-    } else {
-        args.budget.map(|b| crate::work_unit_budget(b.max(1)))
-    };
-
-    let base_rows = read_tsv(&args.base)?;
-    let cand_rows = read_tsv(&args.cand)?;
-    let gate = if args.gate_netlib {
-        Gate::Netlib
-    } else if args.gate_miplib {
-        match args.max_inc_drop {
-            Some(n) if n > 0 => Gate::MiplibWithIncDrop { max_inc_drop: n },
-            _ => Gate::Miplib,
-        }
-    } else if args.gate_panel {
-        Gate::Panel {
-            max_inc_drop: args.max_inc_drop.unwrap_or(1),
-        }
-    } else if args.gate_low_budget {
-        Gate::LowBudget
-    } else if args.gate_dev {
-        Gate::Dev {
-            max_inc_drop: args.max_inc_drop,
-        }
-    } else {
-        Gate::None
-    };
-    let summary = evaluate_diff_with_budget(&base_rows, &cand_rows, gate, explicit_budget)?;
-
-    report::print_diff_summary(&summary, base_rows.len(), cand_rows.len());
-
-    if !summary.findings.gate_failures.is_empty() {
-        for reason in &summary.findings.gate_failures {
-            eprintln!("REGRESSION: {reason}");
-        }
-        return Ok(ExitCode::FAILURE);
-    }
-
-    Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn compute_relative_gap_str(obj_str: &str, bnd_str: &str) -> Option<f64> {
-    eval::compute_relative_gap_str(obj_str, bnd_str)
+#[derive(Default)]
+struct PairAcc {
+    common_count: usize,
+    base_work: u64,
+    cand_work: u64,
+    base_iters: u64,
+    cand_iters: u64,
+    work_log_sum: f64,
+    iter_log_sum: f64,
+    flips: Vec<Flip>,
+    transitions: Vec<String>,
+    work_deltas: Vec<(i128, String)>,
+    paired_verdicts: Vec<(String, Verdict, Verdict)>,
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::diff;
-
-    fn make_row(
-        name: &str,
-        status: &str,
-        verdict: &str,
-        obj: &str,
-        bnd: &str,
-        published: &str,
-        gap_integral: Option<f64>,
-    ) -> crate::BenchRow {
-        crate::BenchRow {
-            id: crate::BenchIdentity {
-                suite: "miplib".to_owned(),
-                instance: name.to_owned(),
-                group: "mixed".to_owned(),
-                rows: 50,
-                cols: 100,
-                nnz: None,
-                max_col_nnz: None,
-            },
-            outcome: crate::BenchOutcome {
-                status: status.to_owned(),
-                verdict: verdict.to_owned(),
-                objective: obj.to_owned(),
-                bound: bnd.to_owned(),
-                published: published.to_owned(),
-                check: if obj == "-" { "none" } else { "met" }.to_owned(),
-                detail: "-".to_owned(),
-            },
-            stats: crate::BenchStats {
-                work: 10_000,
-                nodes: 1,
-                pivots: 100,
-                wall_ms: 50,
-            },
-            anytime: crate::BenchAnytime {
-                levels_done: usize::from(matches!(status, "optimal" | "infeasible" | "unbounded")),
-                has_incumbent: obj != "-",
-                root_heur_pct: Some(5.0),
-                root_lp_pct: Some(20.0),
-                rel_gap: None,
-                incumbent_trail: crate::BenchIncumbentTrail::default(),
-                gap_integral,
-                primal_integral: None,
-                tree_progress_final: None,
-                tree_estimate_error: None,
-            },
-            phases: None,
+impl PairAcc {
+    fn record(&mut self, b: &Row, c: &Row) {
+        let name = format!("{}/{}", b.id.suite, b.id.instance);
+        self.paired_verdicts
+            .push((name.clone(), b.outcome.verdict, c.outcome.verdict));
+        if b.outcome.verdict != c.outcome.verdict {
+            self.transitions.push(format!(
+                "{name}: {} -> {}",
+                b.outcome.verdict, c.outcome.verdict
+            ));
+        }
+        if let Some(flip) = Self::detect_flip(&name, b, c) {
+            self.flips.push(flip);
+        }
+        if b.is_proven() && c.is_proven() {
+            self.common_count += 1;
+            self.base_work = self.base_work.saturating_add(b.stats.work);
+            self.cand_work = self.cand_work.saturating_add(c.stats.work);
+            self.base_iters = self.base_iters.saturating_add(b.stats.iters);
+            self.cand_iters = self.cand_iters.saturating_add(c.stats.iters);
+            let bw = u64_to_f64(b.stats.work) + 1_000.0;
+            let cw = u64_to_f64(c.stats.work) + 1_000.0;
+            self.work_log_sum += (cw / bw).ln();
+            let bi = u64_to_f64(b.stats.iters) + 10.0;
+            let ci = u64_to_f64(c.stats.iters) + 10.0;
+            self.iter_log_sum += (ci / bi).ln();
+            let delta = i128::from(c.stats.work) - i128::from(b.stats.work);
+            if delta != 0 {
+                self.work_deltas.push((
+                    delta,
+                    format!(
+                        "{name}: work {} -> {} (delta={delta:+})",
+                        b.stats.work, c.stats.work
+                    ),
+                ));
+            }
         }
     }
 
-    #[test]
-    fn published_dual_gap_computes_means_and_shifted_geomean_for_opt_rows() {
-        let base = vec![
-            // opt:100, base bnd=80 => 20/100 = 0.20; cand bnd=90 => 10/100 = 0.10 (NO_INC!)
-            make_row("no_inc_opt", "unknown", "open", "-", "80", "opt:100", None),
-            // opt:0, denom=max(1,0)=1; base bnd=-0.4 => 0.40; cand bnd=-0.1 => 0.10
-            make_row("zero_opt", "feasible", "open", "1", "-0.4", "opt:0", None),
-            // best:100 must be excluded from published_dual_gap
-            make_row("best_only", "unknown", "open", "-", "50", "best:100", None),
-            // inf must be excluded
-            make_row("inf_row", "unknown", "open", "-", "0", "inf", None),
-        ];
-        let cand = vec![
-            make_row("no_inc_opt", "unknown", "open", "-", "90", "opt:100", None),
-            make_row("zero_opt", "feasible", "open", "1", "-0.1", "opt:0", None),
-            make_row("best_only", "unknown", "open", "-", "95", "best:100", None),
-            make_row("inf_row", "unknown", "open", "-", "0", "inf", None),
-        ];
-
-        let summary = diff::evaluate_diff(&base, &cand, diff::Gate::None).unwrap();
-        let dg = summary.published_dual_gap;
-        assert_eq!(dg.common, 2);
-        assert!((dg.mean_base_gap - 0.30).abs() < 1e-12);
-        assert!((dg.mean_cand_gap - 0.10).abs() < 1e-12);
-        let expected_geo = (((0.10_f64 + 0.01) / (0.20 + 0.01)).ln()
-            + ((0.10_f64 + 0.01) / (0.40 + 0.01)).ln())
-            / 2.0;
-        assert!((dg.geomean_ratio - expected_geo.exp()).abs() < 1e-12);
+    fn ratios(&self) -> (f64, f64) {
+        if self.common_count == 0 {
+            return (1.0, 1.0);
+        }
+        let n = u64_to_f64(usize_to_u64(self.common_count));
+        ((self.work_log_sum / n).exp(), (self.iter_log_sum / n).exp())
     }
 
-    #[test]
-    fn dev_gate_enforces_hard_invariants_and_statistical_compensation() {
-        let base = vec![
-            make_row(
-                "a#p0",
-                "optimal",
-                "pass",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-            make_row(
-                "a#p1",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-            make_row(
-                "b#p0",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-            make_row(
-                "b#p1",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-        ];
+    fn top_deltas(&self) -> (Vec<String>, Vec<String>) {
+        let mut regs: Vec<_> = self.work_deltas.iter().filter(|(d, _)| *d > 0).collect();
+        regs.sort_unstable_by_key(|(d, _)| std::cmp::Reverse(*d));
+        let top_reg = regs.into_iter().take(5).map(|(_, s)| s.clone()).collect();
 
-        // 1. Multi-perm proven drop of 1 passes when gap_integral <= 0.99 AND geomean_gap_ratio <= 0.99.
-        let cand_proven_comp = vec![
-            make_row(
-                "a#p0",
-                "feasible",
-                "open",
-                "101",
-                "99",
-                "opt:100",
-                Some(0.06),
-            ),
-            make_row(
-                "a#p1",
-                "feasible",
-                "open",
-                "105",
-                "95",
-                "opt:100",
-                Some(0.20),
-            ),
-            make_row(
-                "b#p0",
-                "feasible",
-                "open",
-                "105",
-                "95",
-                "opt:100",
-                Some(0.20),
-            ),
-            make_row(
-                "b#p1",
-                "feasible",
-                "open",
-                "105",
-                "95",
-                "opt:100",
-                Some(0.20),
-            ),
-        ];
-        let r1 = diff::evaluate_diff(
-            &base,
-            &cand_proven_comp,
-            diff::Gate::Dev { max_inc_drop: None },
-        )
-        .unwrap();
-        assert!(
-            r1.findings.gate_failures.is_empty(),
-            "{:?}",
-            r1.findings.gate_failures
-        );
+        let mut imps: Vec<_> = self.work_deltas.iter().filter(|(d, _)| *d < 0).collect();
+        imps.sort_unstable_by_key(|(d, _)| *d);
+        let top_imp = imps.into_iter().take(5).map(|(_, s)| s.clone()).collect();
+        (top_reg, top_imp)
+    }
 
-        // 2. Single-perm proven drop of 1 MUST FAIL even with improved gaps.
-        let base_single = vec![
-            make_row("a", "optimal", "pass", "100", "100", "opt:100", Some(0.05)),
-            make_row("b", "feasible", "open", "120", "80", "opt:100", Some(0.40)),
-        ];
-        let cand_single = vec![
-            make_row("a", "feasible", "open", "101", "99", "opt:100", Some(0.06)),
-            make_row("b", "feasible", "open", "105", "95", "opt:100", Some(0.15)),
-        ];
-        let r2 = diff::evaluate_diff(
-            &base_single,
-            &cand_single,
-            diff::Gate::Dev { max_inc_drop: None },
-        )
-        .unwrap();
-        assert!(!r2.findings.gate_failures.is_empty());
+    fn detect_flip(instance: &str, b: &Row, c: &Row) -> Option<Flip> {
+        if b.outcome.status.is_terminal()
+            && c.outcome.status.is_terminal()
+            && b.outcome.status != c.outcome.status
+        {
+            return Some(Flip::Status {
+                instance: instance.to_owned(),
+                base: b.outcome.status,
+                cand: c.outcome.status,
+            });
+        }
+        if b.outcome.status == Status::Optimal
+            && c.outcome.status == Status::Optimal
+            && !Self::objectives_equal(&b.outcome.objective, &c.outcome.objective)
+        {
+            return Some(Flip::Objective {
+                instance: instance.to_owned(),
+                base: b.outcome.objective.clone(),
+                cand: c.outcome.objective.clone(),
+            });
+        }
+        None
+    }
 
-        // 3. Incumbent drop of 1 compensated by published_dual_gap < 0.98 passes.
-        let cand_inc_dual_gap = vec![
-            make_row(
-                "a#p0",
-                "optimal",
-                "pass",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-            make_row("a#p1", "unknown", "open", "-", "95", "opt:100", Some(0.90)),
-            make_row(
-                "b#p0",
-                "feasible",
-                "open",
-                "120",
-                "90",
-                "opt:100",
-                Some(0.40),
-            ),
-            make_row(
-                "b#p1",
-                "feasible",
-                "open",
-                "120",
-                "90",
-                "opt:100",
-                Some(0.40),
-            ),
-        ];
-        let r3 = diff::evaluate_diff(
-            &base,
-            &cand_inc_dual_gap,
-            diff::Gate::Dev { max_inc_drop: None },
+    fn objectives_equal(left: &str, right: &str) -> bool {
+        if left == right {
+            return true;
+        }
+        matches!(
+            (left.parse::<Decimal>(), right.parse::<Decimal>()),
+            (Ok(a), Ok(b)) if a == b
         )
-        .unwrap();
-        assert!(r3.published_dual_gap.geomean_ratio < 0.98);
-        assert!(
-            r3.findings.gate_failures.is_empty(),
-            "{:?}",
-            r3.findings.gate_failures
-        );
-
-        // 4. Uncompensated incumbent drop of 1 fails.
-        let cand_inc_uncomp = vec![
-            make_row(
-                "a#p0",
-                "optimal",
-                "pass",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-            make_row("a#p1", "unknown", "open", "-", "80", "opt:100", Some(0.90)),
-            make_row(
-                "b#p0",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-            make_row(
-                "b#p1",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-        ];
-        let r4 = diff::evaluate_diff(
-            &base,
-            &cand_inc_uncomp,
-            diff::Gate::Dev { max_inc_drop: None },
-        )
-        .unwrap();
-        assert!(!r4.findings.gate_failures.is_empty());
-
-        // 5. Incumbent drop exceeding allowed_inc_drop fails even if compensated.
-        let cand_inc_drop2 = vec![
-            make_row(
-                "a#p0",
-                "optimal",
-                "pass",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-            make_row("a#p1", "unknown", "open", "-", "98", "opt:100", Some(0.30)),
-            make_row("b#p0", "unknown", "open", "-", "98", "opt:100", Some(0.30)),
-            make_row(
-                "b#p1",
-                "optimal",
-                "pass",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-        ];
-        let r5 = diff::evaluate_diff(
-            &base,
-            &cand_inc_drop2,
-            diff::Gate::Dev { max_inc_drop: None },
-        )
-        .unwrap();
-        assert!(!r5.findings.gate_failures.is_empty());
-        let r5_override = diff::evaluate_diff(
-            &base,
-            &cand_inc_drop2,
-            diff::Gate::Dev {
-                max_inc_drop: Some(2),
-            },
-        )
-        .unwrap();
-        assert!(
-            r5_override.findings.gate_failures.is_empty(),
-            "{:?}",
-            r5_override.findings.gate_failures
-        );
-
-        // 6. Both gap_integral > 1.015 AND geomean_gap_ratio > 1.015 fails; only one passes.
-        let cand_both_regress = vec![
-            make_row(
-                "a#p0",
-                "optimal",
-                "pass",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-            make_row(
-                "a#p1",
-                "feasible",
-                "open",
-                "130",
-                "70",
-                "opt:100",
-                Some(0.55),
-            ),
-            make_row(
-                "b#p0",
-                "feasible",
-                "open",
-                "130",
-                "70",
-                "opt:100",
-                Some(0.55),
-            ),
-            make_row(
-                "b#p1",
-                "feasible",
-                "open",
-                "130",
-                "70",
-                "opt:100",
-                Some(0.55),
-            ),
-        ];
-        let r6 = diff::evaluate_diff(
-            &base,
-            &cand_both_regress,
-            diff::Gate::Dev { max_inc_drop: None },
-        )
-        .unwrap();
-        assert!(!r6.findings.gate_failures.is_empty());
-
-        let cand_one_regress = vec![
-            make_row(
-                "a#p0",
-                "optimal",
-                "pass",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-            make_row(
-                "a#p1",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.45),
-            ),
-            make_row(
-                "b#p0",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.45),
-            ),
-            make_row(
-                "b#p1",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.45),
-            ),
-        ];
-        let r7 = diff::evaluate_diff(
-            &base,
-            &cand_one_regress,
-            diff::Gate::Dev { max_inc_drop: None },
-        )
-        .unwrap();
-        assert!(
-            r7.findings.gate_failures.is_empty(),
-            "{:?}",
-            r7.findings.gate_failures
-        );
-
-        // 7. Hard fail on wrong > 0 and bnd drop.
-        let cand_wrong = vec![
-            make_row(
-                "a#p0",
-                "optimal",
-                "wrong",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-            make_row(
-                "a#p1",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-            make_row(
-                "b#p0",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-            make_row(
-                "b#p1",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-        ];
-        assert!(
-            !diff::evaluate_diff(&base, &cand_wrong, diff::Gate::Dev { max_inc_drop: None })
-                .unwrap()
-                .findings
-                .gate_failures
-                .is_empty()
-        );
-        let cand_bnd_drop = vec![
-            make_row(
-                "a#p0",
-                "optimal",
-                "pass",
-                "100",
-                "100",
-                "opt:100",
-                Some(0.05),
-            ),
-            make_row(
-                "a#p1",
-                "feasible",
-                "open",
-                "120",
-                "-",
-                "opt:100",
-                Some(0.40),
-            ),
-            make_row(
-                "b#p0",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-            make_row(
-                "b#p1",
-                "feasible",
-                "open",
-                "120",
-                "80",
-                "opt:100",
-                Some(0.40),
-            ),
-        ];
-        assert!(
-            !diff::evaluate_diff(
-                &base,
-                &cand_bnd_drop,
-                diff::Gate::Dev { max_inc_drop: None },
-            )
-            .unwrap()
-            .findings
-            .gate_failures
-            .is_empty()
-        );
     }
 }

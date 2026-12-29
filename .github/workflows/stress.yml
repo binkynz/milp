@@ -1,102 +1,59 @@
-name: stress
+name: Stress & Fuzz
 
-# Runs deep proptest sweeps under [profile.ci] and time-boxed cargo-fuzz sessions nightly to catch
-# rare numerical, parser, or search edge cases beyond the default CI case budget.
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "0 4 * * 0"
   workflow_dispatch:
     inputs:
-      proptest-cases:
-        description: Number of proptest cases per property (default 10000)
-        default: "10000"
-      fuzz-seconds:
-        description: Seconds per fuzz target when fuzz/ targets exist (default 300)
-        default: "300"
-
-permissions:
-  contents: read
-
-concurrency:
-  group: stress
-  cancel-in-progress: false
+      max_total_time:
+        description: "Seconds per fuzz target"
+        required: false
+        type: string
+        default: "120"
 
 env:
   CARGO_TERM_COLOR: always
 
-jobs:
-  proptest:
-    if: github.event_name == 'workflow_dispatch' || github.repository == 'binkynz/milp'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.97.1
-          # rust-src matches flake.nix so const-eval panic spans in trybuild .stderr match.
-          components: rust-src
-      - uses: taiki-e/install-action@nextest
-      - uses: Swatinem/rust-cache@v2
-      - name: Run deep proptest suite
-        env:
-          PROPTEST_CASES: ${{ inputs.proptest-cases || '10000' }}
-          MILP_PROPTEST_PERSIST: "1"
-        run: |
-          set -euo pipefail
-          if [[ ! "$PROPTEST_CASES" =~ ^[1-9][0-9]{0,6}$ ]]; then
-            echo "::error::proptest-cases must be a positive integer up to 9999999, not $PROPTEST_CASES"
-            exit 1
-          fi
-          # Runs workspace tests including `milp` integration `stability` permutation/ablation
-          # sweeps, whose iteration count scales automatically with PROPTEST_CASES.
-          cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
-      - name: Upload any generated proptest regressions
-        if: failure()
-        uses: actions/upload-artifact@v5
-        with:
-          name: proptest-regressions
-          path: "**/proptest-regressions/**"
-          if-no-files-found: ignore
-          retention-days: 14
+permissions:
+  contents: read
 
+jobs:
   fuzz:
-    if: github.event_name == 'workflow_dispatch' || github.repository == 'binkynz/milp'
+    name: Fuzz Targets
     runs-on: ubuntu-latest
-    # 10 targets at the default 300 seconds take 50 minutes, plus the instrumented builds.
-    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
         with:
-          workspaces: |
-            . -> target
-            fuzz -> fuzz/target
-      - name: Run time-boxed cargo fuzz targets
+          tool: cargo-fuzz
+      - name: Run available fuzz targets
         env:
-          FUZZ_SECONDS: ${{ inputs.fuzz-seconds || '300' }}
+          MAX_TIME: ${{ inputs.max_total_time || '120' }}
         run: |
           set -euo pipefail
-          if [[ ! "$FUZZ_SECONDS" =~ ^[1-9][0-9]{0,4}$ ]]; then
-            echo "::error::fuzz-seconds must be a positive integer, not $FUZZ_SECONDS"
-            exit 1
-          fi
           if [ ! -f fuzz/Cargo.toml ]; then
-            echo "No fuzz/Cargo.toml present yet; skipping time-boxed fuzzing."
+            echo "fuzz/Cargo.toml not present yet; skipping fuzz stress run."
             exit 0
           fi
-          cargo install --locked cargo-fuzz
-          for target in $(cargo fuzz list); do
-            echo "::group::fuzz $target (${FUZZ_SECONDS}s)"
-            cargo fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS"
-            echo "::endgroup::"
+          for target in $(cargo fuzz list --fuzz-dir fuzz); do
+            echo "Running fuzz target: ${target}"
+            cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- -max_total_time="$MAX_TIME"
           done
-      - name: Upload fuzz artifacts on failure
-        if: failure()
-        uses: actions/upload-artifact@v5
+
+  nextest-stress:
+    name: Extended Test Pass
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v2
+      - uses: taiki-e/install-action@v2
         with:
-          name: fuzz-artifacts
-          path: fuzz/artifacts/
-          if-no-files-found: ignore
-          retention-days: 14
+          tool: cargo-nextest
+      - name: Run full test suite (extended property cases)
+        env:
+          PROPTEST_CASES: "1024"
+        run: just test

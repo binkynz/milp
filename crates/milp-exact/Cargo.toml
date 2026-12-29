@@ -5,35 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-description = "Exact fixed-width integer, rational, decimal, and Dixon p-adic linear system arithmetic for milp"
-include = ["src/**", "examples/**"]
-keywords = ["exact-arithmetic", "dixon", "linear-programming", "milp", "rational"]
-categories = ["algorithms", "mathematics"]
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
+readme = "../../README.md"
+description = "Exact fixed-width, optional arbitrary-precision, and rational linear-algebra arithmetic for certified LP and MILP solving"
+keywords = ["exact-arithmetic", "rational", "linear-algebra", "milp", "optimization"]
+categories = ["mathematics", "algorithms", "science"]
 
 [features]
 default = []
-bigint = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
+bigint = ["dep:num-bigint", "dep:num-integer"]
 
 [dependencies]
 num-bigint = { workspace = true, optional = true }
-num-rational = { workspace = true, optional = true }
-num-traits = { workspace = true, optional = true }
+num-integer = { workspace = true, optional = true }
 
 [dev-dependencies]
-num-bigint.workspace = true
-num-rational.workspace = true
-num-traits.workspace = true
-proptest.workspace = true
+num-rational = { workspace = true }
+proptest = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
-
-[[example]]
-name = "exact_linear"
-path = "examples/exact_linear.rs"
-required-features = ["bigint"]

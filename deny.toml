@@ -1,23 +1,40 @@
-# cargo deny check: licenses, advisories, bans, sources.
-
-[licenses]
-unused-allowed-license = "allow"
-allow = [
-  "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
-  "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0", "CDLA-Permissive-2.0",
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "wasm32-unknown-unknown",
 ]
+all-features = false
 
 [advisories]
+version = 2
 yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
 deny = [
-  { crate = "rayon" },
-  { crate = "tokio" },
+  { crate = "rayon", reason = "Parallelism uses the deterministic in-house worker pool." },
+  { crate = "tokio", reason = "Async runtimes are disallowed; execution is synchronous and wasm32-ready." },
 ]
 
 [sources]
-# Published crates only: crates.io rejects git dependencies.
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

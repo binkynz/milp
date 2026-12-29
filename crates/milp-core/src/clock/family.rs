@@ -1,8 +1,9 @@
-//! Counter families, fixed-point sub-tick pricing weights, base operation constants, and
-//! unweighted statistics.
+//! Counter families, exact pricing weights, base operation constants, and unweighted stats.
 
-/// The 12 deterministic work-accounting families tracked by [`crate::clock::DetClock`] and
-/// [`crate::clock::GlobalClock`].
+use super::{Ops, Work};
+
+/// The 12 deterministic work-accounting families tracked by [`super::ClockStack`] and
+/// [`super::GlobalClock`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CounterFamily {
@@ -12,7 +13,7 @@ pub enum CounterFamily {
     Factorisation,
     /// Basis LU updates.
     Update,
-    /// Branch-and-bound node visits, trail/copy/queue operations, fixing, narrowing, acceptance.
+    /// Branch-and-bound node visits, trail/copy/queue operations, fixing, and acceptance.
     Node,
     /// Linear row and column scans.
     Scan,
@@ -53,6 +54,7 @@ impl CounterFamily {
     ];
 
     /// Returns the dense zero-based array index (`0..CounterFamily::COUNT`).
+    #[must_use]
     pub const fn index(self) -> usize {
         match self {
             CounterFamily::Engine => 0,
@@ -71,6 +73,7 @@ impl CounterFamily {
     }
 
     /// Resolves a dense array index back into a [`CounterFamily`], or `None` if out of range.
+    #[must_use]
     pub const fn from_index(index: usize) -> Option<CounterFamily> {
         match index {
             0 => Some(CounterFamily::Engine),
@@ -90,7 +93,8 @@ impl CounterFamily {
     }
 
     /// Returns the stable lowercase label for this counter family.
-    pub const fn name(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             CounterFamily::Engine => "engine",
             CounterFamily::Factorisation => "factorisation",
@@ -108,50 +112,27 @@ impl CounterFamily {
     }
 }
 
-/// Fixed-point sub-tick pricing weights (sub-ticks per operation, where `2^20 = 1_048_576`
-/// sub-ticks equal one unit work tick) across all 12 [`CounterFamily`] buckets.
+/// Pricing weights (raw [`Work`] per [`Ops`]) across all 12 [`CounterFamily`] buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FamilyWeights {
-    sub_ticks_per_op: [u32; CounterFamily::COUNT],
+    rates: [u32; CounterFamily::COUNT],
 }
 
 impl FamilyWeights {
-    /// Fixed sub-tick scale (`1_048_576 = 2^20` sub-ticks per unit work tick).
-    pub const SUB_TICKS_PER_TICK: u64 = 1_u64 << 20;
-
-    /// Constructs weights from dense sub-ticks-per-operation rates in [`CounterFamily::ALL`]
-    /// order.
-    pub const fn new(sub_ticks_per_op: [u32; CounterFamily::COUNT]) -> FamilyWeights {
-        FamilyWeights { sub_ticks_per_op }
+    /// Constructs weights from dense rates in [`CounterFamily::ALL`] order.
+    #[must_use]
+    pub const fn new(rates: [u32; CounterFamily::COUNT]) -> FamilyWeights {
+        FamilyWeights { rates }
     }
 
-    /// Uniform weights where `1,024` operations equal one work tick (`1,024` sub-ticks per op).
-    pub const fn uniform() -> FamilyWeights {
-        FamilyWeights {
-            sub_ticks_per_op: [1_024; CounterFamily::COUNT],
-        }
+    /// Returns all 12 rates in canonical order.
+    #[must_use]
+    pub const fn rates(&self) -> &[u32; CounterFamily::COUNT] {
+        &self.rates
     }
 
-    /// Unit sub-tick weights where each operation records exactly `1` sub-tick.
-    pub const fn unit_sub_ticks() -> FamilyWeights {
-        FamilyWeights {
-            sub_ticks_per_op: [1; CounterFamily::COUNT],
-        }
-    }
-
-    /// Unit work-tick weights where each operation records `1 << 20` sub-ticks (`1` whole tick).
-    pub const fn unit_ticks() -> FamilyWeights {
-        FamilyWeights {
-            sub_ticks_per_op: [1_u32 << 20; CounterFamily::COUNT],
-        }
-    }
-
-    /// Returns all sub-ticks-per-operation weights in [`CounterFamily::ALL`] order.
-    pub const fn sub_ticks_per_op(self) -> [u32; CounterFamily::COUNT] {
-        self.sub_ticks_per_op
-    }
-
-    /// Returns the sub-tick rate per operation for `family`.
+    /// Returns the per-operation pricing rate for `family`.
+    #[must_use]
     pub const fn rate(self, family: CounterFamily) -> u32 {
         let [
             engine,
@@ -166,7 +147,7 @@ impl FamilyWeights {
             polish,
             correction_384,
             correction_wide,
-        ] = self.sub_ticks_per_op;
+        ] = self.rates;
 
         match family {
             CounterFamily::Engine => engine,
@@ -184,8 +165,9 @@ impl FamilyWeights {
         }
     }
 
-    /// Returns a copy with `family` updated to `rate` sub-ticks per operation.
-    pub const fn with(self, family: CounterFamily, rate: u32) -> FamilyWeights {
+    /// Returns a copy of `self` with `family`'s rate replaced by `rate`.
+    #[must_use]
+    pub const fn with_rate(self, family: CounterFamily, rate: u32) -> FamilyWeights {
         let [
             mut engine,
             mut factorisation,
@@ -199,7 +181,7 @@ impl FamilyWeights {
             mut polish,
             mut correction_384,
             mut correction_wide,
-        ] = self.sub_ticks_per_op;
+        ] = self.rates;
 
         match family {
             CounterFamily::Engine => engine = rate,
@@ -217,7 +199,7 @@ impl FamilyWeights {
         }
 
         FamilyWeights {
-            sub_ticks_per_op: [
+            rates: [
                 engine,
                 factorisation,
                 update,
@@ -234,20 +216,23 @@ impl FamilyWeights {
         }
     }
 
-    /// Computes saturating sub-ticks for `count` operations in `family`.
-    pub const fn charge_for(self, family: CounterFamily, count: u64) -> u64 {
-        count.saturating_mul(self.rate(family) as u64)
+    /// Prices `ops` operations in `family` into saturating [`Work`].
+    #[must_use]
+    pub const fn price(self, family: CounterFamily, ops: Ops) -> Work {
+        Work::new(
+            ops.get()
+                .saturating_mul(crate::util::u32_to_u64(self.rate(family))),
+        )
     }
 
-    /// Prices unweighted family totals into deterministic sub-ticks using saturating multiplication
-    /// and addition.
-    pub fn price(self, counts: &[u64; CounterFamily::COUNT]) -> u64 {
+    /// Prices a full [`UnweightedStats`] snapshot into saturating [`Work`].
+    #[must_use]
+    pub fn price_stats(self, stats: &UnweightedStats) -> Work {
         let mut total = 0_u128;
-        for (count, rate) in counts.iter().zip(self.sub_ticks_per_op.iter()) {
-            total = total.saturating_add(u128::from(*count) * u128::from(*rate));
+        for (ops, rate) in stats.counts.iter().zip(self.rates.iter()) {
+            total = total.saturating_add(u128::from(ops.get()) * u128::from(*rate));
         }
-
-        u64::try_from(total).unwrap_or(u64::MAX)
+        Work::new(crate::util::saturating_u64(total))
     }
 }
 
@@ -257,39 +242,40 @@ impl Default for FamilyWeights {
     }
 }
 
-/// Base deterministic operation count recorded in [`CounterFamily::Node`] per visited
-/// branch-and-bound node.
-///
-/// Captures per-node dispatch, trail/bound-delta replay, and bookkeeping overhead, priced by
-/// [`FamilyWeights::default`] alongside path-depth and child-spawn operation counts.
-pub const NODE_BASE_OPS: u64 = 566;
+/// Base operation count charged in [`CounterFamily::Node`] per visited search node.
+pub const NODE_BASE_OPS: Ops = Ops::new(566);
 
-/// Deterministic operation cost recorded in [`CounterFamily::Engine`] per dual simplex pivot.
-///
-/// Priced alongside touched row, column, objective, and bound entries so simplex pivot cost
-/// stays aligned across direct LP, node relaxation, and continuous-completion solves.
-pub const SIMPLEX_PIVOT_OPS: u64 = 5_696;
+/// Operation count charged in [`CounterFamily::Engine`] per dual simplex pivot.
+pub const SIMPLEX_PIVOT_OPS: Ops = Ops::new(5_696);
 
-/// Unweighted deterministic operation counts across all 12 [`CounterFamily`] buckets.
+/// Unweighted operation counts across all 12 [`CounterFamily`] buckets.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UnweightedStats {
-    counts: [u64; CounterFamily::COUNT],
+    counts: [Ops; CounterFamily::COUNT],
 }
 
 impl UnweightedStats {
     /// Constructs unweighted statistics from dense counts in [`CounterFamily::ALL`] order.
-    pub const fn new(counts: [u64; CounterFamily::COUNT]) -> UnweightedStats {
+    #[must_use]
+    pub const fn new(counts: [Ops; CounterFamily::COUNT]) -> UnweightedStats {
         UnweightedStats { counts }
     }
 
+    /// Zero counts across all 12 families.
+    pub const ZERO: UnweightedStats = UnweightedStats {
+        counts: [Ops::ZERO; CounterFamily::COUNT],
+    };
+
     /// Returns all 12 dense family counts.
-    pub const fn counts(&self) -> &[u64; CounterFamily::COUNT] {
+    #[must_use]
+    pub const fn counts(&self) -> &[Ops; CounterFamily::COUNT] {
         &self.counts
     }
 
-    /// Returns the count recorded for `family`.
-    pub const fn get(&self, family: CounterFamily) -> u64 {
+    /// Returns the operation count recorded for `family`.
+    #[must_use]
+    pub const fn get(&self, family: CounterFamily) -> Ops {
         let [
             engine,
             factorisation,
@@ -322,14 +308,18 @@ impl UnweightedStats {
     }
 
     /// Returns the saturating sum across all 12 families.
-    pub fn total(&self) -> u64 {
-        self.counts.iter().copied().fold(0_u64, u64::saturating_add)
+    #[must_use]
+    pub fn total(&self) -> Ops {
+        self.counts
+            .iter()
+            .copied()
+            .fold(Ops::ZERO, Ops::saturating_add)
     }
 
-    /// Saturatingly increments `family` by `count`.
-    pub fn record(&mut self, family: CounterFamily, count: u64) {
+    /// Saturatingly increments `family` by `ops`.
+    pub fn record(&mut self, family: CounterFamily, ops: Ops) {
         if let Some(slot) = self.counts.get_mut(family.index()) {
-            *slot = slot.saturating_add(count);
+            *slot = slot.saturating_add(ops);
         }
     }
 
@@ -341,8 +331,9 @@ impl UnweightedStats {
     }
 
     /// Returns the saturating per-family difference `self - earlier`.
+    #[must_use]
     pub fn diff(&self, earlier: &UnweightedStats) -> UnweightedStats {
-        let mut counts = [0_u64; CounterFamily::COUNT];
+        let mut counts = [Ops::ZERO; CounterFamily::COUNT];
         for ((dst, now), prev) in counts
             .iter_mut()
             .zip(self.counts.iter())
@@ -350,7 +341,6 @@ impl UnweightedStats {
         {
             *dst = now.saturating_sub(*prev);
         }
-
         UnweightedStats { counts }
     }
 }

@@ -1,128 +1,103 @@
 # Architecture
 
-`milp` is an exact, deterministic mixed-integer solver in safe Rust. This file maps the crates and
-the rules that hold between them. Algorithms and derivations are documented in each module's
-rustdoc.
+`milp` is a pure safe Rust, deterministic, exact LP and MILP solver designed for verifiable optimization and `wasm32` portability. Every module's `//!` rustdoc serves as its living subsystem specification; this document captures the cross-crate invariants and layering rules, marking implemented vs. planned subsystems explicitly.
 
-## Crates
+## Workspace Layout
+
+Six published crates form a strict acyclic dependency graph:
 
 ```text
-milp-exact            fixed-width integers and rationals; optional bigint, exact linear solves
-  └─ milp-core        Problem IR, DetClock, thread pool, exact checking, proof DAG
-      ├─ milp-format  MPS, solution, and VIPR codecs
-      ├─ milp-simplex i64 LP engine with exact certificates
-      │   └─ milp-lp  exact-rational LP sessions, basis reconstruction, recession cones
-      └─ milp-model   policies, propagation, conflicts, pseudocosts, LP bridge (uses milp-lp)
-          ├─ milp-presolve  reductions, postsolve, replay
-          ├─ milp-cuts      nine cut families, cut pool, scheduling
-          ├─ milp-sym       symmetry detection, orbitopes, orbital fixing
-          ├─ milp-heur      primal heuristics and sub-MIP neighborhoods
-          ├─ milp-cert      proof stitching and VIPR emission (uses milp-format)
-          └─────┬─────
-            milp-search     branch and cut, parallel epochs, lexicographic levels
-                └─ milp     public API
+milp-exact          (exact arithmetic primitives; zero default deps)          [implemented]
+    │
+    ▼
+milp-core           (canonical model IR, indices, Work/BudgetCap, scaling)    [implemented]
+    │
+    ├──────────────────┐
+    ▼                  ▼
+milp-format        milp-lp   (exact-certified LP engine & certs)         [implemented]
+(MPS/.sol/VIPR)        │
+    │                  ▼
+    │                milp         (MILP engine: presolve/cuts/search/api)     [planned skeleton]
+    │                  │
+    └────────┬─────────┘
+             ▼
+          milp-cli                (CLI, auto multi-core)                      [planned skeleton]
 ```
 
-These 13 crates are published together. `milp-cli` (the `milp` binary), `milp-testkit` (test
-oracle and macros), and `bench` are workspace members that are never published. `fuzz` is a separate
-workspace.
+Supporting unpublished crates and standalone sub-projects:
 
-`just check-boundaries` enforces these rules:
+- `bench/` (`milp-bench`) — deterministic benchmark, verification, and regression harness CLI [implemented].
+- `fuzz/` — independent `cargo-fuzz` workspace targeting MPS parsing/scaling and VIPR checking.
+- `tools/dylint/` — 11 general, `dylint.toml`-driven Dylint lints enforcing architectural and invariant rules.
+- `examples/wasm/` — browser/WebAssembly demo targeting `wasm32-unknown-unknown` [skeleton].
 
-- `milp-exact` has no default dependencies. `milp-core` and `milp-simplex` do not pull in big
-  integers by default.
-- `milp-lp` handles only linear problems and never depends on `milp-model`. Indicator and
-  cardinality checks live in `milp-model` and `milp_core::check`.
-- The five leaf crates (`presolve`, `cuts`, `sym`, `heur`, `cert`) never depend on each other or on
-  `milp-search`, including in tests. Shared types move down into `milp-model`. Heuristics solve
-  sub-MIPs through an injected `SubSolveRunner`.
-- `milp-cert` uses only the `vipr` feature of `milp-format`, so certification never links gzip or
-  MPS code.
-- The default features of `milp` exclude file formats, `serde`, and command-line dependencies.
+Boundary rules enforced by `just check-boundaries`:
 
-## Data layers
+- `milp-exact` has zero default dependencies.
+- `milp-core` and default `milp-lp` do not depend on `num-bigint`, `flate2`, `serde`, or `clap`.
+- `milp` default features exclude `milp-format`, `clap`, `tracing`, `num-bigint`, and `flate2`.
+- Published crates never list `milp-bench` as a normal dependency.
 
-A solve moves through four representations:
+## `milp::engine` Downward DAG *(planned — currently module stubs)*
 
-1. **`milp_core::problem::Problem`** is the immutable input. It keeps linear, indicator, and
-   cardinality constraints in their native form.
-2. **`milp_presolve::working::Working`** is the mutable form used only during presolve. It yields a
-   reduced `Problem` and a `Postsolve` that maps solutions back.
-3. **`milp_model::kernel::model::Model`**, with its `Structure` index, is the compiled `i128` form
-   that symmetry, cuts, heuristics, branching, and certification share read-only.
-4. **`milp_model::kernel::propagation`** holds incremental row activities for propagation and local
-   search.
+Inside `milp`, dependencies strictly flow downward (enforced across library crates by Dylint `MODULE_LAYERS`):
 
-## Extension points
+```text
+policy -> lp -> domain -> { presolve, cuts, sym, heur, cert } -> search -> api -> lib.rs
+```
 
-| Trait | Crate | Role |
-|---|---|---|
-| `ExactLpRelaxation` | `milp-lp` | Solve, tighten, add cut rows, mark, and restore an exact LP |
-| `PresolveRule` | `milp-presolve` | One reduction, paced by its measured yield |
-| `CutSeparator`, `CutSink` | `milp-cuts` | One cut family; the sink validates each cut and records its derivation |
-| `PrimalHeuristic` | `milp-heur` | One heuristic, budgeted by `HeurScheduler` |
-| `SolveDriver`, `LevelCoordinator`, `SearchObserver` | `milp-search` | Solve entry point, level transitions, and progress events |
+- `policy` — immutable configuration, tolerances, and feature toggles.
+- `lp` — adapter from model/domain views to `milp-lp`, managing warm starts and exact verification.
+- `domain` — single-owner bound storage, activity tracking, propagation queue, and trail rollback.
+- `{ presolve, cuts, sym, heur, cert }` — independent sibling subsystems without lateral imports.
+- `search` — branch-and-bound coordinator, node selection, branching rules, and deterministic worker execution.
+- `api` — safe, macro-free public builder and result surface re-exported from `lib.rs`.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) explains how to add a component.
+## Cross-Crate `MODULE_LAYERS` Tables
 
-## Configuration
+Dylint `MODULE_LAYERS` reads per-crate layer tables from `dylint.toml`, enforces downward module ordering, and rejects unclassified non-test top-level modules across all configured library crates:
 
-1. **`milp::options::Options`** is public and expresses intent: emphasis, limits, seed, execution,
-   certification, and per-level overrides.
-2. **`milp_model::policy::MipPolicy`** is internal and derived deterministically from `Options`.
-3. **`milp_model::ablation::AblationOverrides`** is for benchmarking. It turns any registered
-   presolve rule, cut family, heuristic, or symmetry method off, or scales its effort, from JSON.
+- `milp_exact` (same-rank allowed): `{integer, wide, vast, dyadic, value, cert_value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)`.
+- `milp_core` (same-rank allowed): `{invariant, units, rng, index}(0) <- {util, kernel}(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)`.
+- `milp_format` (strictly downward, zero lateral codec coupling): `error(0) <- limit(1) <- {mps, sol, vipr}(2)`.
+- `milp` (strictly downward): `policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)`.
+- `milp_lp` (strictly downward 8-tier DAG): `error(0) <- policy(1) <- lp(2) <- {basis, cert, barrier}(3) <- {certify, presolve, simplex}(4) <- crossover(5) <- engine(6) <- {session, oneshot}(7)`.
 
-## Exactness
+## Deterministic Work Accounting
 
-- Floating point chooses pivots, scores, and candidates. Every bound, cut, prune, ray, and solution
-  is then proved in integer or rational arithmetic.
-- Simplex proofs (`milp_simplex::cert`, `milp_simplex::bound::Safe`) have private checked
-  constructors, and each one is bound to the bounds and rows it was proved against.
-- Running out of work, time, or memory is an outcome, not an error. Internal faults are typed errors
-  (`milp_core::invariant::Error`, `milp_simplex::session::InvariantError`) and are never swallowed
-  or flattened to strings.
-- `TrailScope` and `PropagationScope` roll back on drop, so an early return cannot leak bounds.
+Wall-clock time never controls algorithmic decisions, cut limits, or branching. Instead:
 
-## Determinism
+- `Work` — monotonically increasing deterministic cost unit.
+- `WorkMark` — snapshot used to compute delta work across a phase or subproblem.
+- `Ops` — fine-grained operation counter rolled up into `Work`.
+- `BudgetCap` — deterministic per-phase or per-solve work allowance.
+- `StopCap` — cooperative stop condition combining budget exhaustion, iteration limits, and external cancellation.
 
-Work is counted in deterministic `DetClock` units. Raising a work limit extends a run without
-changing its earlier steps, and results do not depend on thread timing.
+## Unified `W = 1..N` Execution
 
-The specs under `specs/` are model-checked by `just tla`:
+- **Library default (`W = 1`):** runs inline on the caller's thread with zero thread spawning.
+- **No external async/parallel runtimes:** `rayon` and `tokio` are banned in `deny.toml`; determinism is guaranteed for every fixed `W`.
 
-| Spec | Invariant |
-|---|---|
-| `ClockStackPrefix` | Decisions depend on committed work, the model, and policy, never on the remaining budget or wall-clock time. |
-| `EpochCoordinator` | Workers read only state committed at the last barrier plus their own changes. Changes merge in worker order. |
-| `PoolExecutionLifecycle` | Workers never re-enter the thread pool. Sub-MIPs run inline, one level deep, with a separate proof. |
-| `ViprTreeStitching` | Proof fragments merge to the same valid tree in any arrival order, even after cuts are evicted. |
-| `LexHoldAndValidity` | Clauses, cuts, and fixings carried between levels are filtered by the same dropped-hold rule. |
+## `wasm32` Portability Boundary
 
-## Checks
+All five library crates (`milp-exact`, `milp-core`, `milp-format`, `milp-lp`, `milp`) compile cleanly for `wasm32-unknown-unknown --no-default-features`:
 
-| Command | Covers |
-|---|---|
-| `just fast` | Hygiene, format, clippy, workspace tests |
-| `just ci` | Adds crate boundaries, single-feature builds, docs, doctests, packaging, examples, and dependency policy |
-| `just tla` | TLC on every spec |
-| `just canary` | A small deterministic benchmark compared with the published baseline |
+- Optional capabilities (`threads`, `fs`, `tracing`, `bigint`) are strictly feature-gated.
+- Long-running loops poll a cooperative `CancelToken` rather than OS signals or background watchdogs.
+- Wall-clock methods (`Instant::now`, `SystemTime::now`) are denied workspace-wide via `clippy.toml`.
 
-A nightly workflow runs 10,000-case property tests and all fuzz targets.
-[bench/README.md](bench/README.md) covers the full benchmark suites.
+## Observability (`tracing`)
 
-## References
+Library crates gate structured `tracing` support behind the opt-in `feature = "tracing"` flag (off by default, WASM-safe). Currently `milp-core` emits diagnostic `tracing::error!` events on invariant/pool failures; coarse lifecycle spans (`milp.*`) will be added alongside the `milp::engine` implementation.
 
-- Achterberg, T. (2007). *Constraint Integer Programming*. PhD thesis, TU Berlin.
-- Achterberg, T., Bixby, R. E., Gu, Z., Rothberg, E., & Weninger, D. (2020). Presolve reductions in
-  mixed integer programming. *INFORMS Journal on Computing*, 32(2), 473–506.
-- Balas, E., Ceria, S., & Cornuéjols, G. (1996). Mixed 0-1 programming by lift-and-project in a
-  branch-and-cut framework. *Management Science*, 42(9), 1229–1246.
-- Eifler, L., & Gleixner, A. (2024). Safe and verified Gomory mixed-integer cuts in a rational MIP
-  framework. *Mathematical Programming*, 204, 1–30.
-- Gu, Z., Nemhauser, G. L., & Savelsbergh, M. W. P. (1999). Lifted flow cover inequalities for
-  mixed 0-1 integer programs. *Mathematical Programming*, 85, 439–467.
-- Marchand, H., & Wolsey, L. A. (2001). Aggregation and mixed integer rounding to solve MIPs.
-  *Operations Research*, 49(3), 363–371.
-- Savelsbergh, M. W. P. (1994). Preprocessing and probing techniques for mixed integer programming
-  problems. *ORSA Journal on Computing*, 6(4), 445–454.
+## Verification Strategy
+
+- **Unit & property tests:** deterministic `nextest` runs under `profile.ci` with debug assertions and overflow checks enabled (`PROPTEST_CASES` 32 fast / 128 ci / 1024 stress).
+- **Differential oracles:** `milp-exact` / `milp-core` exact-model checks plus `milp-lp` multi-scale differential tests across all LP methods and presolve modes.
+- **State-machine model checking:** sequential lifecycle models verified with Stateright (`clock_model`, `hold_validity_model`).
+- **Fuzzing:** standalone `fuzz/` workspace targeting MPS parsing/scaling and VIPR proof checking.
+- **Proof certificates:** exact optimality, Farkas, and unbounded ray certificates in `milp-lp`; unified VIPR 1.0 proof IR and checker in `milp-core` / `milp-format`.
+
+## Specification Convention
+
+Every module's top-level `//!` rustdoc states its invariants, ownership rules, complexity expectations, and failure modes. `just doc` builds with `RUSTDOCFLAGS="-D warnings"` and `--document-private-items`, making internal documentation part of CI.

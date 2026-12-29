@@ -1,0 +1,74 @@
+error: struct `MixedNamed` mixes field visibilities
+  --> $DIR/field_visibility.rs:19:1
+   |
+LL | / struct MixedNamed {
+LL | |     pub alpha: u32,
+LL | |     beta: u32,
+LL | | }
+   | |_^
+   |
+   = help: give every field the same visibility: all `pub`, all `pub(crate)`, all `pub(super)`, or all private
+   = note: `#[deny(mixed_field_visibility)]` on by default
+
+error: struct `MixedCrate` mixes field visibilities
+  --> $DIR/field_visibility.rs:24:1
+   |
+LL | / struct MixedCrate {
+LL | |     pub alpha: u32,
+LL | |     pub(crate) beta: u32,
+LL | | }
+   | |_^
+   |
+   = help: give every field the same visibility: all `pub`, all `pub(crate)`, all `pub(super)`, or all private
+
+error: struct `MixedTuple` mixes field visibilities
+  --> $DIR/field_visibility.rs:29:1
+   |
+LL | struct MixedTuple(pub u32, u32);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: give every field the same visibility: all `pub`, all `pub(crate)`, all `pub(super)`, or all private
+
+error: struct `MixedCratePrivate` mixes field visibilities
+  --> $DIR/field_visibility.rs:43:9
+   |
+LL | /         pub struct MixedCratePrivate {
+LL | |             pub(crate) alpha: u32,
+LL | |             beta: u32,
+LL | |         }
+   | |_________^
+   |
+   = help: give every field the same visibility: all `pub`, all `pub(crate)`, all `pub(super)`, or all private
+
+error: struct `MixedSuperPrivate` mixes field visibilities
+  --> $DIR/field_visibility.rs:48:9
+   |
+LL | /         pub struct MixedSuperPrivate {
+LL | |             pub(super) alpha: u32,
+LL | |             beta: u32,
+LL | |         }
+   | |_________^
+   |
+   = help: give every field the same visibility: all `pub`, all `pub(crate)`, all `pub(super)`, or all private
+
+error: struct `MixedCrateSuper` mixes field visibilities
+  --> $DIR/field_visibility.rs:53:9
+   |
+LL | /         pub struct MixedCrateSuper {
+LL | |             pub(crate) alpha: u32,
+LL | |             pub(super) beta: u32,
+LL | |         }
+   | |_________^
+   |
+   = help: give every field the same visibility: all `pub`, all `pub(crate)`, all `pub(super)`, or all private
+
+error: struct `MixedCratePrivateTuple` mixes field visibilities
+  --> $DIR/field_visibility.rs:58:9
+   |
+LL |         pub struct MixedCratePrivateTuple(pub(crate) u32, u32);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: give every field the same visibility: all `pub`, all `pub(crate)`, all `pub(super)`, or all private
+
+error: aborting due to 7 previous errors
+

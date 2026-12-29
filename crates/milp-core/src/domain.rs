@@ -1,432 +1,493 @@
-//! Pure exact integer domain bounds, row activity ranges, and matrix coefficients.
+//! Unambiguous domain vocabulary shared across modeling, presolve, LP, and search.
 //!
-//! Defines fixed-width exact limits (`BOUND_LIMIT = 2^53` for finite variable bounds and
-//! `COEFFICIENT_LIMIT = 2^46` for matrix and objective coefficients) with checked, `Copy`
-//! value types independent of any LP solver backend.
+//! Defines [`BoundSide`], [`Endpoint<T>`], validated [`Interval<T>`], [`ObjSense`],
+//! [`RelSense`], and [`VarKind`].
+//!
+//! [`Endpoint<T>`] intentionally does not derive `Ord` because [`Endpoint::Unbounded`]
+//! represents `-∞` on a lower side and `+∞` on an upper side. Side-aware comparisons
+//! live on [`Interval<T>`] and [`Endpoint::cmp_lower`] / [`Endpoint::cmp_upper`].
 
+mod coeff;
+
+use std::cmp::Ordering;
 use std::fmt;
 
-use thiserror::Error;
+pub use self::coeff::{Coeff, MinIntError, NonZeroCoeff};
+#[doc(inline)]
+pub use crate::units::Sign;
 
-/// Maximum allowed magnitude (`2^53`) for any finite column bound or steering box endpoint.
-pub const BOUND_LIMIT: i64 = 1_i64 << 53;
+/// Errors returned when constructing or tightening an [`Interval`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum Error {
+    /// Lower bound exceeded upper bound (`lower > upper`).
+    #[error("interval lower bound exceeds upper bound")]
+    InvertedBounds,
+    /// Tightening or intersection produced an empty interval.
+    #[error("interval tightening produced an empty domain")]
+    EmptyIntersection,
+}
 
-/// Maximum allowed magnitude (`2^46`) for any non-zero constraint or objective coefficient.
-pub const COEFFICIENT_LIMIT: i64 = 1_i64 << 46;
-
-/// Which side of a variable box or constraint interval is referenced.
+/// Which side of a variable or constraint interval is referenced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Side {
+pub enum BoundSide {
     /// Lower bound side (`x >= l`).
     Lower,
     /// Upper bound side (`x <= u`).
     Upper,
 }
 
-impl Side {
+impl BoundSide {
     /// Returns the opposite bound side.
-    pub const fn other(self) -> Side {
+    #[must_use]
+    pub const fn other(self) -> BoundSide {
         match self {
-            Side::Lower => Side::Upper,
-            Side::Upper => Side::Lower,
+            BoundSide::Lower => BoundSide::Upper,
+            BoundSide::Upper => BoundSide::Lower,
         }
     }
 
     /// Returns `"lower"` or `"upper"`.
-    pub const fn name(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Side::Lower => "lower",
-            Side::Upper => "upper",
+            BoundSide::Lower => "lower",
+            BoundSide::Upper => "upper",
         }
+    }
+
+    /// Returns the side that bounds a product with a scalar of the given sign on `self`.
+    #[cfg(feature = "bigint")]
+    #[must_use]
+    pub(crate) const fn supporting(self, is_negative: bool) -> BoundSide {
+        if is_negative { self.other() } else { self }
     }
 }
 
-/// Finiteness and integer value of one endpoint of a variable's domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Endpoint {
-    /// Bounded at an exact integer within `[-BOUND_LIMIT, BOUND_LIMIT]`.
-    Finite(i64),
-    /// Unbounded on this side.
-    Free,
+impl fmt::Display for BoundSide {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
-impl Endpoint {
-    /// Constructs a checked finite endpoint, returning [`DomainError::BoundOutOfRange`] if
-    /// `|value| > BOUND_LIMIT`.
-    pub fn finite_checked(value: i64) -> Result<Endpoint, DomainError> {
-        if !Bounds::admits(i128::from(value)) {
-            return Err(DomainError::BoundOutOfRange { value });
-        }
+/// One side of an interval: either a finite bound value or unbounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Endpoint<T> {
+    /// Finite bound value.
+    Finite(T),
+    /// Unbounded (`-∞` as a lower endpoint, `+∞` as an upper endpoint).
+    Unbounded,
+}
 
-        Ok(Endpoint::Finite(value))
+impl<T> Endpoint<T> {
+    /// Returns `true` if this endpoint is [`Endpoint::Finite`].
+    #[must_use]
+    pub const fn is_finite(&self) -> bool {
+        matches!(self, Endpoint::Finite(_))
     }
 
-    /// Returns the finite integer bound, or `None` if [`Endpoint::Free`].
-    pub const fn finite(self) -> Option<i64> {
+    /// Returns `true` if this endpoint is [`Endpoint::Unbounded`].
+    #[must_use]
+    pub const fn is_unbounded(&self) -> bool {
+        matches!(self, Endpoint::Unbounded)
+    }
+
+    /// Extracts the finite value by move, or `None` if unbounded.
+    #[must_use]
+    pub fn finite(self) -> Option<T> {
         match self {
             Endpoint::Finite(value) => Some(value),
-            Endpoint::Free => None,
+            Endpoint::Unbounded => None,
         }
     }
 
-    /// Returns `true` if this endpoint is [`Endpoint::Free`].
-    pub const fn is_free(self) -> bool {
-        matches!(self, Endpoint::Free)
+    /// Borrows the finite value, or `None` if unbounded.
+    #[must_use]
+    pub const fn as_finite(&self) -> Option<&T> {
+        match self {
+            Endpoint::Finite(value) => Some(value),
+            Endpoint::Unbounded => None,
+        }
+    }
+
+    /// Converts `&Endpoint<T>` to `Endpoint<&T>`.
+    #[must_use]
+    pub const fn as_ref(&self) -> Endpoint<&T> {
+        match self {
+            Endpoint::Finite(value) => Endpoint::Finite(value),
+            Endpoint::Unbounded => Endpoint::Unbounded,
+        }
+    }
+
+    /// Applies `f` to the finite value while leaving [`Endpoint::Unbounded`] unchanged.
+    #[must_use]
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Endpoint<U> {
+        match self {
+            Endpoint::Finite(value) => Endpoint::Finite(f(value)),
+            Endpoint::Unbounded => Endpoint::Unbounded,
+        }
+    }
+
+    /// Compares two lower endpoints where [`Endpoint::Unbounded`] represents `-∞`.
+    #[must_use]
+    pub fn cmp_lower(&self, other: &Endpoint<T>) -> Ordering
+    where
+        T: Ord,
+    {
+        match (self, other) {
+            (Endpoint::Unbounded, Endpoint::Unbounded) => Ordering::Equal,
+            (Endpoint::Unbounded, Endpoint::Finite(_)) => Ordering::Less,
+            (Endpoint::Finite(_), Endpoint::Unbounded) => Ordering::Greater,
+            (Endpoint::Finite(a), Endpoint::Finite(b)) => a.cmp(b),
+        }
+    }
+
+    /// Compares two upper endpoints where [`Endpoint::Unbounded`] represents `+∞`.
+    #[must_use]
+    pub fn cmp_upper(&self, other: &Endpoint<T>) -> Ordering
+    where
+        T: Ord,
+    {
+        match (self, other) {
+            (Endpoint::Unbounded, Endpoint::Unbounded) => Ordering::Equal,
+            (Endpoint::Unbounded, Endpoint::Finite(_)) => Ordering::Greater,
+            (Endpoint::Finite(_), Endpoint::Unbounded) => Ordering::Less,
+            (Endpoint::Finite(a), Endpoint::Finite(b)) => a.cmp(b),
+        }
     }
 }
 
-/// A finite, non-empty integer interval `[lower, upper]` within `[-BOUND_LIMIT, BOUND_LIMIT]`.
+impl Endpoint<i64> {
+    /// Shifts a finite `i64` endpoint by `delta` in `i128` and narrows back via
+    /// [`crate::util::narrow_model_i64`], leaving [`Endpoint::Unbounded`] unchanged.
+    #[inline]
+    #[must_use]
+    pub fn shift_i128(self, delta: i128) -> Option<Endpoint<i64>> {
+        match self {
+            Endpoint::Unbounded => Some(Endpoint::Unbounded),
+            Endpoint::Finite(bound) => i128::from(bound)
+                .checked_add(delta)
+                .and_then(crate::util::narrow_model_i64)
+                .map(Endpoint::Finite),
+        }
+    }
+}
+
+/// Validated non-empty closed interval `[lower, upper]` over ordered scalar `T`.
+///
+/// The invariant `lower <= upper` holds for every constructed instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Bounds {
-    lower: i64,
-    upper: i64,
+pub struct Interval<T> {
+    lower: Endpoint<T>,
+    upper: Endpoint<T>,
 }
 
-impl Bounds {
-    /// Maximum allowed absolute value (`2^53`) for either endpoint.
-    pub const LIMIT: i64 = BOUND_LIMIT;
-
-    /// Zero singleton interval `[0, 0]`.
-    pub const ZERO: Bounds = Bounds { lower: 0, upper: 0 };
-
-    /// Constructs a validated finite interval `[lower, upper]`.
-    ///
-    /// Fails with [`DomainError::BoundOutOfRange`] if either endpoint exceeds [`BOUND_LIMIT`] in
-    /// magnitude, or [`DomainError::InvertedBounds`] if `lower > upper`.
-    pub fn new(lower: i64, upper: i64) -> Result<Bounds, DomainError> {
-        if !Bounds::admits(i128::from(lower)) {
-            return Err(DomainError::BoundOutOfRange { value: lower });
+impl<T> Interval<T> {
+    /// Creates an unbounded interval `(-∞, +∞)`.
+    #[must_use]
+    pub const fn unbounded() -> Interval<T> {
+        Interval {
+            lower: Endpoint::Unbounded,
+            upper: Endpoint::Unbounded,
         }
-        if !Bounds::admits(i128::from(upper)) {
-            return Err(DomainError::BoundOutOfRange { value: upper });
+    }
+
+    /// Ergonomic alias for [`Interval::unbounded`].
+    #[must_use]
+    pub const fn free() -> Interval<T> {
+        Self::unbounded()
+    }
+
+    /// Creates a lower-bounded interval `[lower, +∞)`.
+    #[must_use]
+    pub const fn at_least(lower: T) -> Interval<T> {
+        Interval {
+            lower: Endpoint::Finite(lower),
+            upper: Endpoint::Unbounded,
         }
-        if lower > upper {
-            return Err(DomainError::InvertedBounds { lower, upper });
+    }
+
+    /// Creates an upper-bounded interval `(-∞, upper]`.
+    #[must_use]
+    pub const fn at_most(upper: T) -> Interval<T> {
+        Interval {
+            lower: Endpoint::Unbounded,
+            upper: Endpoint::Finite(upper),
         }
-
-        Ok(Bounds { lower, upper })
     }
 
-    /// Constructs a fixed singleton box `[value, value]`.
-    pub fn fixed(value: i64) -> Result<Bounds, DomainError> {
-        Bounds::new(value, value)
+    /// Returns a reference to the lower endpoint.
+    #[must_use]
+    pub const fn lower(&self) -> &Endpoint<T> {
+        &self.lower
     }
 
-    /// Constructs a steered box from potentially free endpoints, placing free sides at
-    /// `±BOUND_LIMIT`.
-    pub fn steered(lower: Endpoint, upper: Endpoint) -> Result<Bounds, DomainError> {
-        let lo = lower.finite().unwrap_or(-BOUND_LIMIT);
-        let hi = upper.finite().unwrap_or(BOUND_LIMIT);
-
-        Bounds::new(lo, hi)
-    }
-
-    /// Returns `true` if `value` lies within `[-BOUND_LIMIT, BOUND_LIMIT]`.
-    pub const fn admits(value: i128) -> bool {
-        let limit = BOUND_LIMIT as i128;
-        value >= -limit && value <= limit
-    }
-
-    /// Returns the inclusive lower bound.
-    pub const fn lower(self) -> i64 {
-        self.lower
-    }
-
-    /// Returns the inclusive upper bound.
-    pub const fn upper(self) -> i64 {
-        self.upper
+    /// Returns a reference to the upper endpoint.
+    #[must_use]
+    pub const fn upper(&self) -> &Endpoint<T> {
+        &self.upper
     }
 
     /// Returns the endpoint on `side`.
-    pub const fn side(self, side: Side) -> i64 {
+    #[must_use]
+    pub const fn side(&self, side: BoundSide) -> &Endpoint<T> {
         match side {
-            Side::Lower => self.lower,
-            Side::Upper => self.upper,
+            BoundSide::Lower => &self.lower,
+            BoundSide::Upper => &self.upper,
         }
     }
 
-    /// Returns `true` when `lower == upper`.
-    pub const fn is_fixed(self) -> bool {
-        self.lower == self.upper
+    /// Returns `true` when both endpoints are finite and equal.
+    #[must_use]
+    pub fn is_fixed(&self) -> bool
+    where
+        T: PartialEq,
+    {
+        matches!(
+            (&self.lower, &self.upper),
+            (Endpoint::Finite(lo), Endpoint::Finite(hi)) if lo == hi
+        )
     }
 
-    /// Returns `true` if `lower <= value <= upper`.
-    pub const fn contains(self, value: i64) -> bool {
-        value >= self.lower && value <= self.upper
-    }
-}
-
-/// A validated two-sided row range `[lower, upper]` guaranteeing `lower <= upper`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Between {
-    lower: i64,
-    upper: i64,
-}
-
-impl Between {
-    /// Constructs `[lower, upper]`, returning [`DomainError::EmptyRange`] if `lower > upper`.
-    pub const fn new(lower: i64, upper: i64) -> Result<Between, DomainError> {
-        if lower > upper {
-            return Err(DomainError::EmptyRange { lower, upper });
-        }
-
-        Ok(Between { lower, upper })
+    /// Returns `true` when both endpoints are finite.
+    #[must_use]
+    pub const fn is_bounded(&self) -> bool {
+        self.lower.is_finite() && self.upper.is_finite()
     }
 
-    /// Returns the inclusive lower bound.
-    pub const fn lower(self) -> i64 {
-        self.lower
+    /// Returns `true` if `value` satisfies both interval endpoints.
+    #[must_use]
+    pub fn contains(&self, value: &T) -> bool
+    where
+        T: PartialOrd,
+    {
+        let lo_ok = match &self.lower {
+            Endpoint::Finite(lo) => value >= lo,
+            Endpoint::Unbounded => true,
+        };
+        let hi_ok = match &self.upper {
+            Endpoint::Finite(hi) => value <= hi,
+            Endpoint::Unbounded => true,
+        };
+        lo_ok && hi_ok
     }
 
-    /// Returns the inclusive upper bound.
-    pub const fn upper(self) -> i64 {
-        self.upper
-    }
-}
-
-/// Allowed activity range for a linear constraint row `a^T x`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Range {
-    /// Equality constraint `a^T x = value`.
-    Equal(i64),
-    /// Lower-bounded inequality `a^T x >= lower`.
-    AtLeast(i64),
-    /// Upper-bounded inequality `a^T x <= upper`.
-    AtMost(i64),
-    /// Two-sided range `lower <= a^T x <= upper`.
-    Between(Between),
-}
-
-impl Range {
-    /// Constructs a validated two-sided [`Range::Between`] from `[lower, upper]`.
-    pub const fn between(lower: i64, upper: i64) -> Result<Range, DomainError> {
-        match Between::new(lower, upper) {
-            Ok(interval) => Ok(Range::Between(interval)),
-            Err(err) => Err(err),
-        }
-    }
-
-    /// Returns `(lower, upper)` activity limits with `None` for any unbounded side.
-    pub const fn bounds(self) -> (Option<i64>, Option<i64>) {
-        match self {
-            Range::Equal(value) => (Some(value), Some(value)),
-            Range::AtLeast(lower) => (Some(lower), None),
-            Range::AtMost(upper) => (None, Some(upper)),
-            Range::Between(between) => (Some(between.lower), Some(between.upper)),
-        }
-    }
-
-    /// Returns `true` if `activity` satisfies this range.
-    pub fn contains(self, activity: i128) -> bool {
-        match self {
-            Range::Equal(value) => activity == i128::from(value),
-            Range::AtLeast(lower) => activity >= i128::from(lower),
-            Range::AtMost(upper) => activity <= i128::from(upper),
-            Range::Between(between) => {
-                activity >= i128::from(between.lower) && activity <= i128::from(between.upper)
-            }
-        }
-    }
-
-    /// Returns the recession-cone range of `self`: each finite endpoint becomes `0`, while open
-    /// sides stay open.
-    pub const fn recession(self) -> Range {
-        match self {
-            Range::Equal(_) | Range::Between(_) => Range::Equal(0),
-            Range::AtLeast(_) => Range::AtLeast(0),
-            Range::AtMost(_) => Range::AtMost(0),
-        }
-    }
-}
-
-/// Validated non-zero integer coefficient within `[-COEFFICIENT_LIMIT, COEFFICIENT_LIMIT]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Coefficient(i64);
-
-impl Coefficient {
-    /// Maximum allowed absolute value (`2^46`) for a non-zero coefficient.
-    pub const LIMIT: i64 = COEFFICIENT_LIMIT;
-
-    /// Constructs a validated non-zero coefficient.
+    /// Constructs a validated interval `[lower, upper]`, rejecting `lower > upper`.
     ///
-    /// Fails with [`DomainError::ZeroCoefficient`] on `0` or
-    /// [`DomainError::CoefficientOutOfRange`] when `|value| > COEFFICIENT_LIMIT`.
-    pub const fn new(value: i64) -> Result<Coefficient, DomainError> {
-        if value == 0 {
-            return Err(DomainError::ZeroCoefficient);
+    /// # Errors
+    ///
+    /// Returns [`Error::InvertedBounds`] if both endpoints are finite and `lower > upper`.
+    pub fn new(lower: Endpoint<T>, upper: Endpoint<T>) -> Result<Interval<T>, Error>
+    where
+        T: Ord,
+    {
+        if matches!((&lower, &upper), (Endpoint::Finite(lo), Endpoint::Finite(hi)) if lo > hi) {
+            return Err(Error::InvertedBounds);
         }
-        if !Coefficient::admits(value as i128) {
-            return Err(DomainError::CoefficientOutOfRange { value });
+        Ok(Interval { lower, upper })
+    }
+
+    /// Constructs a validated closed finite interval `[lower, upper]`, rejecting `lower > upper`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvertedBounds`] if `lower > upper`.
+    pub fn between(lower: T, upper: T) -> Result<Interval<T>, Error>
+    where
+        T: Ord,
+    {
+        Self::new(Endpoint::Finite(lower), Endpoint::Finite(upper))
+    }
+
+    /// Constructs a singleton fixed interval `[value, value]`.
+    #[must_use]
+    pub fn point(value: T) -> Interval<T>
+    where
+        T: Clone,
+    {
+        Interval {
+            lower: Endpoint::Finite(value.clone()),
+            upper: Endpoint::Finite(value),
         }
-
-        Ok(Coefficient(value))
     }
 
-    /// Returns `true` if `value != 0` and `|value| <= COEFFICIENT_LIMIT`.
-    pub const fn admits(value: i128) -> bool {
-        let limit = COEFFICIENT_LIMIT as i128;
-        value != 0 && value >= -limit && value <= limit
+    /// Ergonomic alias for [`Interval::point`].
+    #[must_use]
+    pub fn fixed(value: T) -> Interval<T>
+    where
+        T: Clone,
+    {
+        Self::point(value)
     }
 
-    /// Returns the underlying non-zero `i64` value.
-    pub const fn get(self) -> i64 {
-        self.0
+    /// Returns the interval tightened on `side` by `bound`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::EmptyIntersection`] if the tightened bound crosses the opposite endpoint.
+    pub fn tighten(&self, side: BoundSide, bound: Endpoint<T>) -> Result<Interval<T>, Error>
+    where
+        T: Ord + Clone,
+    {
+        let (lower, upper) = match side {
+            BoundSide::Lower => {
+                let next_lower = if bound.cmp_lower(&self.lower).is_gt() {
+                    bound
+                } else {
+                    self.lower.clone()
+                };
+                (next_lower, self.upper.clone())
+            }
+            BoundSide::Upper => {
+                let next_upper = if bound.cmp_upper(&self.upper).is_lt() {
+                    bound
+                } else {
+                    self.upper.clone()
+                };
+                (self.lower.clone(), next_upper)
+            }
+        };
+        Interval::new(lower, upper).map_err(|_| Error::EmptyIntersection)
     }
 
-    /// Returns `-self`, which is guaranteed to remain within `[-COEFFICIENT_LIMIT, COEFFICIENT_LIMIT]`.
-    pub const fn negated(self) -> Coefficient {
-        Coefficient(-self.0)
+    /// Returns the intersection of `self` and `other`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::EmptyIntersection`] if `self` and `other` are disjoint.
+    pub fn intersect(&self, other: &Interval<T>) -> Result<Interval<T>, Error>
+    where
+        T: Ord + Clone,
+    {
+        let lower = if other.lower.cmp_lower(&self.lower).is_gt() {
+            other.lower.clone()
+        } else {
+            self.lower.clone()
+        };
+        let upper = if other.upper.cmp_upper(&self.upper).is_lt() {
+            other.upper.clone()
+        } else {
+            self.upper.clone()
+        };
+        Interval::new(lower, upper).map_err(|_| Error::EmptyIntersection)
     }
 }
 
-impl TryFrom<i64> for Coefficient {
-    type Error = DomainError;
+/// Optimization direction of an objective function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ObjSense {
+    /// Minimize the objective value.
+    Minimize,
+    /// Maximize the objective value.
+    Maximize,
+}
 
-    fn try_from(value: i64) -> Result<Coefficient, DomainError> {
-        Coefficient::new(value)
+impl ObjSense {
+    /// Returns `"minimize"` or `"maximize"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ObjSense::Minimize => "minimize",
+            ObjSense::Maximize => "maximize",
+        }
+    }
+
+    /// Returns `1` for [`ObjSense::Minimize`] and `-1` for [`ObjSense::Maximize`].
+    #[must_use]
+    pub const fn sign(self) -> i8 {
+        match self {
+            ObjSense::Minimize => 1,
+            ObjSense::Maximize => -1,
+        }
+    }
+
+    /// Returns the side on which a dual proof bounds an objective of this sense.
+    #[cfg(feature = "bigint")]
+    #[must_use]
+    pub(crate) const fn dual_side(self) -> BoundSide {
+        match self {
+            ObjSense::Minimize => BoundSide::Lower,
+            ObjSense::Maximize => BoundSide::Upper,
+        }
     }
 }
 
-impl From<Coefficient> for i64 {
-    fn from(coeff: Coefficient) -> i64 {
-        coeff.0
-    }
-}
-
-impl fmt::Display for Coefficient {
+impl fmt::Display for ObjSense {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)
+        formatter.write_str(self.as_str())
     }
 }
 
-/// Errors returned when constructing checked [`domain`](crate::domain) values.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum DomainError {
-    /// A finite bound endpoint exceeded `BOUND_LIMIT` in magnitude.
-    #[error("bound {value} exceeds magnitude limit {BOUND_LIMIT}")]
-    BoundOutOfRange {
-        /// The rejected bound value.
-        value: i64,
-    },
-    /// Lower bound exceeded upper bound (`lower > upper`).
-    #[error("lower bound {lower} exceeds upper bound {upper}")]
-    InvertedBounds {
-        /// Requested lower bound.
-        lower: i64,
-        /// Requested upper bound.
-        upper: i64,
-    },
-    /// Two-sided row range had `lower > upper`.
-    #[error("range lower {lower} exceeds upper {upper}")]
-    EmptyRange {
-        /// Requested lower limit.
-        lower: i64,
-        /// Requested upper limit.
-        upper: i64,
-    },
-    /// Coefficient was zero.
-    #[error("coefficient cannot be zero")]
-    ZeroCoefficient,
-    /// Coefficient exceeded `COEFFICIENT_LIMIT` in magnitude.
-    #[error("coefficient {value} exceeds magnitude limit {COEFFICIENT_LIMIT}")]
-    CoefficientOutOfRange {
-        /// The rejected coefficient value.
-        value: i64,
-    },
+/// Relational sense of a linear constraint (`lhs <sense> rhs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RelSense {
+    /// Less than or equal (`<=`).
+    Le,
+    /// Equal (`=`).
+    Eq,
+    /// Greater than or equal (`>=`).
+    Ge,
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::domain;
-
-    #[test]
-    fn bounds_enforce_limits_and_order() {
-        let valid = domain::Bounds::new(-domain::BOUND_LIMIT, domain::BOUND_LIMIT).unwrap();
-        assert_eq!(valid.lower(), -domain::BOUND_LIMIT);
-        assert_eq!(valid.upper(), domain::BOUND_LIMIT);
-        assert_eq!(valid.side(domain::Side::Lower), -domain::BOUND_LIMIT);
-        assert_eq!(valid.side(domain::Side::Upper), domain::BOUND_LIMIT);
-        assert!(!valid.is_fixed());
-        assert!(valid.contains(0));
-
-        let fixed = domain::Bounds::fixed(7).unwrap();
-        assert!(fixed.is_fixed());
-        assert!(fixed.contains(7));
-        assert!(!fixed.contains(8));
-
-        assert_eq!(
-            domain::Bounds::new(domain::BOUND_LIMIT + 1, domain::BOUND_LIMIT + 1),
-            Err(domain::DomainError::BoundOutOfRange {
-                value: domain::BOUND_LIMIT + 1
-            })
-        );
-        assert_eq!(
-            domain::Bounds::new(-domain::BOUND_LIMIT - 1, 0),
-            Err(domain::DomainError::BoundOutOfRange {
-                value: -domain::BOUND_LIMIT - 1
-            })
-        );
-        assert_eq!(
-            domain::Bounds::new(5, 4),
-            Err(domain::DomainError::InvertedBounds { lower: 5, upper: 4 })
-        );
+impl RelSense {
+    /// Returns `"<="`, `"="`, or `">="`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RelSense::Le => "<=",
+            RelSense::Eq => "=",
+            RelSense::Ge => ">=",
+        }
     }
 
-    #[test]
-    fn endpoints_and_steered_boxes_handle_free_sides() {
-        let free = domain::Endpoint::Free;
-        assert!(free.is_free());
-        assert_eq!(free.finite(), None);
+    /// Returns the sense obtained after negating both sides of the relation.
+    #[must_use]
+    pub const fn flipped(self) -> RelSense {
+        match self {
+            RelSense::Le => RelSense::Ge,
+            RelSense::Eq => RelSense::Eq,
+            RelSense::Ge => RelSense::Le,
+        }
+    }
+}
 
-        let finite = domain::Endpoint::finite_checked(42).unwrap();
-        assert_eq!(finite.finite(), Some(42));
-        assert!(!finite.is_free());
+impl fmt::Display for RelSense {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
 
-        let steered =
-            domain::Bounds::steered(domain::Endpoint::Free, domain::Endpoint::Finite(10)).unwrap();
-        assert_eq!(steered.lower(), -domain::BOUND_LIMIT);
-        assert_eq!(steered.upper(), 10);
+/// Integrality domain kind of a decision variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VarKind {
+    /// Real-valued continuous decision variable.
+    Continuous,
+    /// General integer decision variable.
+    Integer,
+    /// Binary (`{0, 1}`) decision variable.
+    Binary,
+}
 
-        assert_eq!(
-            domain::Endpoint::finite_checked(domain::BOUND_LIMIT + 1),
-            Err(domain::DomainError::BoundOutOfRange {
-                value: domain::BOUND_LIMIT + 1
-            })
-        );
-        assert_eq!(domain::Side::Lower.other(), domain::Side::Upper);
-        assert_eq!(domain::Side::Upper.other().name(), "lower");
+impl VarKind {
+    /// Returns `true` for [`VarKind::Integer`] and [`VarKind::Binary`].
+    #[must_use]
+    pub const fn is_integral(self) -> bool {
+        matches!(self, VarKind::Integer | VarKind::Binary)
     }
 
-    #[test]
-    fn ranges_and_coefficients_validate_invariants() {
-        let r = domain::Range::between(-3, 5).unwrap();
-        assert_eq!(r.bounds(), (Some(-3), Some(5)));
-        assert!(r.contains(-3));
-        assert!(r.contains(5));
-        assert!(!r.contains(6));
+    /// Returns `"continuous"`, `"integer"`, or `"binary"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            VarKind::Continuous => "continuous",
+            VarKind::Integer => "integer",
+            VarKind::Binary => "binary",
+        }
+    }
+}
 
-        assert_eq!(
-            domain::Range::between(6, 5),
-            Err(domain::DomainError::EmptyRange { lower: 6, upper: 5 })
-        );
-        assert!(domain::Range::Equal(4).contains(4));
-        assert!(!domain::Range::Equal(4).contains(3));
-        assert!(domain::Range::AtLeast(2).contains(2));
-        assert!(domain::Range::AtMost(2).contains(2));
-
-        assert_eq!(
-            domain::Coefficient::new(0),
-            Err(domain::DomainError::ZeroCoefficient)
-        );
-        assert_eq!(
-            domain::Coefficient::new(domain::COEFFICIENT_LIMIT + 1),
-            Err(domain::DomainError::CoefficientOutOfRange {
-                value: domain::COEFFICIENT_LIMIT + 1
-            })
-        );
-        let c = domain::Coefficient::try_from(-domain::COEFFICIENT_LIMIT).unwrap();
-        assert_eq!(c.get(), -domain::COEFFICIENT_LIMIT);
-        assert_eq!(c.negated().get(), domain::COEFFICIENT_LIMIT);
+impl fmt::Display for VarKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }

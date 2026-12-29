@@ -1,27 +1,27 @@
-//! Bounded caller-owned execution thread pool and solve-partitioned epoch barrier scheduling.
+//! Bounded execution modes, worker counts, solve identifiers, and optional thread pool.
 //!
-//! Provides [`EpochExecutor`] trait isolation, [`Execution`] modes (`Inline`, `Dedicated`, and
-//! `Pool`), and a cloneable [`ThreadPool`] handle backed by persistent `std::thread` workers with
-//! [`SolveId`]-partitioned fair round-robin task queues. Inside an epoch, [`clock::WorkerId::MAIN`]
-//! executes inline and performs barrier work-helping strictly on unclaimed tasks of its own
-//! [`SolveId`]. Every task runs inside `std::panic::catch_unwind`, isolating panics to that solve's
-//! barrier while keeping OS pool threads alive and ensuring full in-flight drain before return.
+//! When the `threads` feature is disabled (including `wasm32-unknown-unknown` builds),
+//! [`Execution::Inline`] remains available with zero OS-thread dependencies. When `threads`
+//! is enabled, [`Execution::Dedicated`] and [`Execution::Pool`] dispatch logical workers
+//! across scoped threads or a bounded fair round-robin [`ThreadPool`].
 
+#[cfg(feature = "threads")]
 mod pool;
-#[cfg(test)]
-mod tests;
 
 use std::fmt;
+use std::num::{NonZeroU16, NonZeroU64};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
-use thiserror::Error;
-
-use crate::clock;
-
-pub use pool::ThreadPool;
+#[cfg(feature = "threads")]
+pub use self::pool::ThreadPool;
+use crate::clock::CancelToken;
+use crate::coord::WorkerId;
 
 /// Checked logical/physical worker count bounded to `1..=1024`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkerCount(u16);
+#[repr(transparent)]
+pub struct WorkerCount(NonZeroU16);
 
 impl WorkerCount {
     /// Minimum permitted worker count (`1`).
@@ -31,29 +31,63 @@ impl WorkerCount {
     pub const MAX: u16 = 1_024;
 
     /// Single-worker inline count (`1`).
-    pub const ONE: WorkerCount = WorkerCount(1);
+    pub const ONE: WorkerCount = WorkerCount(NonZeroU16::MIN);
 
     /// Validates `count` in `WorkerCount::MIN..=WorkerCount::MAX`.
-    pub const fn new(count: u16) -> Result<WorkerCount, ExecError> {
-        if count < WorkerCount::MIN || count > WorkerCount::MAX {
-            return Err(ExecError::InvalidWorkerCount {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidWorkerCount`] if `count` is outside `MIN..=MAX`.
+    pub const fn new(count: u16) -> Result<WorkerCount, Error> {
+        if count > WorkerCount::MAX {
+            return Err(Error::InvalidWorkerCount {
                 count,
                 min: WorkerCount::MIN,
                 max: WorkerCount::MAX,
             });
         }
+        match NonZeroU16::new(count) {
+            Some(nz) => Ok(WorkerCount(nz)),
+            None => Err(Error::InvalidWorkerCount {
+                count,
+                min: WorkerCount::MIN,
+                max: WorkerCount::MAX,
+            }),
+        }
+    }
 
+    /// Validates a [`NonZeroU16`] against [`WorkerCount::MAX`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidWorkerCount`] if `count` exceeds [`WorkerCount::MAX`].
+    pub const fn from_non_zero(count: NonZeroU16) -> Result<WorkerCount, Error> {
+        if count.get() > WorkerCount::MAX {
+            return Err(Error::InvalidWorkerCount {
+                count: count.get(),
+                min: WorkerCount::MIN,
+                max: WorkerCount::MAX,
+            });
+        }
         Ok(WorkerCount(count))
     }
 
     /// Returns the raw `u16` worker count.
+    #[must_use]
     pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+
+    /// Returns the underlying [`NonZeroU16`].
+    #[must_use]
+    pub const fn as_non_zero(self) -> NonZeroU16 {
         self.0
     }
 
     /// Returns the worker count as `usize`.
-    pub const fn as_usize(self) -> usize {
-        self.0 as usize
+    #[must_use]
+    pub fn as_usize(self) -> usize {
+        crate::util::u16_to_usize(self.0.get())
     }
 }
 
@@ -63,29 +97,26 @@ impl fmt::Display for WorkerCount {
     }
 }
 
-/// Unique identifier partitioning concurrent solves sharing a [`ThreadPool`].
+/// Unique identifier partitioning concurrent solves sharing a pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SolveId(u64);
-
-impl SolveId {
-    /// Creates a solve identifier from a raw `u64`.
-    pub const fn new(id: u64) -> SolveId {
-        SolveId(id)
-    }
-
-    /// Returns the raw `u64` identifier.
-    pub const fn get(self) -> u64 {
-        self.0
-    }
+pub enum SolveId {
+    /// Caller-supplied identifier in the `u32` namespace.
+    Caller(u32),
+    /// Pool-allocated identifier disjoint from [`SolveId::Caller`].
+    Pool(NonZeroU64),
 }
 
 impl fmt::Display for SolveId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "solve#{}", self.0)
+        match self {
+            SolveId::Caller(id) => write!(formatter, "solve#c{id}"),
+            SolveId::Pool(id) => write!(formatter, "solve#p{id}"),
+        }
     }
 }
 
 /// Configuration for constructing a bounded [`ThreadPool`].
+#[cfg(feature = "threads")]
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadPoolConfig {
@@ -97,8 +128,10 @@ pub struct ThreadPoolConfig {
     pub stack_size: Option<usize>,
 }
 
+#[cfg(feature = "threads")]
 impl ThreadPoolConfig {
-    /// Creates a pool configuration with `threads` OS threads and default naming and stack size.
+    /// Creates a pool configuration with `threads` OS threads and default naming.
+    #[must_use]
     pub fn new(threads: WorkerCount) -> ThreadPoolConfig {
         ThreadPoolConfig {
             threads,
@@ -124,9 +157,9 @@ impl ThreadPoolConfig {
 
 /// Errors returned during pool construction or epoch execution.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum ExecError {
-    /// Requested worker or thread count lay outside `min..=max`.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// Requested worker count lay outside `min..=max`.
     #[error("worker count {count} is outside supported range {min}..={max}")]
     InvalidWorkerCount {
         /// Requested count.
@@ -156,15 +189,15 @@ pub enum ExecError {
         /// Colliding solve identifier.
         solve: SolveId,
     },
-    /// Epoch was aborted by a worker panic; only the owning solve's barrier is poisoned.
-    #[error("{solve} aborted due to panic in {worker}")]
+    /// Epoch aborted because a worker panicked; other solves remain isolated.
+    #[error("{}", format_worker_panic(*solve, *worker))]
     WorkerPanicked {
         /// Affected solve identifier.
         solve: SolveId,
-        /// First logical worker observed panicking.
-        worker: clock::WorkerId,
+        /// First logical worker observed panicking, if identified.
+        worker: Option<WorkerId>,
     },
-    /// Epoch halted early because the solve's [`clock::CancelToken`] was signaled.
+    /// Epoch halted early because cancellation was signaled.
     #[error("{solve} cancelled")]
     Cancelled {
         /// Cancelled solve identifier.
@@ -175,76 +208,89 @@ pub enum ExecError {
     PoolShutDown,
 }
 
-/// Caller-owned deterministic epoch executor seam decoupling solver loops from OS thread lifetime.
-pub trait EpochExecutor: Send + Sync {
-    /// Returns the logical worker count configured for each epoch.
-    fn worker_count(&self) -> WorkerCount;
-
-    /// Executes one synchronous epoch across `worker_count()` logical workers in canonical
-    /// [`clock::WorkerId`] order, draining all tasks before returning.
-    fn run_epoch<R, F>(
-        &self,
-        solve: SolveId,
-        cancel: Option<&clock::CancelToken>,
-        task: F,
-    ) -> Result<Vec<R>, ExecError>
-    where
-        F: Fn(clock::WorkerId) -> R + Send + Sync + 'static,
-        R: Send + 'static;
+/// Explicit worker context supplied to epoch callbacks, exposing only its [`WorkerId`] and an
+/// inline nested executor so nested pool deadlocks are structurally impossible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorkerCtx {
+    worker: WorkerId,
 }
 
-/// Execution policy determining how a solver dispatches logical workers per epoch.
+impl WorkerCtx {
+    /// Logical identifier of the executing worker.
+    #[must_use]
+    pub const fn worker(self) -> WorkerId {
+        self.worker
+    }
+
+    /// Always-inline nested executor safe to use inside any worker task.
+    #[must_use]
+    pub const fn inline_execution(self) -> Execution {
+        Execution::Inline
+    }
+}
+
+/// Execution policy selecting how logical workers are dispatched per epoch.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Execution {
-    /// Run single-threaded inline on the caller's thread with zero pool overhead.
+    /// Single-threaded inline execution on the caller's thread (WASM-safe, zero spawning).
     Inline,
-    /// Spawn scoped dedicated OS threads for `workers - 1` helpers plus inline main worker.
+    /// Scoped dedicated OS threads for workers `1..workers` plus inline main worker.
+    #[cfg(feature = "threads")]
     Dedicated(WorkerCount),
-    /// Dispatch logical workers onto a caller-owned bounded [`ThreadPool`].
+    /// Shared caller-owned bounded [`ThreadPool`] with fair `SolveId` round-robin scheduling.
+    #[cfg(feature = "threads")]
     Pool {
-        /// Shared pool executing logical workers `1..workers`.
+        /// Shared thread pool executing helper workers.
         pool: ThreadPool,
-        /// Logical worker count per epoch (`WorkerId(0)` runs inline + helps at barrier).
+        /// Logical worker count per epoch.
         workers: WorkerCount,
     },
 }
 
 impl Execution {
-    /// Returns the logical worker count configured by this execution mode.
+    /// Returns the configured logical worker count.
+    #[must_use]
     pub const fn workers(&self) -> WorkerCount {
         match self {
             Execution::Inline => WorkerCount::ONE,
+            #[cfg(feature = "threads")]
             Execution::Dedicated(workers) | Execution::Pool { workers, .. } => *workers,
         }
     }
 
-    /// Returns an epoch identifier that no other solve sharing this execution's threads is using.
-    ///
-    /// Only a [`ThreadPool`] is shared between solves; the other modes always return `0`.
+    /// Allocates a unique [`SolveId`] for an epoch sharing this execution's pool.
+    #[must_use]
     pub fn next_solve_id(&self) -> SolveId {
         match self {
-            Execution::Inline | Execution::Dedicated(_) => SolveId::new(0),
+            Execution::Inline => SolveId::Caller(0),
+            #[cfg(feature = "threads")]
+            Execution::Dedicated(_) => SolveId::Caller(0),
+            #[cfg(feature = "threads")]
             Execution::Pool { pool, .. } => pool.next_solve_id(),
         }
     }
 
-    /// Returns an execution mode for a nested phase, capped at
-    /// `min(self.workers(), max_workers)` logical workers.
+    /// Returns a nested execution mode capped at `min(self.workers(), max_workers)`.
     ///
-    /// Inside any task of a multi-worker epoch this is always [`Execution::Inline`], whichever OS
-    /// thread runs the task: pool epochs must not be nested in pool workers, and the result must
-    /// not depend on thread scheduling. A one-worker result is also [`Execution::Inline`].
+    /// Inside any task of a multi-worker epoch, this always collapses to [`Execution::Inline`]
+    /// so nested phases never deadlock pool threads or depend on thread scheduling.
     #[must_use]
     pub fn sub_executor(&self, max_workers: WorkerCount) -> Execution {
         let workers = self.workers().min(max_workers);
-        if workers == WorkerCount::ONE || pool::inside_worker() {
+        if workers == WorkerCount::ONE {
+            return Execution::Inline;
+        }
+        #[cfg(feature = "threads")]
+        if pool::inside_worker() {
             return Execution::Inline;
         }
 
         match self {
             Execution::Inline => Execution::Inline,
+            #[cfg(feature = "threads")]
             Execution::Dedicated(_) => Execution::Dedicated(workers),
+            #[cfg(feature = "threads")]
             Execution::Pool { pool, .. } => Execution::Pool {
                 pool: pool.clone(),
                 workers,
@@ -252,41 +298,78 @@ impl Execution {
         }
     }
 
-    /// Executes one synchronous epoch across `self.workers()` logical workers, waiting for all
-    /// workers to drain before returning.
+    /// Executes one synchronous epoch across `self.workers()` logical workers, returning
+    /// results in ascending [`WorkerId`] order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if cancelled, a worker panics, or pool dispatch fails.
     pub fn execute_epoch<R, F>(
         &self,
         solve: SolveId,
-        cancel: Option<&clock::CancelToken>,
+        cancel: Option<&CancelToken>,
         task: F,
-    ) -> Result<Vec<R>, ExecError>
+    ) -> Result<Vec<R>, Error>
     where
-        F: Fn(clock::WorkerId) -> R + Send + Sync + 'static,
+        F: Fn(WorkerId) -> R + Send + Sync + 'static,
         R: Send + 'static,
     {
         match self {
-            Execution::Inline => pool::run_inline_only(solve, cancel, &task),
+            Execution::Inline => run_inline_only(solve, cancel, &task),
+            #[cfg(feature = "threads")]
             Execution::Dedicated(workers) => pool::run_dedicated(solve, *workers, cancel, &task),
+            #[cfg(feature = "threads")]
             Execution::Pool { pool, workers } => pool.execute_epoch(solve, *workers, cancel, task),
         }
     }
-}
 
-impl EpochExecutor for Execution {
-    fn worker_count(&self) -> WorkerCount {
-        self.workers()
-    }
-
-    fn run_epoch<R, F>(
+    /// Executes one synchronous epoch sharing a single `Arc<S>` immutable input bundle across all
+    /// workers and supplying each callback an explicit [`WorkerCtx`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if cancelled, a worker panics, or pool dispatch fails.
+    pub fn execute_epoch_with<S, R, F>(
         &self,
         solve: SolveId,
-        cancel: Option<&clock::CancelToken>,
+        cancel: Option<&CancelToken>,
+        shared: Arc<S>,
         task: F,
-    ) -> Result<Vec<R>, ExecError>
+    ) -> Result<Vec<R>, Error>
     where
-        F: Fn(clock::WorkerId) -> R + Send + Sync + 'static,
+        S: Send + Sync + 'static,
         R: Send + 'static,
+        F: Fn(WorkerCtx, &S) -> R + Send + Sync + 'static,
     {
-        self.execute_epoch(solve, cancel, task)
+        self.execute_epoch(solve, cancel, move |worker| {
+            task(WorkerCtx { worker }, &shared)
+        })
+    }
+}
+
+pub(crate) fn run_inline_only<R, F>(
+    solve: SolveId,
+    cancel: Option<&CancelToken>,
+    task: &F,
+) -> Result<Vec<R>, Error>
+where
+    F: Fn(WorkerId) -> R,
+{
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(Error::Cancelled { solve });
+    }
+    match catch_unwind(AssertUnwindSafe(|| task(WorkerId::MAIN))) {
+        Ok(value) => Ok(vec![value]),
+        Err(_) => Err(Error::WorkerPanicked {
+            solve,
+            worker: Some(WorkerId::MAIN),
+        }),
+    }
+}
+
+fn format_worker_panic(solve: SolveId, worker: Option<WorkerId>) -> String {
+    match worker {
+        Some(worker) => format!("{solve} aborted due to panic in {worker}"),
+        None => format!("{solve} aborted due to panic in an unidentified worker"),
     }
 }

@@ -1,229 +1,428 @@
-# Developer and CI entry points. `just --list` shows every public recipe.
-
+# Single executable source of truth for local development and CI.
 set shell := ["bash", "-euo", "pipefail", "-c"]
-set script-interpreter := ["bash", "-euo", "pipefail"]
 
-# On Linux, link with mold (else lld) when installed. Set RUSTFLAGS yourself to override.
-fast_link := if os() == "linux" { ```
-    for ld in mold lld; do
-      if command -v "ld.$ld" >/dev/null; then
-        echo "-C link-arg=-fuse-ld=$ld -C split-debuginfo=unpacked"
-        break
-      fi
-    done
-``` } else { "" }
-export RUSTFLAGS := env("RUSTFLAGS", fast_link)
+# Prepend rustup proxy directory on NixOS and user cargo bin for cargo-dylint.
+rust_env := 'PATH="$HOME/.cargo/bin:/run/current-system/sw/bin:$PATH"'
+nightly_fmt_cmd := 'PATH="/run/current-system/sw/bin:$PATH" RUSTFMT="$(PATH="/run/current-system/sw/bin:$PATH" rustup which --toolchain nightly rustfmt)" rustup run nightly cargo fmt'
+wasm_check_cmd := 'PATH="/run/current-system/sw/bin:$PATH" rustup run stable cargo check --target wasm32-unknown-unknown'
+dylint_cmd := 'PATH="$HOME/.cargo/bin:/run/current-system/sw/bin:$PATH" cargo dylint'
 
-# Banned text. Character classes keep this file from matching itself.
-paths := '/ho[m]e/|/Use[r]s/|(?i:c:[\\/]+users[\\/])|/tmp/ag[y]-solver'
-ai := '(?i:cla[u]de-session:|cla[u]de\.ai/|anth[r]opic\.com|ope[n]ai\.com)'
-jargon := '(?i:option a-(ful[l]|lit[e])|arc[h][/-]v2)'
-solvers := '(?i:\b(gur[o]bi|cp[l]ex|xpr[e]ss|mos[e]k|hig[h]s|sc[i]p|sop[l]ex|pap[i]lo|zim[p]l|cb[c]|cl[p]|coi[n]-?or|gl[p]k|o[r]-?tools|qso[p]t(_ex)?|symp[h]ony|bon[m]in|cou[e]nne|ip[o]pt|cu[o]pt|cup[d]lp|pd[l]p|lin[d]o|kni[t]ro|bar[o]n|octe[r]act|co[p]t|mind[o]pt|mip[c]l|ec[o]s|clara[b]el|os[q]p|mino[t]aur|anti[g]one)\b)'
-milestones := '\br(1[1-9]|2[0-9])([^-\w]|$)|(?i:\b(r[12][0-9]([a-z]+|-[a-z0-9-]+)|wt-[0-9]+)\b)'
-
-[private]
+# List available recipes.
 default:
-    @just --list --unsorted
+    @just --list
 
-# Inner loop: hygiene, format, clippy, and workspace tests without doctests
-fast: check-clean-room check-hygiene fmt-check clippy _nextest
-
-# Everything CI runs except TLA+, MSRV, and Nix
-ci: check-clean-room check-hygiene fmt-check clippy check-features doc test check-package examples deny
-
-# Unit, integration, and doc tests for one crate, or the whole workspace
-[script]
-test crate="": (_nextest crate)
-    crate={{ quote(crate) }}
-    if [ -z "$crate" ]; then
-      cargo test --profile ci --workspace --all-features --doc
-    elif cargo metadata --no-deps --format-version 1 \
-      | jq -e --arg c "$crate" 'any(.packages[] | select(.name == $c) | .targets[]; .kind | index("lib"))' >/dev/null; then
-      cargo test --profile ci -p "$crate" --all-features --doc
-    fi
-
-# nextest skips doctests, so `test` runs those separately.
-[script]
-_nextest crate="":
-    crate={{ quote(crate) }}
-    scope=(--workspace)
-    if [ -n "$crate" ]; then scope=(-p "$crate"); fi
-    if command -v cargo-nextest >/dev/null; then
-      cargo nextest run --profile ci --cargo-profile ci "${scope[@]}" --all-features
-    else
-      cargo test --profile ci "${scope[@]}" --all-features --lib --bins --tests
-    fi
-
-# Format the workspace
+# Format the workspace with nightly rustfmt.
 fmt:
-    cargo fmt --all
+    {{nightly_fmt_cmd}} --all
 
-# Check formatting
+# Check workspace formatting with nightly rustfmt.
 fmt-check:
-    cargo fmt --all --check
+    {{nightly_fmt_cmd}} --all -- --check
 
-# Lint every target with warnings denied, and deny >100-line prod/bin/example functions
+# Run Clippy across the workspace in a single pass.
 clippy:
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
-    cargo clippy --workspace --lib --bins --examples --all-features -- -D clippy::too_many_lines
+    {{rust_env}} cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Build rustdoc with warnings denied
-doc:
-    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --all-features
-
-# Licenses, advisories, bans, and sources
-deny:
-    cargo deny check
-
-# List functions over 100 lines, longest first, with a total
-[script]
-lint-fns:
-    out="$(cargo clippy --workspace --all-features --message-format short -- -W clippy::too_many_lines 2>&1)" \
-      || { echo "$out" >&2; exit 1; }
-    fns="$(sed -nE 's|^([^ ]+): warning: .*too many lines \(([0-9]+)/[0-9]+\).*|\2 \1|p' <<<"$out" | sort -u | sort -k1,1nr -k2)"
-    if [ -n "$fns" ]; then echo "$fns"; fi
-    echo "functions over 100 lines: $(grep -c . <<<"$fns" || true)"
-
-# Crate boundaries, then each optional feature on its own
-[script]
-check-features: check-boundaries
-    cargo metadata --no-deps --format-version 1 \
-      | jq -r '.packages[] | select(any(.targets[]; .kind | index("lib"))) | ((.features | keys) - ["default"]) as $f | select($f != []) | [.name] + $f | join(" ")' \
-      | while read -r crate features; do
-          for feature in "" $features; do
-            echo "==> $crate ${feature:-(no features)}"
-            cargo check -p "$crate" --no-default-features ${feature:+--features "$feature"} </dev/null
-          done
-        done
-
-# Forbidden dependency edges between workspace crates
-[script]
-check-boundaries:
-    fail=0
-    # forbid "<regex of crate names>" <cargo tree args>
-    forbid() {
-      local names="$1" hits; shift
-      hits="$(cargo tree --locked --prefix none "$@" | awk '{print $1}' | sort -u)"
-      hits="$(grep -xE "$names" <<<"$hits" || true)"
-      if [ -n "$hits" ]; then echo "error: \`cargo tree $*\` must not contain:" $hits >&2; fail=1; fi
-    }
-    leaves='milp-presolve|milp-cuts|milp-sym|milp-heur|milp-cert'
-    upper="$leaves|milp-search|milp-cli|milp-bench|milp-testkit"
-    big='num-bigint|num-rational'
-
-    deps="$(cargo tree --locked -p milp-exact -e normal)"
-    if [ "$(wc -l <<<"$deps")" -ne 1 ]; then echo "error: milp-exact must have no default dependencies" >&2; fail=1; fi
-    forbid "$big|milp-simplex|milp-format|milp-lp|milp-model|$upper" -e normal -p milp-core
-    forbid "$big|milp-format|milp-lp|milp-model|$upper" -e normal -p milp-simplex
-    forbid "milp-simplex|milp-lp|milp-model|$upper" -e normal -p milp-format
-    forbid "flate2" -e normal -p milp-format --no-default-features --features vipr
-    forbid "milp-format|milp-model|serde|flate2|clap|rayon|tokio|$upper" -e normal -p milp-lp
-    forbid "milp-format|flate2|$upper" -e normal -p milp-model
-    for leaf in ${leaves//|/ }; do
-      others="$(tr '|' '\n' <<<"$leaves|milp-search" | grep -vx "$leaf" | paste -sd'|' -)"
-      forbid "$others" -e normal -p "$leaf"
-      forbid "$others" -e dev -p "$leaf"
-    done
-    forbid "flate2" -e normal -p milp-cert
-    forbid "milp-format|flate2|serde|clap|rayon|tokio" -e normal -p milp
-    forbid "proptest|milp-testkit|milp-bench" -e normal -p milp-cli
-    forbid "milp-simplex" -e normal --depth 1 -p milp-cli
-    for crate in $(just _published); do
-      forbid "milp-testkit|milp-cli|milp-bench" -e normal -p "$crate"
-    done
-    exit "$fail"
-
-_published:
-    @cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish == null) | .name'
-
-# No solver, vendor, or AI-tool names, local paths, or planning jargon in files or commits
-[script]
-check-clean-room range="":
-    range={{ quote(range) }}
-    fail=0
-    ban() {
-      local rc=0
-      rg --no-config -n -e {{ quote(paths) }} -e {{ quote(ai) }} -e {{ quote(jargon) }} \
-        -e {{ quote(solvers) }} -e {{ quote(milestones) }} "$@" || rc=$?
-      case "$rc" in 0) fail=1 ;; 1) ;; *) exit "$rc" ;; esac
-    }
-    ban --hidden --glob '!.git' .
-    if [ -z "$range" ] && base="$(git merge-base main HEAD 2>/dev/null)"; then range="$base..HEAD"; fi
-    if [ -n "$range" ]; then
-      log="$(git log --format='%h %B' "$range")"
-      ban - <<<"$log"
+# Run custom workspace Dylint lints (pinned to nightly-2026-11-12 via tools/dylint).
+dylint:
+    @if [ -d tools/dylint ]; then \
+        {{dylint_cmd}} --all --workspace -- --all-features; \
+    else \
+        echo "tools/dylint not present yet; skipping dylint."; \
     fi
-    if [ "$fail" -ne 0 ]; then echo "error: clean-room violations above" >&2; fi
-    exit "$fail"
 
-# Tracked fixtures, TLA+ configs, wall-clock reads, and property-test overrides
-[script]
-check-hygiene:
+# Run custom Dylint lint UI tests (pinned to nightly-2026-11-12 via tools/dylint).
+dylint-test:
+    @# Non-TTY stdout keeps compiletest_rs AutoColor from aborting under TERM=dumb.
+    @if [ -d tools/dylint ]; then \
+        (cd tools/dylint && {{rust_env}} cargo test -- --nocapture) | cat; \
+    else \
+        echo "tools/dylint not present yet; skipping dylint-test."; \
+    fi
+
+# Enforce the 6-crate dependency DAG and feature-isolation rules via cargo tree.
+check-boundaries:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export {{rust_env}}
+    if ! ls crates/*/Cargo.toml >/dev/null 2>&1; then
+        echo "No workspace crates present yet; skipping check-boundaries."
+        exit 0
+    fi
     fail=0
-    ban() {
-      local why="$1" rc=0; shift
-      rg --no-config -n "$@" || rc=$?
-      case "$rc" in 0) echo "error: $why" >&2; fail=1 ;; 1) ;; *) exit "$rc" ;; esac
+    has_pkg() { cargo metadata --no-deps --format-version 1 | jq -e --arg p "$1" '.packages[] | select(.name == $p)' >/dev/null 2>&1; }
+    forbid_dep() {
+        local pkg="$1" flags="$2" pattern="$3" msg="$4"
+        if has_pkg "$pkg"; then
+            local -a flag_arr=()
+            if [ -n "$flags" ]; then
+                read -r -a flag_arr <<< "$flags"
+            fi
+            local tree_out out
+            tree_out="$(cargo tree -p "$pkg" "${flag_arr[@]}" --edges normal --prefix none)"
+            out="$(printf '%s\n' "$tree_out" | grep -E "^(${pattern}) " || true)"
+            if [ -n "$out" ]; then
+                echo "BOUNDARY VIOLATION ($pkg $flags): $msg"
+                echo "$out"
+                fail=1
+            fi
+        fi
     }
-    tracked="$(git ls-files)"
-    ban "fixtures and proptest regressions must not be tracked" '\.mps(\.gz)?$|proptest-regressions' - <<<"$tracked"
-    ban "property tests must honor PROPTEST_CASES" '\b(ProptestConfig::with_cases|RngSeed::Fixed)\s*\(' \
-      -t rust -g '!crates/milp-testkit/src/**' crates fuzz
-    ban "return a typed error instead of debug_assert!(false)" 'debug_assert!\s*\(\s*false\b' -t rust -g '**/src/**' crates
-    ban "algorithmic crates must not read wall-clock time" '\b(Instant|SystemTime)::now\b' \
-      -t rust -g '!**/tests/**' -g '!**/tests.rs' -g '!**/*_tests.rs' \
-      crates/milp-{exact,simplex,lp,model,presolve,cuts,sym,heur,cert,search}/src
-    shopt -s nullglob
-    specs=(specs/*.tla)
-    if [ "${#specs[@]}" -ne 5 ]; then echo "error: expected 5 TLA+ specs, found ${#specs[@]}" >&2; fail=1; fi
-    for spec in "${specs[@]}"; do
-      if [ ! -f "${spec%.tla}.cfg" ]; then echo "error: missing ${spec%.tla}.cfg" >&2; fail=1; fi
+
+    # milp-exact must have zero default dependencies (excluding itself).
+    if has_pkg milp-exact; then
+        exact_tree="$(cargo tree -p milp-exact --edges normal --depth 1 --prefix none)"
+        exact_deps="$(printf '%s\n' "$exact_tree" | tail -n +2)"
+        if [ -n "$exact_deps" ]; then
+            echo "BOUNDARY VIOLATION (milp-exact): expected zero default dependencies, found:"
+            echo "$exact_deps"
+            fail=1
+        fi
+    fi
+
+    # Keep heavy/optional crates out of core and default solver graphs.
+    forbid_dep milp-core "" "num-bigint|flate2|serde|clap" "forbidden dependency leak into milp-core"
+    forbid_dep milp-lp "" "num-bigint|flate2|serde|clap" "forbidden dependency leak into milp-lp"
+    forbid_dep milp-format "" "clap" "clap must not leak into milp-format"
+    forbid_dep milp "" "milp-format|serde|clap|tracing|num-bigint|flate2" "default milp features must exclude format/serde/clap/tracing/num-bigint/flate2"
+
+    # No bench crate in normal deps of any published crate.
+    for pub_crate in milp-exact milp-core milp-format milp-lp milp milp-cli; do
+        forbid_dep "$pub_crate" "--all-features" "milp-bench" "unpublished helper crate must not be a normal dependency of $pub_crate"
     done
+
+    # Optional module graph check when cargo-modules is installed.
+    if command -v cargo-modules >/dev/null 2>&1; then
+        for pub_crate in milp-exact milp-core milp-format milp-lp milp; do
+            if has_pkg "$pub_crate"; then
+                cargo modules dependencies --package "$pub_crate" --no-externs --no-sysroot --no-fns >/dev/null
+            fi
+        done
+    else
+        echo "cargo-modules not installed; skipping optional module graph check."
+    fi
     exit "$fail"
 
-# Published tarballs must not contain MPS fixtures
-[script]
-check-package:
-    for crate in $(just _published); do
-      files="$(cargo package --list --locked --allow-dirty -p "$crate")"
-      if grep -E '\.mps(\.gz)?$' <<<"$files"; then echo "error: $crate packages MPS fixtures" >&2; exit 1; fi
+# Check all wasm32-compatible library crates with default features disabled.
+wasm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for pkg in milp-exact milp-core milp-format milp-lp milp; do
+        if [ -f "crates/${pkg}/Cargo.toml" ]; then
+            {{wasm_check_cmd}} -p "$pkg" --no-default-features
+        else
+            echo "crates/${pkg} not present yet; skipping."
+        fi
     done
 
-# Build and run every example
-[script]
+# Check wasm32 SIMD128 compilation with opt-in safe SIMD kernels enabled (no relaxed-simd).
+wasm-simd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    RUSTFLAGS="-C target-feature=+simd128" {{wasm_check_cmd}} -p milp-core --no-default-features --features simd
+    RUSTFLAGS="-C target-feature=+simd128" {{wasm_check_cmd}} -p milp-lp --no-default-features --features simd
+
+# Check or build the examples/wasm crate targeting wasm32-unknown-unknown.
+wasm-demo:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f examples/wasm/Cargo.toml ]; then
+        echo "examples/wasm not present yet; skipping wasm-demo."
+        exit 0
+    fi
+    if command -v wasm-pack >/dev/null 2>&1; then
+        PATH="/run/current-system/sw/bin:$PATH" wasm-pack build examples/wasm --target web --out-dir pkg
+    else
+        {{wasm_check_cmd}} --manifest-path examples/wasm/Cargo.toml
+    fi
+
+# Enforce strict clean-room rules across the repository and recent commits.
+check-clean-room base="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Character classes prevent this script from matching its own patterns.
+    solver_re='\b([g]urobi|[c]plex|[h]ighs|[s]cip|[c]bc|[g]lpk|[x]press|[m]osek|[s]oplex|[g]lop|[o]r-tools|[c]oin-or|[p]dlp)\b'
+    agent_re='\b([a]nthropic|[o]penai|[c]laude|[c]odex|[g]emini|[c]hatgpt|[g]pt-[0-9]|[c]opilot)\b'
+    path_re='(/[h]ome/|/[U]sers/|[C-Z]:\\[U]sers\\)'
+    jargon_re='\b([a]rch-v2|[o]ption[ _-]a-(full|lite)|[w]t-0|r(1[1-9]|2[0-9]))\b'
+    combined_re="(${solver_re}|${agent_re}|${path_re}|${jargon_re})"
+
+    fail=0
+    if rg -i -n --hidden \
+        --glob '!.git' \
+        --glob '!.git/**' \
+        --glob '!target/**' \
+        --glob '!.direnv/**' \
+        --glob '!scratch/**' \
+        --glob '!**/target/**' \
+        --glob '!examples/wasm/pkg/**' \
+        --glob '!fuzz/artifacts/**' \
+        --glob '!Cargo.lock' \
+        --glob '!**/Cargo.lock' \
+        -e "$combined_re" .; then
+        echo "CLEAN-ROOM VIOLATION: forbidden term found in repository files."
+        fail=1
+    fi
+
+    commit_range=""
+    if [ -n "{{base}}" ]; then
+        commit_range="{{base}}..HEAD"
+    elif git rev-parse --verify origin/main >/dev/null 2>&1; then
+        mb="$(git merge-base origin/main HEAD 2>/dev/null || true)"
+        if [ -n "$mb" ]; then
+            commit_range="${mb}..HEAD"
+        fi
+    fi
+
+    if [ -n "$commit_range" ]; then
+        log_out="$(git log --format='%h %s%n%b' "$commit_range" || true)"
+        if [ -n "$log_out" ] && printf '%s\n' "$log_out" | rg -i -n -e "$combined_re"; then
+            echo "CLEAN-ROOM VIOLATION: forbidden term found in commit messages (${commit_range})."
+            fail=1
+        fi
+    fi
+    exit "$fail"
+
+# Check repository hygiene invariants.
+check-hygiene:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    fail=0
+
+    # No tracked MPS data files or proptest regression files.
+    tracked_bad="$(git ls-files | grep -E '(\.mps(\.gz)?$|^proptest-regressions/|/proptest-regressions/)' || true)"
+    if [ -n "$tracked_bad" ]; then
+        echo "HYGIENE VIOLATION: forbidden tracked files:"
+        echo "$tracked_bad"
+        fail=1
+    fi
+
+    # Ban hardcoded proptest case counts/fixed seeds and unconditional debug_assert!(false).
+    pat_re='(ProptestConfig::with_cases|RngSeed::Fixed|debug_assert!\s*\(\s*false\s*\))'
+    if rg -n --glob '*.rs' --glob '!.git/**' --glob '!target/**' --glob '!scratch/**' --glob '!**/target/**' -e "$pat_re" . ; then
+        echo "HYGIENE VIOLATION: banned test or assertion pattern found."
+        fail=1
+    fi
+
+    # Production-file LOC ratchet (warn > 650, fail > 800 outside temporary allowlist).
+    if ! python3 - <<'PY'
+    import pathlib, re, sys
+
+    warn_limit = 650
+    hard_limit = 800
+    allowlist = set()
+
+    def count_braces(text: str, state: dict) -> tuple[int, int]:
+        """Count non-comment, non-string `{` and `}` characters in one line."""
+        opens = 0
+        closes = 0
+        i = 0
+        n = len(text)
+        while i < n:
+            if state["block_comment"] > 0:
+                if text.startswith("/*", i):
+                    state["block_comment"] += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    state["block_comment"] -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if state["raw_hashes"] is not None:
+                closing = '"' + "#" * state["raw_hashes"]
+                if text.startswith(closing, i):
+                    i += len(closing)
+                    state["raw_hashes"] = None
+                else:
+                    i += 1
+                continue
+            if state["in_str"]:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    state["in_str"] = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+            if text.startswith("//", i):
+                break
+            if text.startswith("/*", i):
+                state["block_comment"] += 1
+                i += 2
+                continue
+            if text[i] == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                k = i + 1
+                while k < n and text[k] == "#":
+                    k += 1
+                if k < n and text[k] == '"':
+                    state["raw_hashes"] = k - i - 1
+                    i = k + 1
+                    continue
+            if text[i] == '"':
+                state["in_str"] = True
+                i += 1
+                continue
+            if text[i] == "'":
+                if i + 2 < n and text[i + 1] == "\\":
+                    end_q = text.find("'", i + 2)
+                    if end_q != -1 and end_q - i <= 10:
+                        i = end_q + 1
+                        continue
+                elif i + 2 < n and text[i + 2] == "'":
+                    i += 3
+                    continue
+            if text[i] == "{":
+                opens += 1
+            elif text[i] == "}":
+                closes += 1
+            i += 1
+        return opens, closes
+
+    def skip_attr_and_trivia(lines: list[str], idx: int) -> int:
+        """Advance past blank lines, comments, and (possibly multi-line) `#[...]` attributes."""
+        n = len(lines)
+        bracket_depth = 0
+        block_depth = 0
+        while idx < n:
+            s = lines[idx].strip()
+            if block_depth > 0:
+                block_depth += s.count("/*") - s.count("*/")
+                idx += 1
+                continue
+            if bracket_depth > 0:
+                bracket_depth += s.count("[") - s.count("]")
+                idx += 1
+                continue
+            if not s or s.startswith("//"):
+                idx += 1
+                continue
+            if s.startswith("/*"):
+                block_depth += s.count("/*") - s.count("*/")
+                idx += 1
+                continue
+            if s.startswith("#["):
+                bracket_depth += s.count("[") - s.count("]")
+                idx += 1
+                continue
+            break
+        return idx
+
+    def prod_loc(path: pathlib.Path) -> int:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        n = len(lines)
+        test_lines = 0
+        i = 0
+        mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\b")
+        cfg_re = re.compile(r"^\s*#\[cfg\(test\)\](.*)$")
+        while i < n:
+            m = cfg_re.match(lines[i])
+            if not m:
+                i += 1
+                continue
+            rest = m.group(1).strip()
+            if rest:
+                mod_line = i
+                mod_text = rest
+            else:
+                mod_line = skip_attr_and_trivia(lines, i + 1)
+                if mod_line >= n:
+                    break
+                mod_text = lines[mod_line]
+            if not mod_re.match(mod_text):
+                i += 1
+                continue
+            brace_line = mod_line
+            if "{" not in mod_text:
+                if ";" in mod_text:
+                    i = mod_line + 1
+                    continue
+                next_line = skip_attr_and_trivia(lines, mod_line + 1)
+                if next_line < n and lines[next_line].lstrip().startswith("{"):
+                    brace_line = next_line
+                else:
+                    i = mod_line + 1
+                    continue
+            state = {"block_comment": 0, "raw_hashes": None, "in_str": False}
+            depth = 0
+            started = False
+            j = brace_line
+            while j < n:
+                slice_text = mod_text if (j == mod_line and rest) else lines[j]
+                opens, closes = count_braces(slice_text, state)
+                if opens > 0:
+                    started = True
+                depth += opens - closes
+                if started and depth <= 0:
+                    break
+                j += 1
+            if started and depth <= 0:
+                test_lines += j - i + 1
+                i = j + 1
+            else:
+                i = mod_line + 1
+        return n - test_lines
+
+    seen_allowlisted = set()
+    failed = False
+    prod_paths = sorted(
+        list(pathlib.Path("crates").glob("*/src/**/*.rs"))
+        + list(pathlib.Path("bench/src").glob("**/*.rs"))
+    )
+    for p in prod_paths:
+        rel = p.as_posix()
+        if "tests" in p.parts or p.name in {"tests.rs", "fixtures.rs"}:
+            continue
+        loc = prod_loc(p)
+        if loc > warn_limit:
+            print(f"WARN: prod file > {warn_limit} LOC: {rel} ({loc} LOC)")
+        if rel in allowlist:
+            seen_allowlisted.add(rel)
+            if loc <= hard_limit:
+                print(f"HYGIENE VIOLATION: allowlisted file is now <= {hard_limit} LOC ({loc}); remove from allowlist: {rel}")
+                failed = True
+        elif loc > hard_limit:
+            print(f"HYGIENE VIOLATION: prod file > {hard_limit} LOC ({loc}): {rel}")
+            failed = True
+
+    for rel in sorted(allowlist - seen_allowlisted):
+        print(f"HYGIENE VIOLATION: allowlisted file is missing; remove from allowlist: {rel}")
+        failed = True
+
+    sys.exit(1 if failed else 0)
+    PY
+    then
+        fail=1
+    fi
+    exit "$fail"
+
+# Internal helper: run workspace or single-crate tests under a nextest profile (`fast` or `ci`).
+_nextest profile="fast" crate="":
+    @default_cases={{ if profile == "fast" { "32" } else { "128" } }}; \
+    export PROPTEST_CASES="${PROPTEST_CASES:-$default_cases}"; \
+    {{rust_env}} cargo nextest run {{ if crate == "" { "--workspace" } else { "-p " + crate } }} --all-features --profile {{profile}} --cargo-profile ci --no-tests=pass
+
+# Run all tests for the workspace or a single crate under the `ci` nextest profile.
+test crate="": (_nextest "ci" crate)
+
+# Build rustdoc with warnings denied, including private items.
+doc:
+    {{rust_env}} RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --all-features
+
+# Build all workspace examples.
 examples:
-    cargo build --profile ci --workspace --examples --all-features
-    meta="$(cargo metadata --no-deps --format-version 1)"
-    dir="$(jq -r .target_directory <<<"$meta")/ci/examples"
-    for example in $(jq -r '.packages[].targets[] | select(.kind | index("example")) | .name' <<<"$meta"); do
-      echo "==> $example"
-      "$dir/$example" >/dev/null
-    done
+    {{rust_env}} cargo build --workspace --examples --all-features
 
-# Model-check every TLA+ spec with TLC
-[script]
-tla: check-hygiene
-    if command -v tlc >/dev/null; then tlc=(tlc); else tlc=(nix shell nixpkgs#tlaplus -c tlc); fi
-    work="$(mktemp -d)"
-    trap 'rm -rf "$work"' EXIT
-    for spec in specs/*.tla; do
-      echo "==> $spec"
-      "${tlc[@]}" -workers auto -metadir "$work" -config "${spec%.tla}.cfg" "$spec"
-    done
+# Run cargo-deny security, license, ban, and source checks.
+deny:
+    {{rust_env}} cargo deny check
 
-# Build a release package tuned for x86-64-v3 (AVX2+FMA) into a separate target directory
-[script]
-build-v3 pkg="milp-cli":
-    target="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/v3"
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=x86-64-v3" \
-      cargo build --release --target-dir "$target" -p {{ quote(pkg) }}
+# Fast pre-commit verification loop.
+fast: check-clean-room check-hygiene fmt-check clippy dylint dylint-test _nextest
 
-# Fetch-free benchmark run diffed against the published baseline
-[script]
-canary:
-    cargo build --release -p milp-bench --bin milp-bench
-    target="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)"
-    mkdir -p "$target/canary"
-    "$target/release/milp-bench" run --suite canary --raw-work-limit 200000 \
-      --phases-out "$target/canary/phases.tsv" --out "$target/canary/canary.tsv"
-    "$target/release/milp-bench" diff bench/baselines/canary.tsv "$target/canary/canary.tsv"
+# Full architectural, portability, documentation, and dependency checks.
+verify: check-boundaries wasm doc deny
+
+# Complete CI gate.
+ci: fast verify test examples

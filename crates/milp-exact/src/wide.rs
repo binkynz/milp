@@ -1,575 +1,349 @@
-//! Checked 384-bit two's-complement integers and fast `i128`-buffered bound accumulators.
+//! Checked 384-bit signed integers.
 //!
-//! Designed for exact safe-bound evaluation where sums stay below `2^274` under model limits:
-//! [`Total`] accumulates `i128` terms without touching 6-limb arithmetic while the settled total
-//! stays within `[-2^382, 2^382)`, failing at the exact same term as one-by-one 384-bit addition.
+//! [`Wide`] stores six little-endian `u64` limbs in two's complement and covers
+//! `[-2^383, 2^383 - 1]`. It lives on the stack and never allocates outside `Display`. Addition,
+//! comparison, and shifts are linear in the limb count; multiplication and division are quadratic
+//! in the limbs in use. An operation whose exact result is out of range returns `None`.
 
+pub(crate) mod gcd;
 mod integer;
-mod limb;
+pub(crate) mod limb;
 
 use std::cmp::Ordering;
+use std::fmt;
 
-/// Signed 384-bit two's-complement integer stored in six little-endian `u64` limbs.
+use crate::integer::word;
+
+/// Limbs in a [`Wide`].
+pub(crate) const LIMBS: usize = 6;
+/// Limbs in a magnitude with one limb of headroom, as division needs.
+const PADDED: usize = LIMBS + 1;
+/// Limbs in a full product.
+const DOUBLE: usize = LIMBS * 2;
+
+/// A signed 384-bit integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Wide {
-    limbs: [u64; 6],
+    limbs: [u64; LIMBS],
 }
-
-/// Checked 384-bit accumulator that buffers `i128` additions while headroom guarantees equivalence
-/// with term-by-term 384-bit checked addition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Total {
-    settled: Wide,
-    pending: i128,
-}
-
-/// Checked `i64 * i128` multiplication fast path.
-#[derive(Clone, Copy, Debug)]
-pub struct Narrow;
 
 impl Wide {
-    /// Additive identity (`0`).
-    pub const ZERO: Wide = Wide { limbs: [0; 6] };
-    /// Multiplicative identity (`1`).
-    pub const ONE: Wide = Wide {
-        limbs: [1, 0, 0, 0, 0, 0],
+    /// Width of the two's-complement representation.
+    pub const BITS: u32 = 384;
+    /// Additive identity.
+    pub const ZERO: Self = Self::from_i128(0);
+    /// Multiplicative identity.
+    pub const ONE: Self = Self::from_i128(1);
+    /// Most negative value, `-2^383`.
+    pub const MIN: Self = Self {
+        limbs: [0, 0, 0, 0, 0, 1 << 63],
     };
-    const BITS: u32 = 384;
+    /// Largest value, `2^383 - 1`.
+    pub const MAX: Self = Self {
+        limbs: [
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX >> 1,
+        ],
+    };
 
-    /// Converts a signed 128-bit integer to 384 bits by sign extension.
-    #[inline]
-    pub fn from_i128(value: i128) -> Wide {
-        let fill = if value < 0 { u64::MAX } else { 0 };
-        let bits = value as u128;
+    /// Converts without loss.
+    #[must_use]
+    pub fn from_i64(value: i64) -> Self {
+        Self::from_i128(i128::from(value))
+    }
 
-        Wide {
-            limbs: [bits as u64, (bits >> 64) as u64, fill, fill, fill, fill],
+    /// Converts without loss.
+    #[must_use]
+    pub const fn from_i128(value: i128) -> Self {
+        let bits = word::to_bits(value);
+        let fill = sign_fill(value < 0);
+        Self {
+            limbs: [word::low(bits), word::high(bits), fill, fill, fill, fill],
         }
     }
 
-    /// Constructs `value * 2^128` exactly in 384 bits by sign extension.
-    #[inline]
-    pub const fn from_i128_shl128(value: i128) -> Wide {
-        let fill = if value < 0 { u64::MAX } else { 0 };
-        let bits = value as u128;
-
-        Wide {
-            limbs: [0, 0, bits as u64, (bits >> 64) as u64, fill, fill],
-        }
+    /// Narrows to `i64`, or returns `None` when out of range.
+    #[must_use]
+    pub fn to_i64(self) -> Option<i64> {
+        self.to_i128().and_then(|value| i64::try_from(value).ok())
     }
 
-    /// Constructs `whole * 2^128 + fraction` exactly in 384 bits.
-    #[inline]
-    pub const fn from_split(whole: i128, fraction: u128) -> Wide {
-        let fill = if whole < 0 { u64::MAX } else { 0 };
-        let bits = whole as u128;
-
-        Wide {
-            limbs: [
-                fraction as u64,
-                (fraction >> 64) as u64,
-                bits as u64,
-                (bits >> 64) as u64,
-                fill,
-                fill,
-            ],
-        }
-    }
-
-    /// Constructs `(−1)^negative * magnitude * 2^bits`, returning `None` on signed 384-bit overflow.
-    #[inline]
-    pub fn from_u64_shl_signed(magnitude: u64, bits: u32, negative: bool) -> Option<Wide> {
-        if magnitude == 0 {
-            return Some(Wide::ZERO);
-        }
-        let sig_bits = u64::BITS - magnitude.leading_zeros();
-        let high_bit = bits.saturating_add(sig_bits);
-        if high_bit > Wide::BITS - 1 {
-            // Note: `-2^383` would fit in signed two's complement iff `negative` and exact power of two,
-            // matching `Wide::from_i128(magnitude).checked_shl(bits)` returning `None` first because
-            // `checked_shl` checks signed positive capacity `< 2^383`.
-            return None;
-        }
-        let mut limbs = [0_u64; 6];
-        let w = (bits / 64) as usize;
-        let r = bits % 64;
-        if let Some(slot) = limbs.get_mut(w) {
-            *slot = magnitude << r;
-        }
-        if r != 0
-            && let Some(slot) = limbs.get_mut(w + 1)
-        {
-            *slot = magnitude >> (64 - r);
-        }
-        let value = Wide { limbs };
-        if negative {
-            value.checked_neg()
-        } else {
-            Some(value)
-        }
-    }
-
-    /// Constructs a `Wide` from raw little-endian two's-complement 64-bit limbs.
-    pub fn from_limbs(limbs: [u64; 6]) -> Wide {
-        Wide { limbs }
-    }
-
-    /// Returns `true` if `self < 0`.
-    #[inline]
-    pub fn is_negative(self) -> bool {
-        self.limbs[5] >> 63 == 1
-    }
-
-    /// Returns the sign of `self` (`Less`, `Equal`, or `Greater`).
-    pub fn signum(self) -> Ordering {
-        if self.is_negative() {
-            Ordering::Less
-        } else if self == Wide::ZERO {
-            Ordering::Equal
-        } else {
-            Ordering::Greater
-        }
-    }
-
-    /// Narrows `self` to `i128`, or `None` if out of range.
-    #[inline]
+    /// Narrows to `i128`, or returns `None` when out of range.
+    #[must_use]
     pub fn to_i128(self) -> Option<i128> {
-        let low = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
-        let value = low as i128;
-        let fill = (value >> 127) as u64;
-        let diff = (self.limbs[2] ^ fill)
-            | (self.limbs[3] ^ fill)
-            | (self.limbs[4] ^ fill)
-            | (self.limbs[5] ^ fill);
-        (diff == 0).then_some(value)
+        let [low, high, rest @ ..] = self.limbs;
+        let value = word::from_bits(word::join(low, high));
+        let fill = sign_fill(value < 0);
+        rest.iter().all(|&limb| limb == fill).then_some(value)
     }
 
-    /// Splits `self = whole * 2^128 + fraction` with `0 <= fraction < 2^128`, returning `None` if
-    /// `whole` does not fit in `i128`.
-    #[inline]
-    pub fn split(self) -> Option<(i128, u128)> {
-        let fraction = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
-        let whole = (u128::from(self.limbs[2]) | (u128::from(self.limbs[3]) << 64)) as i128;
-        let fill = if whole < 0 { u64::MAX } else { 0 };
-
-        (self.limbs[4] == fill && self.limbs[5] == fill).then_some((whole, fraction))
+    /// Nearest `f64`, with ties to even.
+    ///
+    /// The result is exact only when the value has at most 53 significant bits, so it must never
+    /// feed a feasibility, bound, or certificate decision.
+    #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "canonical IEEE-754 Wide-to-f64 encoder in milp-exact::wide"
+    )]
+    pub fn to_f64(self) -> f64 {
+        let mut magnitude = self.magnitude();
+        let length = limb::bit_length(&magnitude);
+        if length == 0 {
+            return 0.0;
+        }
+        limb::shift_left(&mut magnitude, Self::BITS - length);
+        let [rest @ .., top] = magnitude;
+        let mantissa = top >> 11;
+        let tail = top & 0x7FF;
+        let tie_up = mantissa & 1 == 1 || rest.iter().any(|&limb| limb != 0);
+        let round_up = tail > 0x400 || (tail == 0x400 && tie_up);
+        // The mantissa still holds its implicit leading bit, which adds one to the exponent field,
+        // and a mantissa that rounds up to the next power of two carries into it correctly.
+        let bits = (u64::from(length + 1021) << 52) + mantissa + u64::from(round_up);
+        f64::from_bits(bits | (u64::from(self.is_negative()) << 63))
     }
 
-    #[inline]
-    fn as_i64_fast(self) -> Option<i64> {
-        let v = self.limbs[0] as i64;
-        let fill = (v >> 63) as u64;
-        let diff = (self.limbs[1] ^ fill)
-            | (self.limbs[2] ^ fill)
-            | (self.limbs[3] ^ fill)
-            | (self.limbs[4] ^ fill)
-            | (self.limbs[5] ^ fill);
-        (diff == 0).then_some(v)
+    /// Whether the value is zero.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        *self == Self::ZERO
     }
 
-    /// Checked addition, returning `None` on signed 384-bit overflow.
-    #[inline]
-    pub fn checked_add(self, other: Wide) -> Option<Wide> {
-        if let (Some(a), Some(b)) = (self.to_i128(), other.to_i128())
-            && let Some(sum) = a.checked_add(b)
-        {
-            return Some(Wide::from_i128(sum));
-        }
-        let mut limbs = [0; 6];
-        let mut carry = false;
-        for ((out, a), b) in limbs.iter_mut().zip(self.limbs).zip(other.limbs) {
-            let (sum, first) = a.overflowing_add(b);
-            let (sum, second) = sum.overflowing_add(u64::from(carry));
-            *out = sum;
-            carry = first || second;
-        }
-
-        let sum = Wide { limbs };
-        let mixed = self.is_negative() != other.is_negative();
-        (mixed || sum.is_negative() == self.is_negative()).then_some(sum)
+    /// Whether the value is below zero.
+    #[must_use]
+    pub const fn is_negative(&self) -> bool {
+        self.limbs[LIMBS - 1] >> 63 == 1
     }
 
-    /// Checked negation, returning `None` for `-2^383`.
-    #[inline]
-    pub fn checked_neg(self) -> Option<Wide> {
-        if let Some(a) = self.to_i128()
-            && let Some(neg) = a.checked_neg()
-        {
-            return Some(Wide::from_i128(neg));
-        }
-        Wide {
-            limbs: self.limbs.map(|limb| !limb),
-        }
-        .checked_add(Wide::ONE)
+    /// Returns `self + other`, or `None` when out of range.
+    #[must_use]
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        let mut sum = *self;
+        limb::add_assign(&mut sum.limbs, &other.limbs);
+        let overflow =
+            self.is_negative() == other.is_negative() && sum.is_negative() != self.is_negative();
+        (!overflow).then_some(sum)
     }
 
-    /// Checked subtraction, returning `None` on signed 384-bit overflow.
-    #[inline]
-    pub fn checked_sub(self, other: Wide) -> Option<Wide> {
-        if let (Some(a), Some(b)) = (self.to_i128(), other.to_i128())
-            && let Some(diff) = a.checked_sub(b)
-        {
-            return Some(Wide::from_i128(diff));
-        }
-        let mut limbs = [0; 6];
-        let mut borrow = false;
-        for ((out, a), b) in limbs.iter_mut().zip(self.limbs).zip(other.limbs) {
-            let (diff, first) = a.overflowing_sub(b);
-            let (diff, second) = diff.overflowing_sub(u64::from(borrow));
-            *out = diff;
-            borrow = first || second;
-        }
-        let diff = Wide { limbs };
-        let mixed = self.is_negative() != other.is_negative();
-        (!mixed || diff.is_negative() == self.is_negative()).then_some(diff)
+    /// Returns `self - other`, or `None` when out of range.
+    #[must_use]
+    pub fn checked_sub(&self, other: &Self) -> Option<Self> {
+        let mut difference = *self;
+        limb::sub_assign(&mut difference.limbs, &other.limbs);
+        let overflow = self.is_negative() != other.is_negative()
+            && difference.is_negative() != self.is_negative();
+        (!overflow).then_some(difference)
     }
 
-    /// Computes `self + (-1)^negative * magnitude * 2^shift`, returning `None` if either the
-    /// shifted addend reaches `2^383` or the signed 384-bit sum overflows.
-    #[inline]
-    pub fn checked_add_u128_shl_signed(
-        self,
-        magnitude: u128,
-        shift: u32,
-        negative: bool,
-    ) -> Option<Wide> {
-        if magnitude == 0 {
-            return Some(self);
-        }
-        let sig_bits = u128::BITS - magnitude.leading_zeros();
-        if shift.saturating_add(sig_bits) > Wide::BITS - 1 {
+    /// Returns `-self`, or `None` for [`Wide::MIN`].
+    #[must_use]
+    pub fn checked_neg(&self) -> Option<Self> {
+        Self::from_magnitude(self.magnitude(), !self.is_negative())
+    }
+
+    /// Returns `|self|`, or `None` for [`Wide::MIN`].
+    #[must_use]
+    pub fn checked_abs(&self) -> Option<Self> {
+        Self::from_magnitude(self.magnitude(), false)
+    }
+
+    /// Returns `self * other`, or `None` when out of range.
+    #[must_use]
+    pub fn checked_mul(&self, other: &Self) -> Option<Self> {
+        let mut product = [0; DOUBLE];
+        limb::multiply(
+            &mut product,
+            limb::trim(&self.magnitude()),
+            limb::trim(&other.magnitude()),
+        );
+        if limb::significant(&product) > LIMBS {
             return None;
-        }
-        let w = (shift / 64) as usize;
-        let r = shift % 64;
-        let lo = magnitude as u64;
-        let hi = (magnitude >> 64) as u64;
-        let (t0, t1, t2) = if r == 0 {
-            (lo, hi, 0)
-        } else {
-            (lo << r, (lo >> (64 - r)) | (hi << r), hi >> (64 - r))
-        };
-        let b_limbs = match w {
-            0 => [t0, t1, t2, 0, 0, 0],
-            1 => [0, t0, t1, t2, 0, 0],
-            2 => [0, 0, t0, t1, t2, 0],
-            3 => [0, 0, 0, t0, t1, t2],
-            4 => [0, 0, 0, 0, t0, t1],
-            _ => [0, 0, 0, 0, 0, t0],
-        };
-        let mut limbs = [0_u64; 6];
-        if negative {
-            let mut borrow = false;
-            for ((out, a), b) in limbs.iter_mut().zip(self.limbs).zip(b_limbs) {
-                let (diff, first) = a.overflowing_sub(b);
-                let (diff, second) = diff.overflowing_sub(u64::from(borrow));
-                *out = diff;
-                borrow = first || second;
-            }
-            let diff = Wide { limbs };
-            (!self.is_negative() || diff.is_negative()).then_some(diff)
-        } else {
-            let mut carry = false;
-            for ((out, a), b) in limbs.iter_mut().zip(self.limbs).zip(b_limbs) {
-                let (sum, first) = a.overflowing_add(b);
-                let (sum, second) = sum.overflowing_add(u64::from(carry));
-                *out = sum;
-                carry = first || second;
-            }
-            let sum = Wide { limbs };
-            (self.is_negative() || !sum.is_negative()).then_some(sum)
-        }
-    }
-
-    /// Checked multiplication by an `i128` scalar, returning `None` on overflow.
-    #[inline]
-    pub fn checked_mul_i128(self, factor: i128) -> Option<Wide> {
-        if factor == 0 {
-            return Some(Wide::ZERO);
-        }
-        if factor == 1 {
-            return (self.limbs != [0, 0, 0, 0, 0, 1_u64 << 63]).then_some(self);
-        }
-        if factor == -1 {
-            return self.checked_neg();
-        }
-        let negative = self.is_negative() != (factor < 0);
-        let magnitude = self.magnitude();
-        let factor_abs = factor.unsigned_abs();
-        if (factor_abs >> 64) == 0 {
-            let d = u128::from(factor_abs as u64);
-            let mut out = [0_u64; 6];
-            let mut carry = 0_u128;
-            for (dst, &limb) in out.iter_mut().zip(magnitude.iter()) {
-                let prod = u128::from(limb) * d + carry;
-                *dst = prod as u64;
-                carry = prod >> 64;
-            }
-            if carry != 0 {
-                return None;
-            }
-            return Wide::signed(out, negative);
-        }
-        let factor = [factor_abs as u64, (factor_abs >> 64) as u64];
-        let used = magnitude
-            .iter()
-            .rposition(|&limb| limb != 0)
-            .map_or(0, |at| at + 1);
-        let digits = match factor {
-            [_, 0] => 1,
-            _ => 2,
-        };
-        let factor = factor.get(..digits)?;
-
-        let mut product = [0_u64; 8];
-        for (offset, &limb) in magnitude.iter().enumerate().take(used) {
-            let mut carry: u128 = 0;
-            for (step, &digit) in factor.iter().enumerate() {
-                let slot = product.get_mut(offset + step)?;
-                let total = u128::from(limb) * u128::from(digit) + u128::from(*slot) + carry;
-                *slot = total as u64;
-                carry = total >> 64;
-            }
-            *product.get_mut(offset + factor.len())? = carry as u64;
-        }
-
-        let [a, b, c, d, e, f, g, h] = product;
-        if g != 0 || h != 0 {
-            return None;
-        }
-        Wide::signed([a, b, c, d, e, f], negative)
-    }
-
-    /// Checked multiplication `self * other`, returning `None` on overflow.
-    #[inline]
-    pub fn checked_mul(self, other: Wide) -> Option<Wide> {
-        if let (Some(a), Some(b)) = (self.as_i64_fast(), other.as_i64_fast()) {
-            return Some(Wide::from_i128(i128::from(a) * i128::from(b)));
         }
         let negative = self.is_negative() != other.is_negative();
-        let low = limb::Limbs::product_checked(self.magnitude(), other.magnitude())?;
-        Wide::signed(low, negative)
+        Self::from_magnitude(limb::resize(&product), negative)
     }
 
-    /// Wrapping multiplication modulo `2^384`.
-    pub fn wrapping_mul(self, other: Wide) -> Wide {
-        Wide {
-            limbs: limb::Limbs::product_low(self.limbs, other.limbs),
-        }
+    /// Returns the quotient truncated towards zero and the remainder, which takes the sign of
+    /// `self`; `None` for a zero divisor or for `MIN / -1`.
+    #[must_use]
+    pub fn div_rem(&self, divisor: &Self) -> Option<(Self, Self)> {
+        let mut remainder: [u64; PADDED] = limb::resize(&self.magnitude());
+        let mut quotient = [0; LIMBS];
+        limb::divide(&mut remainder, &mut divisor.magnitude(), &mut quotient)?;
+        let negative = self.is_negative() != divisor.is_negative();
+        Some((
+            Self::from_magnitude(quotient, negative)?,
+            Self::from_magnitude(limb::resize(&remainder), self.is_negative())?,
+        ))
     }
 
-    /// Wrapping subtraction modulo `2^384`.
-    pub fn wrapping_sub(self, other: Wide) -> Wide {
-        Wide {
-            limbs: limb::Limbs::subtract(self.limbs, other.limbs),
-        }
+    /// Non-negative greatest common divisor, with `gcd(0, 0) == 0`; `None` only when it is `2^383`.
+    #[must_use]
+    pub fn gcd(&self, other: &Self) -> Option<Self> {
+        let mut first: [u64; PADDED] = limb::resize(&self.magnitude());
+        let mut second: [u64; PADDED] = limb::resize(&other.magnitude());
+        let common = gcd::gcd(&mut first, &mut second)?;
+        Self::from_magnitude(limb::resize(common), false)
     }
 
-    /// Number of trailing zero bits (`384` for zero).
-    #[inline]
-    pub fn trailing_zeros(self) -> u32 {
-        if self.limbs[0] != 0 {
-            return self.limbs[0].trailing_zeros();
+    /// Returns `self * 2^bits`, or `None` when out of range.
+    #[must_use]
+    pub fn shl(&self, bits: u32) -> Option<Self> {
+        if self.is_zero() {
+            return Some(Self::ZERO);
         }
-        let mut zeros = 64;
-        for limb in self.limbs.iter().skip(1) {
-            if *limb != 0 {
-                return zeros + limb.trailing_zeros();
-            }
-            zeros += 64;
-        }
-        zeros
-    }
-
-    /// Computes `gcd(|self|, |other|)` via the binary GCD algorithm, returning `None` if the
-    /// result equals `2^383` (overflowing signed positive range).
-    pub fn gcd(self, other: Wide) -> Option<Wide> {
-        let (mut first, mut second) = (self.magnitude(), other.magnitude());
-        let zeros = |limbs: [u64; 6]| Wide { limbs }.trailing_zeros();
-        if zeros(first) == Wide::BITS {
-            return Wide::signed(second, false);
-        }
-        if zeros(second) == Wide::BITS {
-            return Wide::signed(first, false);
-        }
-
-        let twos = zeros(first).min(zeros(second));
-        first = limb::Limbs::shift_right(first, zeros(first), 0);
-        loop {
-            second = limb::Limbs::shift_right(second, zeros(second), 0);
-            if limb::Limbs::compare(first, second) == Ordering::Greater {
-                std::mem::swap(&mut first, &mut second);
-            }
-            second = limb::Limbs::subtract(second, first);
-            if zeros(second) == Wide::BITS {
-                break;
-            }
-        }
-        Wide::signed(limb::Limbs::shift_left(first, twos), false)
-    }
-
-    /// Checked left shift by `bits`, returning `None` if any significant bit would overflow.
-    pub fn checked_shl(self, bits: u32) -> Option<Wide> {
-        let magnitude = self.magnitude();
-        if magnitude.iter().all(|&limb| limb == 0) {
-            return Some(Wide::ZERO);
-        }
-        if bits >= limb::Limbs::leading_zeros(magnitude) {
+        let mut magnitude = self.magnitude();
+        if limb::bit_length(&magnitude).saturating_add(bits) > Self::BITS {
             return None;
         }
-
-        Wide::signed(limb::Limbs::shift_left(magnitude, bits), self.is_negative())
+        limb::shift_left(&mut magnitude, bits);
+        Self::from_magnitude(magnitude, self.is_negative())
     }
 
-    /// Arithmetic right shift computing `floor(self / 2^bits)`.
-    #[inline]
-    pub fn floor_shr(self, bits: u32) -> Wide {
-        if bits == 0 {
-            return self;
-        }
-        if bits < 128
-            && let Some(v) = self.to_i128()
-        {
-            return Wide::from_i128(v >> bits);
-        }
-        let fill = if self.is_negative() { u64::MAX } else { 0 };
-
-        Wide {
-            limbs: limb::Limbs::shift_right(self.limbs, bits, fill),
-        }
+    /// Returns `floor(self / 2^bits)`.
+    #[must_use]
+    pub fn shr(&self, bits: u32) -> Self {
+        let mut shifted = *self;
+        limb::shift_right(&mut shifted.limbs, bits, sign_fill(self.is_negative()));
+        shifted
     }
 
-    /// Computes `floor(self / divisor)` for `self >= 0` and `divisor > 0` by binary long division.
-    pub fn divide(self, divisor: Wide) -> Option<Wide> {
-        if self.is_negative() || divisor.signum() != Ordering::Greater {
-            return None;
-        }
-
-        let mut quotient = [0_u64; 6];
-        let mut remainder = [0_u64; 6];
-        for bit in (0..Wide::BITS).rev() {
-            remainder = limb::Limbs::shift_left(remainder, 1);
-            remainder[0] |= limb::Limbs::bit(self.limbs, bit);
-            if limb::Limbs::compare(remainder, divisor.limbs) != Ordering::Less {
-                remainder = limb::Limbs::subtract(remainder, divisor.limbs);
-                let limb = quotient.get_mut((bit / 64) as usize)?;
-                *limb |= 1 << (bit % 64);
-            }
-        }
-
-        Some(Wide { limbs: quotient })
-    }
-
-    /// Returns the little-endian unsigned 64-bit limbs of `|self|`.
-    pub fn magnitude(self) -> [u64; 6] {
-        if !self.is_negative() {
-            return self.limbs;
-        }
-
-        let mut limbs = self.limbs.map(|limb| !limb);
-        for limb in &mut limbs {
-            let (next, carry) = limb.overflowing_add(1);
-            *limb = next;
-            if !carry {
-                break;
-            }
+    /// Little-endian limbs of `|self|`, which is at most `2^383`.
+    pub(crate) fn magnitude(&self) -> [u64; LIMBS] {
+        let mut limbs = self.limbs;
+        if self.is_negative() {
+            limb::negate(&mut limbs);
         }
         limbs
     }
 
-    /// Returns a floating-point approximation of `self` (for display or steering only).
-    pub fn approximate(self) -> f64 {
-        // 2^64.
-        const LIMB: f64 = f64::from_bits(0x43F0_0000_0000_0000);
-        let magnitude = self
-            .magnitude()
-            .iter()
-            .rev()
-            .fold(0.0, |total, &limb| total * LIMB + limb as f64);
+    /// Number of active 64-bit limbs in `|self|`, counting at least `1` for zero.
+    pub(crate) fn used_limbs(&self) -> u64 {
+        let count = limb::significant(&self.magnitude());
+        crate::integer::word::usize_to_u64(count).max(1)
+    }
 
-        if self.is_negative() {
-            -magnitude
+    /// Converts without loss to an arbitrary-precision integer.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn to_bigint(&self) -> num_bigint::BigInt {
+        let mag = self.magnitude();
+        let mut bytes = [0_u8; LIMBS * 8];
+        for (chunk, &limb) in bytes.chunks_exact_mut(8).zip(&mag) {
+            chunk.copy_from_slice(&limb.to_le_bytes());
+        }
+        let sign = if self.is_zero() {
+            num_bigint::Sign::NoSign
+        } else if self.is_negative() {
+            num_bigint::Sign::Minus
         } else {
-            magnitude
-        }
+            num_bigint::Sign::Plus
+        };
+        num_bigint::BigInt::from_bytes_le(sign, &bytes)
     }
 
-    // Whether the value lies in [-2^382, 2^382), where adding any i128 cannot overflow.
-    fn has_headroom(self) -> bool {
-        matches!(self.limbs[5] >> 62, 0 | 3)
+    /// Narrows an arbitrary-precision integer to [`Wide`], or returns `None` when out of range.
+    #[cfg(feature = "bigint")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+    #[must_use]
+    pub fn from_bigint(value: &num_bigint::BigInt) -> Option<Self> {
+        let mut mag = [0_u64; LIMBS];
+        let mut digits = value.iter_u64_digits();
+        for slot in &mut mag {
+            match digits.next() {
+                Some(limb) => *slot = limb,
+                None => break,
+            }
+        }
+        if digits.next().is_some() {
+            return None;
+        }
+        Self::from_magnitude(mag, *value < num_bigint::BigInt::ZERO)
     }
 
-    fn signed(magnitude: [u64; 6], negative: bool) -> Option<Wide> {
-        let value = Wide { limbs: magnitude };
-
-        match (value.is_negative(), negative) {
-            (true, _) => None,
-            (false, true) => value.checked_neg(),
-            (false, false) => Some(value),
+    /// Applies a sign to an unsigned magnitude, or returns `None` when out of range.
+    pub(crate) fn from_magnitude(magnitude: [u64; LIMBS], negative: bool) -> Option<Self> {
+        let mut value = Self { limbs: magnitude };
+        if negative {
+            limb::negate(&mut value.limbs);
         }
+        // Out-of-range magnitudes land on the wrong side of zero.
+        (value.is_negative() == negative || value.is_zero()).then_some(value)
     }
 }
 
-impl Total {
-    /// Zero accumulator.
-    pub const ZERO: Total = Total {
-        settled: Wide::ZERO,
-        pending: 0,
-    };
-
-    /// Adds an `i128` term in place, returning `None` on 384-bit overflow.
-    #[inline(always)]
-    pub fn add(&mut self, term: i128) -> Option<()> {
-        if self.settled.has_headroom()
-            && let Some(pending) = self.pending.checked_add(term)
-        {
-            self.pending = pending;
-            return Some(());
-        }
-        self.carry(term)
-    }
-
-    /// Adds a 384-bit [`Wide`] term in place, returning `None` on 384-bit overflow.
-    pub fn add_wide(&mut self, term: Wide) -> Option<()> {
-        self.settled = self.value()?.checked_add(term)?;
-        self.pending = 0;
-        Some(())
-    }
-
-    /// Finalizes the accumulated 384-bit total, returning `None` on overflow.
-    pub fn value(self) -> Option<Wide> {
-        if self.pending == 0 {
-            return Some(self.settled);
-        }
-        self.settled.checked_add(Wide::from_i128(self.pending))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn carry(&mut self, term: i128) -> Option<()> {
-        self.add_wide(Wide::from_i128(term))
+impl From<i64> for Wide {
+    fn from(value: i64) -> Self {
+        Self::from_i64(value)
     }
 }
 
-impl Narrow {
-    /// Computes `a * b` in `i128`, returning `None` on overflow.
-    #[inline(always)]
-    pub fn product(a: i64, b: i128) -> Option<i128> {
-        let high = (b >> 64) as i64;
-        let low = b as u64;
-        let upper = i128::from(a) * i128::from(high);
-
-        match i64::try_from(upper) {
-            Ok(upper) => (i128::from(upper) << 64).checked_add(i128::from(a) * i128::from(low)),
-            Err(_) => Narrow::general(a, b),
-        }
+impl From<i128> for Wide {
+    fn from(value: i128) -> Self {
+        Self::from_i128(value)
     }
+}
 
-    #[cold]
-    #[inline(never)]
-    fn general(a: i64, b: i128) -> Option<i128> {
-        i128::from(a).checked_mul(b)
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl From<Wide> for num_bigint::BigInt {
+    fn from(value: Wide) -> Self {
+        value.to_bigint()
     }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<&num_bigint::BigInt> for Wide {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: &num_bigint::BigInt) -> Result<Self, Self::Error> {
+        Self::from_bigint(value).ok_or(crate::rational::Error::OutOfRange)
+    }
+}
+
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl TryFrom<num_bigint::BigInt> for Wide {
+    type Error = crate::rational::Error;
+
+    fn try_from(value: num_bigint::BigInt) -> Result<Self, Self::Error> {
+        Self::try_from(&value)
+    }
+}
+
+impl Ord for Wide {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Within one sign, two's-complement patterns order like the values.
+        other
+            .is_negative()
+            .cmp(&self.is_negative())
+            .then_with(|| limb::compare(&self.limbs, &other.limbs))
+    }
+}
+
+impl PartialOrd for Wide {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for Wide {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let digits = limb::decimal(&mut self.magnitude());
+        formatter.pad_integral(!self.is_negative(), "", &digits)
+    }
+}
+
+/// The limb that extends a sign upwards.
+const fn sign_fill(negative: bool) -> u64 {
+    if negative { u64::MAX } else { 0 }
 }
 
 #[cfg(test)]

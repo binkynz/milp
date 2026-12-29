@@ -1,819 +1,1094 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Unit tests for persistent [`Session`] orchestration, cuts, overlays, probes, barrier
+//! crossover, and stopped dual bounds.
 
-use milp_core::{clock, exec};
-use milp_exact::number;
-use milp_simplex::policy as simplex_policy;
+use milp_core::clock::{DetClock, FamilyWeights, RunControl, RunLimits, StopKind};
+use milp_core::coord::{LpCol, LpRow, WorkerId};
+use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
+use milp_core::exec::Execution;
+use milp_exact::value::Value;
+use milp_exact::wide::Wide;
 
-use crate::ExactLpRelaxation as _;
+use super::Session;
+use super::view::{ProbeBound, ProbeScratch};
+use crate::basis::{NonbasicStatus, Status};
+use crate::cert::{CertValue, DualFarkasCertificate, LpOutcome};
+use crate::engine::ActiveRefs;
+use crate::error::Error;
+use crate::lp::{Col, CutRow, Model, SharedLpCore, WorkingView};
+use crate::oneshot::solve;
+use crate::policy::{Method, Policy, PresolveMode, ScalingMode};
+use crate::simplex::{EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext};
 
-mod execution;
-mod reporting;
-mod sharpness;
+fn iv(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
+    let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
+    let h = hi.map_or(Endpoint::Unbounded, Endpoint::Finite);
+    Interval::new(l, h).expect("valid interval")
+}
 
-fn rat(n: i128, d: i128) -> number::Rational {
-    number::Rational::new(n, d).expect("valid rational")
+fn small_lp() -> Model {
+    // min -x - y  s.t. 2x + y <= 4, x + 2y <= 4, x, y >= 0 -> opt (4/3, 4/3), obj = -8/3
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), None), -1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4)), &[(x, 2), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4)), &[(x, 1), (y, 2)])
+        .expect("r1");
+    b.build().expect("model")
+}
+
+fn infeasible_lp() -> Model {
+    // x + y <= 1, x + y >= 3, x, y >= 0
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), 1).expect("x");
+    let y = b.add_var(iv(Some(0), None), 1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(1)), &[(x, 1), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(3), None), &[(x, 1), (y, 1)])
+        .expect("r1");
+    b.build().expect("model")
+}
+
+fn unbounded_lp() -> Model {
+    // min -x  s.t. x - y <= 1, x, y >= 0 -> ray (1, 1)
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), None), 0).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(1)), &[(x, 1), (y, -1)])
+        .expect("r0");
+    b.build().expect("model")
+}
+
+fn run_control_unbounded(clock: &mut DetClock) -> RunControl<'_> {
+    RunControl::new(clock, RunLimits::unbounded())
 }
 
 #[test]
-fn session_replace_objective_and_incremental_restore_preserve_warm_model() {
-    let x = crate::Var::from_slot(0);
-    let y = crate::Var::from_slot(1);
-    let mut sess = super::ExactLpSession::from_rational(
-        &[
-            (Some(rat(0, 1)), Some(rat(4, 1))),
-            (Some(rat(0, 1)), Some(rat(4, 1))),
-        ],
-        &[(vec![(x, rat(1, 1)), (y, rat(1, 1))], None, Some(rat(5, 1)))],
-        crate::LpSense::Maximize,
-        &[(x, rat(1, 1)), (y, rat(2, 1))],
-        &rat(0, 1),
-        simplex_policy::SimplexPolicy::default(),
-    )
-    .expect("session");
-    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+fn session_solves_optimal_infeasible_unbounded_and_empty() {
+    let policy = Policy::new();
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
 
-    let s1 = sess.solve(&crate::LpOptions::new(), &mut clk).expect("s1");
-    assert_eq!(s1.status(), crate::Status::Optimal);
-    assert_eq!(s1.objective(), Some(&rat(9, 1)));
+    let opt_model = small_lp();
+    let out = solve(&opt_model, &policy, &Execution::Inline, &mut ctrl).expect("opt");
+    let LpOutcome::Optimal(cert) = out else {
+        panic!("expected Optimal, got {out:?}");
+    };
+    cert.verify_against(&opt_model).expect("verify");
+    let expected = CertValue::from_i64(-8)
+        .checked_div(&CertValue::from_i64(3))
+        .expect("-8/3");
+    assert_eq!(cert.objective(), &expected);
 
-    sess.replace_objective(
-        crate::LpSense::Maximize,
-        &[(x, rat(3, 1)), (y, rat(1, 1))],
-        &rat(1, 1),
-    )
-    .expect("replace obj");
-    let s2 = sess.solve(&crate::LpOptions::new(), &mut clk).expect("s2");
-    assert_eq!(s2.status(), crate::Status::Optimal);
-    assert_eq!(s2.objective(), Some(&rat(14, 1)));
+    let inf_model = infeasible_lp();
+    let out = solve(&inf_model, &policy, &Execution::Inline, &mut ctrl).expect("inf");
+    let LpOutcome::Infeasible(cert) = out else {
+        panic!("expected Infeasible, got {out:?}");
+    };
+    cert.verify_against(&inf_model).expect("verify");
 
-    let mark = sess.mark();
+    let unb_model = unbounded_lp();
+    let out = solve(&unb_model, &policy, &Execution::Inline, &mut ctrl).expect("unb");
+    let LpOutcome::Unbounded(cert) = out else {
+        panic!("expected Unbounded, got {out:?}");
+    };
+    cert.verify_against(&unb_model).expect("verify");
+
+    // Empty row model (m == 0)
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let _ = b.add_var(iv(Some(2), Some(5)), 3).expect("x");
+    let empty_rows = b.build().expect("m0");
+    let out = solve(&empty_rows, &policy, &Execution::Inline, &mut ctrl).expect("m0 solve");
+    let LpOutcome::Optimal(cert) = out else {
+        panic!("expected Optimal for m=0, got {out:?}");
+    };
+    cert.verify_against(&empty_rows).expect("verify");
+    assert_eq!(cert.objective(), &CertValue::from_i64(6));
+
+    // Empty col model (n == 0), infeasible row
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let _ = b.add_row(iv(Some(1), Some(2))).expect("r0");
+    let empty_cols = b.build().expect("n0");
+    let out = solve(&empty_cols, &policy, &Execution::Inline, &mut ctrl).expect("n0 solve");
+    let LpOutcome::Infeasible(cert) = out else {
+        panic!("expected Infeasible for n=0, got {out:?}");
+    };
+    cert.verify_against(&empty_cols).expect("verify");
+}
+
+#[test]
+fn session_add_deactivate_compact_rows_enforce_cuts() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+
+    let root = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("root solve");
     assert_eq!(
-        sess.tighten_bound(x, crate::Side::Upper, &rat(2, 1))
-            .expect("tighten"),
-        crate::Tightened::Applied
-    );
-    let s3 = sess.solve(&crate::LpOptions::new(), &mut clk).expect("s3");
-    assert_eq!(s3.objective(), Some(&rat(10, 1)));
-    sess.restore(mark).expect("restore");
-    let s4 = sess.solve(&crate::LpOptions::new(), &mut clk).expect("s4");
-    assert_eq!(s4.objective(), Some(&rat(14, 1)));
-}
-
-#[test]
-fn session_rejects_empty_bounds_and_unreachable_row() {
-    let x = crate::Var::from_slot(0);
-    assert!(
-        super::ExactLpSession::from_rational(
-            &[(Some(rat(5, 1)), Some(rat(2, 1)))],
-            &[],
-            crate::LpSense::Minimize,
-            &[],
-            &rat(0, 1),
-            simplex_policy::SimplexPolicy::default(),
+        root.objective(),
+        Some(
+            &CertValue::from_i64(-8)
+                .checked_div(&CertValue::from_i64(3))
+                .expect("-8/3")
         )
-        .is_err()
     );
 
-    let mut sess = super::ExactLpSession::from_rational(
-        &[(Some(rat(0, 1)), Some(rat(2, 1)))],
-        &[],
-        crate::LpSense::Minimize,
-        &[(x, rat(1, 1))],
-        &rat(0, 1),
-        simplex_policy::SimplexPolicy::default(),
-    )
-    .expect("session");
-    assert!(sess.add_rational_row(&[], Some(rat(1, 1)), None).is_err());
-}
+    let c1 = session
+        .add_row(iv(None, Some(2)), &[(LpCol::new(0), 1), (LpCol::new(1), 1)])
+        .expect("cut 1");
+    let c2 = session
+        .add_row(iv(None, Some(10)), &[(LpCol::new(0), 1)])
+        .expect("cut 2");
+    assert_eq!(session.active_cut_count(), 2);
 
-#[test]
-fn restore_across_rescaling_preserves_appended_rows_and_replaced_objective() {
-    let x = crate::Var::from_slot(0);
-    let y = crate::Var::from_slot(1);
-    let mut sess = super::ExactLpSession::from_rational(
-        &[
-            (Some(rat(0, 1)), Some(rat(4, 1))),
-            (Some(rat(0, 1)), Some(rat(4, 1))),
-        ],
-        &[(vec![(x, rat(1, 1)), (y, rat(1, 1))], None, Some(rat(5, 1)))],
-        crate::LpSense::Minimize,
-        &[(x, rat(1, 1)), (y, rat(1, 1))],
-        &rat(0, 1),
-        simplex_policy::SimplexPolicy::default(),
-    )
-    .expect("session");
-    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let cut_out = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("cut solve");
+    assert_eq!(cut_out.objective(), Some(&CertValue::from_i64(-2)));
 
-    let m1 = sess.mark();
-    // Fractional tightenings trigger two column rescalings on `x` (scale 1 -> 3 -> 6).
+    assert!(session.deactivate_row(c1).expect("deactivate c1"));
+    assert!(!session.deactivate_row(c1).expect("idempotent"));
+    assert_eq!(session.active_cut_count(), 1);
+    let removed = session.compact_rows();
+    assert_eq!(removed, 1);
+    assert_eq!(session.active_cuts(), vec![(LpRow::new(2), c2)]);
+
+    let relaxed = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("relaxed solve");
     assert_eq!(
-        sess.tighten_bound(x, crate::Side::Lower, &rat(1, 3))
-            .expect("lo 1/3"),
-        crate::Tightened::Applied
-    );
-    assert_eq!(
-        sess.tighten_bound(x, crate::Side::Lower, &rat(1, 2))
-            .expect("lo 1/2"),
-        crate::Tightened::Applied
-    );
-    // Global non-trailed mutations after rescaling.
-    sess.add_rational_row(&[(x, rat(1, 1)), (y, rat(1, 1))], None, Some(rat(3, 1)))
-        .expect("append global cut");
-    sess.replace_objective(
-        crate::LpSense::Maximize,
-        &[(x, rat(2, 1)), (y, rat(1, 1))],
-        &rat(5, 1),
-    )
-    .expect("replace objective");
-    assert_eq!(sess.num_rows(), 2);
-
-    // Restore across both rescalings: `x` lower bound reverts to 0, while cut row and new obj persist.
-    sess.restore(m1).expect("restore m1");
-    assert_eq!(sess.num_rows(), 2);
-    assert_eq!(
-        sess.bounds(x),
-        Some(crate::scale::EndpointPair {
-            lower: Some(rat(0, 1)),
-            upper: Some(rat(4, 1)),
-        })
-    );
-
-    let sol = sess
-        .solve(&crate::LpOptions::new(), &mut clk)
-        .expect("solve");
-    assert_eq!(sol.status(), crate::Status::Optimal);
-    // Max 2x + y + 5 subject to x + y <= 3, 0 <= x, y <= 4 -> x = 3, y = 0, obj = 11.
-    assert_eq!(sol.primal(x), Some(&rat(3, 1)));
-    assert_eq!(sol.primal(y), Some(&rat(0, 1)));
-    assert_eq!(sol.objective(), Some(&rat(11, 1)));
-}
-
-#[test]
-fn restore_rejects_stale_mark_from_dead_rescaled_branch() {
-    let x = crate::Var::from_slot(0);
-    let mut sess = super::ExactLpSession::from_rational(
-        &[(Some(rat(0, 1)), Some(rat(4, 1)))],
-        &[],
-        crate::LpSense::Minimize,
-        &[(x, rat(1, 1))],
-        &rat(0, 1),
-        simplex_policy::SimplexPolicy::default(),
-    )
-    .expect("session");
-
-    let m1 = sess.mark();
-    assert_eq!(
-        sess.tighten_bound(x, crate::Side::Lower, &rat(1, 3))
-            .expect("rescale 1/3"),
-        crate::Tightened::Applied
-    );
-    let m2 = sess.mark();
-    sess.restore(m1).expect("restore m1");
-    assert_eq!(
-        sess.tighten_bound(x, crate::Side::Lower, &rat(1, 5))
-            .expect("rescale 1/5"),
-        crate::Tightened::Applied
-    );
-    assert_eq!(
-        sess.tighten_bound(x, crate::Side::Lower, &rat(2, 7))
-            .expect("rescale 2/7"),
-        crate::Tightened::Applied
-    );
-    assert_eq!(
-        sess.restore(m2),
-        Err(crate::LpError::StaleMark),
-        "mark from undone rescaled branch must be rejected as stale"
-    );
-
-    // Mixed in-place -> restore -> rescale branch must also invalidate the old mark.
-    sess.restore(m1).expect("restore m1 again");
-    assert_eq!(
-        sess.tighten_bound(x, crate::Side::Lower, &rat(1, 1))
-            .expect("in-place 1"),
-        crate::Tightened::Applied
-    );
-    let m_inplace = sess.mark();
-    sess.restore(m1).expect("restore m1 before rescale");
-    assert_eq!(
-        sess.tighten_bound(x, crate::Side::Lower, &rat(1, 3))
-            .expect("rescale 1/3 again"),
-        crate::Tightened::Applied
-    );
-    assert_eq!(
-        sess.restore(m_inplace),
-        Err(crate::LpError::StaleMark),
-        "in-place mark from undone branch must be rejected after rescaled regrowth"
-    );
-}
-
-#[test]
-fn recession_settle_with_pivots_reports_executed_simplex_pivots() {
-    let x = crate::Var::from_slot(0);
-    let y = crate::Var::from_slot(1);
-    let bounded_sess = super::ExactLpSession::from_rational(
-        &[(None, None), (None, None)],
-        &[
-            (vec![(x, rat(3, 1)), (y, rat(1, 1))], Some(rat(5, 1)), None),
-            (vec![(x, rat(1, 1)), (y, rat(2, 1))], Some(rat(4, 1)), None),
-        ],
-        crate::LpSense::Minimize,
-        &[(x, rat(1, 1)), (y, rat(1, 1))],
-        &rat(0, 1),
-        simplex_policy::SimplexPolicy::default(),
-    )
-    .expect("bounded free session");
-    let mirror = bounded_sess.mirror().as_view();
-    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let (verdict, pivots) = crate::recession::settle_with_pivots(
-        &mirror,
-        (
-            simplex_policy::SimplexPolicy::default(),
-            &exec::Execution::Inline,
-        ),
-        milp_simplex::solve::Budget::new(milp_simplex::solve::Pivots::new(1000)),
-        None,
-        &mut clk,
-    )
-    .expect("bounded free recession settle");
-    assert_eq!(verdict, crate::recession::RecessionVerdict::Bounded);
-    assert!(
-        pivots > 0,
-        "recession LP solve must report its executed simplex pivots"
-    );
-}
-
-#[test]
-fn from_problem_indexes_rescale_objectives_by_objective_slot() {
-    use milp_core::problem;
-
-    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-
-    // Case 1: unused ObjectiveId(0) + active Maximize ObjectiveId(1) with sigma != 1 and constant != 0.
-    let mut b = problem::builder::Builder::new();
-    let x = b.add_continuous(0_i64, 4_i64).expect("col");
-    let _unused = b.objective(vec![(x, 1)]).expect("unused obj");
-    let _lvl = b
-        .add_level(
-            problem::objective::Sense::Maximize,
-            vec![(x, rat(1, 2))],
-            rat(7, 2),
-            problem::objective::HoldRule::Exact,
+        relaxed.objective(),
+        Some(
+            &CertValue::from_i64(-8)
+                .checked_div(&CertValue::from_i64(3))
+                .expect("-8/3")
         )
-        .expect("level");
-    let prob = b.build().expect("build");
-    let (_, lvl0) = prob.objectives().levels().next().expect("lvl0");
-    assert_eq!(lvl0.objective().slot(), 1);
-    let mut sess =
-        super::ExactLpSession::from_problem(&prob, simplex_policy::SimplexPolicy::default())
-            .expect("from_problem");
-    let sol = sess
-        .solve(&crate::LpOptions::new(), &mut clk)
-        .expect("solve");
-    assert_eq!(sol.status(), crate::Status::Optimal);
-    // max (1/2)x + 7/2 on [0, 4] = 2 + 7/2 = 11/2.
-    assert_eq!(sol.objective(), Some(&rat(11, 2)));
-
-    // Case 2: unused ObjectiveId(0) + rescaled PendingLevel::Raw on ObjectiveId(1) with non-zero offset.
-    let mut b_raw = problem::builder::Builder::new();
-    let y = b_raw
-        .add_continuous(rat(0, 1), rat(3, 2))
-        .expect("scaled col");
-    let _unused_raw = b_raw.objective(vec![(y, 1)]).expect("unused raw obj");
-    let obj1 = b_raw.objective(vec![(y, 2)]).expect("active raw obj");
-    assert_eq!(obj1.slot(), 1);
-    b_raw
-        .level(problem::objective::Level::new(
-            obj1,
-            11,
-            None,
-            problem::objective::HoldRule::Exact,
-            None,
-            problem::objective::Position::Last,
-        ))
-        .expect("raw level");
-    let prob_raw = b_raw.build().expect("build raw");
-    let (_, lvl0_raw) = prob_raw.objectives().levels().next().expect("lvl0 raw");
-    assert_eq!(lvl0_raw.offset(), 0);
-    let mut sess_raw =
-        super::ExactLpSession::from_problem(&prob_raw, simplex_policy::SimplexPolicy::default())
-            .expect("from_problem raw");
-    let sol_raw = sess_raw
-        .solve(&crate::LpOptions::new(), &mut clk)
-        .expect("solve raw");
-    assert_eq!(sol_raw.status(), crate::Status::Optimal);
-    // min 2 * y_scaled + 11 for y_scaled in [0, 3] = 11.
-    assert_eq!(sol_raw.objective(), Some(&rat(11, 1)));
-}
-
-fn scale_raw_for_test(raw_model: &milp_core::raw::RawModel) -> milp_core::scale::ScaledSpec {
-    milp_core::scale::ExactScaler::exact()
-        .scale(raw_model, None)
-        .expect("scale raw model")
-}
-
-fn dec(v: i64) -> milp_exact::decimal::Decimal {
-    milp_exact::decimal::Decimal::integer(v)
-}
-
-fn coeff(v: i64) -> milp_core::domain::Coefficient {
-    milp_core::domain::Coefficient::try_from(v).expect("valid coeff")
-}
-
-fn raw_model_to_rational_session(
-    spec: &milp_core::scale::ScaledSpec,
-    policy: simplex_policy::SimplexPolicy,
-) -> super::ExactLpSession {
-    let var_bounds: Vec<(Option<number::Rational>, Option<number::Rational>)> = spec
-        .columns
-        .iter()
-        .map(|col| {
-            (
-                col.lower_side
-                    .finite()
-                    .map(|v| number::Rational::from(i128::from(v))),
-                col.upper_side
-                    .finite()
-                    .map(|v| number::Rational::from(i128::from(v))),
-            )
-        })
-        .collect();
-    let rows: Vec<super::RationalRowSpec> = spec
-        .rows
-        .iter()
-        .map(|row| {
-            let terms = row
-                .terms
-                .iter()
-                .map(|&(idx, c)| {
-                    (
-                        crate::Var::from_slot(u32::try_from(idx).expect("slot")),
-                        number::Rational::from(i128::from(c.get())),
-                    )
-                })
-                .collect();
-            let (lo, hi) = row.range.bounds();
-            (
-                terms,
-                lo.map(|v| number::Rational::from(i128::from(v))),
-                hi.map(|v| number::Rational::from(i128::from(v))),
-            )
-        })
-        .collect();
-    let obj_terms: Vec<(crate::Var, number::Rational)> = spec
-        .objectives
-        .first()
-        .map(|obj| {
-            obj.terms
-                .iter()
-                .map(|&(idx, c)| {
-                    (
-                        crate::Var::from_slot(u32::try_from(idx).expect("slot")),
-                        number::Rational::from(i128::from(c.get())),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    super::ExactLpSession::from_rational(
-        &var_bounds,
-        &rows,
-        crate::LpSense::Minimize,
-        &obj_terms,
-        &rat(0, 1),
-        policy,
-    )
-    .expect("from_rational")
+    );
 }
 
 #[test]
-fn from_scaled_spec_validation_rejects_bad_inputs_and_accepts_empty_feasible_row() {
-    use milp_core::{domain, raw};
+fn session_fork_is_independent_and_preserves_parent() {
+    let model = small_lp();
+    let mut parent = Session::new(model, Policy::new()).expect("parent");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let root = parent.solve(&Execution::Inline, &mut ctrl).expect("root");
+    let root_obj = root.objective().cloned().expect("obj");
 
-    let policy = simplex_policy::SimplexPolicy::default();
-    let base_model = raw::RawModel::new(
-        "base",
-        vec![
-            raw::RawColumn::new(
-                "x",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::new(Some(dec(0)), Some(dec(5))),
-            ),
-            raw::RawColumn::new(
-                "y",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::new(Some(dec(0)), Some(dec(5))),
-            ),
-        ],
-        vec![raw::RawRow::at_most(
-            "r0",
-            vec![(0, dec(1)), (1, dec(1))],
-            dec(4),
-        )],
-        vec![raw::RawObjective::minimize(
-            "obj",
-            vec![(0, dec(2)), (1, dec(4))],
-        )],
-    )
-    .expect("base model");
-    let base_spec = scale_raw_for_test(&base_model);
+    let mut child = parent.fork();
+    let _ = child
+        .tighten_col(LpCol::new(0), BoundSide::Upper, Endpoint::Finite(1))
+        .expect("tighten child");
+    let child_out = child.solve(&Execution::Inline, &mut ctrl).expect("child");
+    assert_eq!(
+        child_out.objective(),
+        Some(
+            &CertValue::from_i64(-5)
+                .checked_div(&CertValue::from_i64(2))
+                .expect("-5/2")
+        )
+    );
 
-    // 1. Empty feasible row is accepted and preserves row count.
-    let mut empty_ok = base_spec.clone();
-    let mut empty_row = base_spec.rows.first().expect("row 0").clone();
-    empty_row.terms.clear();
-    empty_row.range = domain::Range::between(-2, 3).expect("range");
-    empty_ok.rows.push(empty_row);
-    let mut sess_ok =
-        super::ExactLpSession::from_scaled_spec(&empty_ok, policy).expect("empty feasible row");
-    assert_eq!(sess_ok.num_rows(), 2);
-    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let sol = sess_ok
-        .solve(&crate::LpOptions::new(), &mut clk)
-        .expect("solve");
-    assert_eq!(sol.status(), crate::Status::Optimal);
-    assert_eq!(sol.objective(), Some(&rat(0, 1)));
+    let parent_again = parent
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("parent again");
+    assert_eq!(parent_again.objective(), Some(&root_obj));
+}
 
-    // 2. Empty infeasible rows return Err(UnreachableRow).
-    for bad_range in [
-        domain::Range::AtLeast(1),
-        domain::Range::AtMost(-1),
-        domain::Range::Equal(2),
-        domain::Range::between(1, 3).expect("range"),
-    ] {
-        let mut empty_bad = base_spec.clone();
-        let row0 = empty_bad.rows.first_mut().expect("row 0");
-        row0.terms.clear();
-        row0.range = bad_range;
-        assert_eq!(
-            super::ExactLpSession::from_scaled_spec(&empty_bad, policy).unwrap_err(),
-            crate::LpError::UnreachableRow,
-            "expected UnreachableRow for {bad_range:?}"
-        );
+#[test]
+fn stopped_dual_bound_is_never_invalid() {
+    let model = infeasible_lp();
+    let mut session = Session::new(model, Policy::new()).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded().with_iter_limit(0));
+    let out = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("stopped");
+    let LpOutcome::Stopped {
+        kind: StopKind::IterLimit,
+        dual_bound,
+        ..
+    } = out
+    else {
+        panic!("expected Stopped(IterLimit), got {out:?}");
+    };
+    if let Some(b) = dual_bound {
+        // Weak duality holds even for infeasible LPs (finite lower bound is vacuous).
+        let _ = b;
     }
 
-    // 3. Out-of-range column index returns Err(UnknownVar) in row and objective.
-    let mut oor_row = base_spec.clone();
-    oor_row
-        .rows
-        .first_mut()
-        .expect("row 0")
-        .terms
-        .push((2, coeff(1)));
-    assert_eq!(
-        super::ExactLpSession::from_scaled_spec(&oor_row, policy).unwrap_err(),
-        crate::LpError::UnknownVar(crate::Var::from_slot(2))
-    );
-    let mut oor_obj = base_spec.clone();
-    oor_obj
-        .objectives
-        .first_mut()
-        .expect("obj 0")
-        .terms
-        .push((5, coeff(1)));
-    assert_eq!(
-        super::ExactLpSession::from_scaled_spec(&oor_obj, policy).unwrap_err(),
-        crate::LpError::UnknownVar(crate::Var::from_slot(5))
-    );
-
-    // 4. Duplicate column index is rejected in both row and objective (sorted and unsorted).
-    let mut dup_row_sorted = base_spec.clone();
-    dup_row_sorted.rows.first_mut().expect("row 0").terms = vec![(0, coeff(1)), (0, coeff(2))];
-    assert!(super::ExactLpSession::from_scaled_spec(&dup_row_sorted, policy).is_err());
-
-    let mut dup_row_unsorted = base_spec.clone();
-    dup_row_unsorted.rows.first_mut().expect("row 0").terms =
-        vec![(1, coeff(1)), (0, coeff(1)), (1, coeff(2))];
-    assert!(super::ExactLpSession::from_scaled_spec(&dup_row_unsorted, policy).is_err());
-
-    let mut dup_obj = base_spec.clone();
-    dup_obj.objectives.first_mut().expect("obj 0").terms =
-        vec![(1, coeff(2)), (0, coeff(2)), (1, coeff(4))];
-    assert!(super::ExactLpSession::from_scaled_spec(&dup_obj, policy).is_err());
-
-    // 5. Multiple objectives rejected with Err(NotPureLp).
-    let mut multi_obj = base_spec;
-    let extra = multi_obj.objectives.first().expect("obj 0").clone();
-    multi_obj.objectives.push(extra);
-    assert!(matches!(
-        super::ExactLpSession::from_scaled_spec(&multi_obj, policy),
-        Err(crate::LpError::NotPureLp { .. })
-    ));
-}
-
-#[test]
-fn from_scaled_spec_matches_from_rational_on_ranged_free_fixed_and_non_unit_gcd() {
-    use milp_core::raw;
-
-    let policy = simplex_policy::SimplexPolicy::default();
-
-    // Optimal: ranged row, free column, fixed column, non-unit GCD objective (gcd = 3).
-    let opt_model = raw::RawModel::new(
-        "opt",
-        vec![
-            raw::RawColumn::new(
-                "x_free",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::free(),
-            ),
-            raw::RawColumn::new(
-                "y_fixed",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::fixed(dec(2)),
-            ),
-            raw::RawColumn::new(
-                "z_nonneg",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::nonnegative(),
-            ),
-        ],
-        vec![
-            raw::RawRow::between("r_range", vec![(0, dec(1)), (1, dec(1))], dec(1), dec(5))
-                .expect("range"),
-            raw::RawRow::at_least("r_ge", vec![(0, dec(2)), (2, dec(1))], dec(3)),
-        ],
-        vec![raw::RawObjective::minimize(
-            "obj",
-            vec![(0, dec(6)), (1, dec(9)), (2, dec(12))],
-        )],
-    )
-    .expect("opt model");
-    let opt_spec = scale_raw_for_test(&opt_model);
-    let mut s_spec = super::ExactLpSession::from_scaled_spec(&opt_spec, policy).expect("spec");
-    let mut s_rat = raw_model_to_rational_session(&opt_spec, policy);
-    let mut c1 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let mut c2 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let r_spec = s_spec
-        .solve(&crate::LpOptions::new(), &mut c1)
-        .expect("sol spec");
-    let r_rat = s_rat
-        .solve(&crate::LpOptions::new(), &mut c2)
-        .expect("sol rat");
-    assert_eq!(r_spec.status(), crate::Status::Optimal);
-    assert_eq!(r_spec.status(), r_rat.status());
-    assert_eq!(r_spec.primals(), r_rat.primals());
-    assert_eq!(r_spec.objective(), r_rat.objective());
-    // x_free = 3/2, y_fixed = 2, z_nonneg = 0 -> 6*(3/2) + 9*2 + 12*0 = 27
-    assert_eq!(r_spec.objective(), Some(&rat(27, 1)));
-    assert_eq!(s_spec.mirror().objective().rescale.sigma(), &rat(1, 3));
-
-    // Infeasible: ranged row + fixed column contradiction, parity on status & farkas.
-    let inf_model = raw::RawModel::new(
-        "inf",
-        vec![
-            raw::RawColumn::new(
-                "x",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::new(Some(dec(0)), Some(dec(10))),
-            ),
-            raw::RawColumn::new(
-                "y",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::fixed(dec(1)),
-            ),
-            raw::RawColumn::new(
-                "z",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::new(Some(dec(0)), Some(dec(10))),
-            ),
-        ],
-        vec![
-            raw::RawRow::between("r1", vec![(0, dec(1)), (2, dec(1))], dec(1), dec(3)).expect("r1"),
-            raw::RawRow::at_least("r2", vec![(0, dec(1)), (1, dec(1)), (2, dec(1))], dec(5)),
-        ],
-        vec![raw::RawObjective::minimize(
-            "obj",
-            vec![(0, dec(6)), (1, dec(12)), (2, dec(18))],
-        )],
-    )
-    .expect("inf model");
-    let inf_spec = scale_raw_for_test(&inf_model);
-    let mut s_inf_spec =
-        super::ExactLpSession::from_scaled_spec(&inf_spec, policy).expect("inf spec");
-    let mut s_inf_rat = raw_model_to_rational_session(&inf_spec, policy);
-    let mut c3 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let mut c4 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let r_inf_spec = s_inf_spec
-        .solve(&crate::LpOptions::new(), &mut c3)
-        .expect("sol inf spec");
-    let r_inf_rat = s_inf_rat
-        .solve(&crate::LpOptions::new(), &mut c4)
-        .expect("sol inf rat");
-    assert_eq!(r_inf_spec.status(), crate::Status::Infeasible);
-    assert_eq!(r_inf_spec.status(), r_inf_rat.status());
-    assert_eq!(r_inf_spec.farkas(), r_inf_rat.farkas());
-
-    // Unbounded: free column + non-unit GCD objective, parity on status & ray.
-    let unb_model = raw::RawModel::new(
-        "unb",
-        vec![
-            raw::RawColumn::new(
-                "x_free",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::free(),
-            ),
-            raw::RawColumn::new(
-                "y",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::fixed(dec(1)),
-            ),
-        ],
-        vec![raw::RawRow::at_least(
-            "r1",
-            vec![(0, dec(1)), (1, dec(1))],
-            dec(0),
-        )],
-        vec![raw::RawObjective::minimize(
-            "obj",
-            vec![(0, dec(-6)), (1, dec(9))],
-        )],
-    )
-    .expect("unb model");
-    let unb_spec = scale_raw_for_test(&unb_model);
-    let mut s_unb_spec =
-        super::ExactLpSession::from_scaled_spec(&unb_spec, policy).expect("unb spec");
-    let mut s_unb_rat = raw_model_to_rational_session(&unb_spec, policy);
-    let mut c5 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let mut c6 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let r_unb_spec = s_unb_spec
-        .solve(&crate::LpOptions::new(), &mut c5)
-        .expect("sol unb spec");
-    let r_unb_rat = s_unb_rat
-        .solve(&crate::LpOptions::new(), &mut c6)
-        .expect("sol unb rat");
-    assert_eq!(r_unb_spec.status(), crate::Status::Unbounded);
-    assert_eq!(r_unb_spec.status(), r_unb_rat.status());
-    assert_eq!(r_unb_spec.ray(), r_unb_rat.ray());
-}
-
-#[test]
-fn a_solve_configures_the_policy_and_the_session_alike_and_keeps_the_seed_on_zero() {
-    let x = crate::Var::from_slot(0);
-    let mut sess = super::ExactLpSession::from_rational(
-        &[(Some(rat(0, 1)), Some(rat(4, 1)))],
-        &[(vec![(x, rat(2, 1))], None, Some(rat(5, 1)))],
-        crate::LpSense::Maximize,
-        &[(x, rat(1, 1))],
-        &rat(0, 1),
-        simplex_policy::SimplexPolicy::default(),
-    )
-    .expect("session");
-    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-
-    for (method, scaling, seed, held) in [
-        (crate::LpMethod::Primal, crate::LpScaling::None, 9, 9),
-        (crate::LpMethod::Dual, crate::LpScaling::Equilibrated, 0, 9),
-    ] {
-        let mut opts = crate::LpOptions::new();
-        opts.method = method;
-        opts.scaling = scaling;
-        opts.seed = seed;
-        let solved = sess.solve(&opts, &mut clk).expect("solve");
-        assert_eq!(solved.objective(), Some(&rat(5, 2)));
-
-        for policy in [*sess.policy(), sess.inner_session().policy()] {
-            assert_eq!(policy.dispatch.method, method.to_simplex());
-            assert_eq!(policy.scaling.mode, scaling.to_simplex());
-            assert_eq!(policy.perturbation.seed, held);
+    // Optimal model stopped after 0 iterations must satisfy dual_bound <= -8/3 if present.
+    let opt = small_lp();
+    let mut opt_session = Session::new(opt, Policy::new()).expect("opt");
+    let mut clock2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl2 = RunControl::new(&mut clock2, RunLimits::unbounded().with_iter_limit(0));
+    let expected_opt = CertValue::from_i64(-8)
+        .checked_div(&CertValue::from_i64(3))
+        .expect("-8/3");
+    let out2 = opt_session
+        .solve(&Execution::Inline, &mut ctrl2)
+        .expect("opt stopped");
+    match out2 {
+        LpOutcome::Stopped { dual_bound, .. } => {
+            if let Some(db) = dual_bound {
+                assert!(
+                    db <= expected_opt,
+                    "invalid dual bound {db} > {expected_opt}"
+                );
+            }
+        }
+        LpOutcome::Optimal(cert) => assert_eq!(cert.objective(), &expected_opt),
+        LpOutcome::Infeasible(_) | LpOutcome::Unbounded(_) | LpOutcome::DualInfeasible(_) => {
+            panic!("unexpected outcome: {out2:?}");
         }
     }
 }
 
 #[test]
-fn from_parts_rejects_mismatched_col_scales() {
-    let err = crate::ExactLpSession::from_parts(
-        vec![(Some(0), Some(1)), (Some(0), Some(1))],
-        Vec::new(),
-        crate::MirrorObjective {
-            sense: crate::LpSense::Minimize,
-            terms: Vec::new(),
-            rescale: milp_core::scale::ObjectiveRescale::new(
-                milp_core::raw::RawSense::Minimize,
-                number::Rational::one(),
-                number::Rational::zero(),
-            ),
-        },
-        vec![number::Rational::one()],
-        simplex_policy::SimplexPolicy::default(),
-    )
-    .expect_err("mismatched col_scales must fail loudly");
-    assert!(matches!(err, crate::LpError::Simplex { .. }));
-}
+fn maximize_with_offset_stopped_dual_bound_is_sound() {
+    // max 100 + x + y  s.t. 2x + y <= 4, x + 2y <= 4, x, y >= 0 -> opt 100 + 8/3 = 308/3
+    let mut b = Model::builder().with_sense(ObjSense::Maximize);
+    b.set_obj_offset(100).expect("offset");
+    let x = b.add_var(iv(Some(0), None), 1).expect("x");
+    let y = b.add_var(iv(Some(0), None), 1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4)), &[(x, 2), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(4)), &[(x, 1), (y, 2)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let expected_opt = CertValue::from_i64(308)
+        .checked_div(&CertValue::from_i64(3))
+        .expect("308/3");
 
-// A continuous `x` followed by one `[0, inf)` slack, with one scale per entry of `scales` and, in
-// scaled units, one row `x + slack` per entry of `rows`.
-fn problem_with_trailing_slack(
-    scales: Vec<number::Rational>,
-    slack_cost: i64,
-    rows: &[milp_core::domain::Range],
-) -> milp_core::problem::Problem {
-    use milp_core::problem::{builder, column, constraint, objective};
-
-    let side = column::Side::Finite;
-    let mut b = builder::Builder::new();
-    let x = b
-        .sided(
-            column::Column::sided(side(0), side(100), column::Integrality::Continuous)
-                .expect("x box"),
-        )
-        .expect("x");
-    let slack = b
-        .sided(
-            column::Column::sided(side(0), column::Side::Free, column::Integrality::Continuous)
-                .expect("slack box"),
-        )
-        .expect("slack");
-    for &range in rows {
-        b.add_linear_domain(
-            vec![(x, 1), (slack, 1)],
-            range,
-            constraint::Origin::Model(constraint::Tag::new(0)),
-        )
-        .expect("row");
-    }
-    let mut costs = vec![(x, -1)];
-    costs.extend((slack_cost != 0).then_some((slack, slack_cost)));
-    let obj = b.objective(costs).expect("objective");
-    b.level(objective::Level::new(
-        obj,
-        0,
-        None,
-        objective::HoldRule::Exact,
-        None,
-        objective::Position::Last,
-    ))
-    .expect("level");
-    let objectives = vec![milp_core::scale::ObjectiveRescale::new(
-        milp_core::raw::RawSense::Minimize,
-        number::Rational::one(),
-        number::Rational::zero(),
-    )];
-
-    b.build()
-        .expect("build")
-        .with_rescale(milp_core::scale::Rescale::new(scales, objectives))
-}
-
-#[test]
-fn from_problem_gives_trailing_synthetic_columns_unit_scale() {
-    let prob =
-        problem_with_trailing_slack(vec![rat(2, 1)], 0, &[milp_core::domain::Range::Equal(7)]);
-    let mut sess =
-        super::ExactLpSession::from_problem(&prob, simplex_policy::SimplexPolicy::default())
-            .expect("synthetic column accepted");
-    let sol = sess
-        .solve(
-            &crate::LpOptions::new(),
-            &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
-        )
-        .expect("solve");
-    assert_eq!(sol.status(), crate::Status::Optimal);
-    // x_scaled = 2 * x = 7, and the slack is reported as it stands.
-    assert_eq!(sol.primals(), [rat(7, 2), rat(0, 1)]);
-}
-
-#[test]
-fn from_problem_rejects_rescale_maps_that_do_not_fit() {
-    let one = number::Rational::one;
-    let equal = [milp_core::domain::Range::Equal(7)];
-    let too_many = problem_with_trailing_slack(vec![one(), one(), one()], 0, &equal);
-    let costly_leftover = problem_with_trailing_slack(vec![one()], 1, &equal);
-    let boxed_leftover = problem_with_trailing_slack(Vec::new(), 0, &equal);
-    for prob in [too_many, costly_leftover, boxed_leftover] {
-        let err =
-            super::ExactLpSession::from_problem(&prob, simplex_policy::SimplexPolicy::default())
-                .expect_err("misfit rescale map must fail loudly");
-        assert!(matches!(err, crate::LpError::NotPureLp { .. }), "{err:?}");
+    let mut session = Session::new(model, Policy::new()).expect("session");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded().with_iter_limit(0));
+    let out = session.solve(&Execution::Inline, &mut ctrl).expect("solve");
+    match out {
+        LpOutcome::Stopped {
+            dual_bound: Some(db),
+            ..
+        } => {
+            // For Maximize, a valid dual bound is an UPPER bound (>= opt).
+            assert!(
+                db >= expected_opt,
+                "invalid maximize dual bound {db} < {expected_opt}"
+            );
+        }
+        LpOutcome::Stopped {
+            dual_bound: None, ..
+        } => {}
+        LpOutcome::Optimal(cert) => assert_eq!(cert.objective(), &expected_opt),
+        LpOutcome::Infeasible(_) | LpOutcome::Unbounded(_) | LpOutcome::DualInfeasible(_) => {
+            panic!("unexpected outcome: {out:?}");
+        }
     }
 }
 
 #[test]
-fn trailing_slack_outside_exactly_one_equality_is_rejected_by_solve_and_check_alike() {
-    let one = number::Rational::one;
-    let equal = milp_core::domain::Range::Equal(7);
-    let ranged = milp_core::domain::Range::between(0, 9).expect("range");
-    for (label, rows) in [
-        ("no row", &[][..]),
-        ("two equalities", &[equal, equal]),
-        ("equality then inequality", &[equal, ranged]),
-        ("inequality then equality", &[ranged, equal]),
-        ("inequality alone", &[ranged]),
+fn probe_dual_restores_factor_and_state_on_stopped_infeasible_and_error() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let _ = session.solve(&Execution::Inline, &mut ctrl).expect("root");
+    assert!(session.problem.warm().basis().has_factor());
+    let snap = session.basis_snapshot().expect("snap");
+    let p0 = session
+        .tableau_view()
+        .expect("tv")
+        .unscaled_primal(LpCol::new(0))
+        .expect("p0");
+
+    // 1. Stopped probe (iter_limit = 0)
+    let m = session.mark();
+    let _ = session
+        .tighten_col(LpCol::new(0), BoundSide::Upper, Endpoint::Finite(1))
+        .expect("tighten");
+    let mut stop_clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut stop_ctrl = RunControl::new(&mut stop_clock, RunLimits::unbounded().with_iter_limit(0));
+    let stopped = session.probe_dual(&mut stop_ctrl).expect("stopped probe");
+    assert!(matches!(stopped, LpOutcome::Stopped { .. }));
+    assert!(session.problem.warm().basis().has_factor());
+    assert_eq!(session.basis_snapshot().expect("snap"), snap);
+    assert!(
+        session
+            .tableau_view()
+            .expect("tv")
+            .unscaled_primal(LpCol::new(0))
+            .expect("p0 after stop")
+            .total_cmp(&p0)
+            .is_eq()
+    );
+    session.undo(m);
+
+    // 2. Infeasible probe (x >= 2, y >= 2 violates 2x + y <= 4)
+    let m2 = session.mark();
+    let _ = session
+        .tighten_col(LpCol::new(0), BoundSide::Lower, Endpoint::Finite(2))
+        .expect("x>=2");
+    let _ = session
+        .tighten_col(LpCol::new(1), BoundSide::Lower, Endpoint::Finite(2))
+        .expect("y>=2");
+    let inf = session.probe_dual(&mut ctrl).expect("inf probe");
+    assert!(matches!(inf, LpOutcome::Infeasible(_)));
+    assert!(session.problem.warm().basis().has_factor());
+    assert_eq!(session.basis_snapshot().expect("snap"), snap);
+    assert!(
+        session
+            .tableau_view()
+            .expect("tv")
+            .unscaled_primal(LpCol::new(0))
+            .expect("p0 after inf")
+            .total_cmp(&p0)
+            .is_eq()
+    );
+    session.undo(m2);
+}
+
+#[test]
+fn restore_basis_rejects_dimension_mismatch_atomically() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new()).expect("s");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let _ = session.solve(&Execution::Inline, &mut ctrl).expect("root");
+    let stale_snap = session.basis_snapshot().expect("stale");
+
+    let _ = session
+        .add_row(iv(None, Some(2)), &[(LpCol::new(0), 1), (LpCol::new(1), 1)])
+        .expect("cut");
+    let _ = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("cut solve");
+    let active_snap = session.basis_snapshot().expect("active");
+    assert!(session.problem.warm().basis().has_factor());
+
+    let err = session.restore_basis(&stale_snap);
+    assert_eq!(err, Err(Error::DimensionMismatch));
+    assert_eq!(session.basis_snapshot().expect("active2"), active_snap);
+    assert!(session.problem.warm().basis().has_factor());
+}
+
+#[cfg(feature = "bigint")]
+#[test]
+fn session_certifies_with_bigint_escalation() {
+    // 2x2 system with large coprime integer entries whose exact solution fits cleanly in
+    // Rational while exercising bigint certification path cleanly.
+    let big = 1_000_000_000_000_i64;
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), None), -1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(Some(big + 1), Some(big + 1)), &[(x, big), (y, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(big + 2), Some(big + 2)), &[(x, 1), (y, big + 1)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let out = solve(&model, &Policy::new(), &Execution::Inline, &mut ctrl).expect("solve");
+    let LpOutcome::Optimal(cert) = out else {
+        panic!("expected Optimal, got {out:?}");
+    };
+    cert.verify_against(&model).expect("verify");
+    assert_eq!(cert.objective(), &CertValue::from_i64(-2));
+}
+
+#[test]
+fn barrier_strategy_certifies_optimal_infeasible_and_unbounded() {
+    let barrier_pol = Policy::new().with_method(Method::Barrier);
+    let exec = Execution::Inline;
+
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let opt = solve(&small_lp(), &barrier_pol, &exec, &mut ctrl).expect("opt");
+    assert!(matches!(opt, LpOutcome::Optimal(_)));
+    let expected = CertValue::from_value(
+        Value::new(Wide::from_i64(-8), Wide::from_i64(3)).expect("valid -8/3"),
+    );
+    assert_eq!(opt.objective(), Some(&expected));
+
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let inf = solve(&infeasible_lp(), &barrier_pol, &exec, &mut ctrl).expect("inf");
+    assert!(matches!(inf, LpOutcome::Infeasible(_)));
+
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let unb_model = unbounded_lp();
+    let unb = solve(&unb_model, &barrier_pol, &exec, &mut ctrl).expect("unb");
+    match unb {
+        LpOutcome::Unbounded(cert) => cert.verify_against(&unb_model).expect("verify unb"),
+        LpOutcome::DualInfeasible(cert) => cert.verify_against(&unb_model).expect("verify df"),
+        other @ (LpOutcome::Optimal(_) | LpOutcome::Infeasible(_) | LpOutcome::Stopped { .. }) => {
+            panic!("expected Unbounded/DualInfeasible, got {other:?}");
+        }
+    }
+}
+
+#[test]
+fn solve_with_barrier_invalidates_stale_edge_weights() {
+    let model = small_lp();
+    let dual_pol = Policy::new().with_method(Method::Dual);
+    let mut session = Session::new(model, dual_pol).expect("session");
+    let exec = Execution::Inline;
+
+    // Warm up session so dual/primal edge weights are initialized against a simplex basis.
+    let mut c1 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct1 = run_control_unbounded(&mut c1);
+    let first = session.solve(&exec, &mut ct1).expect("first");
+    assert!(matches!(first, LpOutcome::Optimal(_)));
+
+    // Run barrier + crossover directly on the same session carrying stale initialized weights.
+    let mut c2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct2 = run_control_unbounded(&mut c2);
+    let barrier_pol = Policy::new().with_method(Method::Barrier);
+    let (core, lp, view, warm) = session.problem.split_solve();
+    let second = ActiveRefs {
+        core,
+        lp,
+        view,
+        has_cuts: false,
+    }
+    .run_barrier(warm, &mut session.ws, &barrier_pol, &mut ct2)
+    .expect("barrier")
+    .outcome;
+    let expected = CertValue::from_value(
+        Value::new(Wide::from_i64(-8), Wide::from_i64(3)).expect("valid -8/3"),
+    );
+    assert_eq!(second.objective(), Some(&expected));
+}
+
+#[test]
+fn barrier_crossover_certifies_grid_and_dense_column_lps() {
+    let barrier_pol = Policy::new().with_method(Method::Barrier);
+    let exec = Execution::Inline;
+
+    // 1. Medium sparse grid LP (10x10 nodes, 180 edge constraints):
+    //    min -sum x_u  s.t. x_u + x_v <= 2 on edges, 0 <= x_u <= 2 -> exact opt = -100.
+    let side = 10;
+    let dim = side * side;
+    let mut g = Model::builder().with_sense(ObjSense::Minimize);
+    let xs: Vec<_> = (0..dim)
+        .map(|_| g.add_var(iv(Some(0), Some(2)), -1).expect("x"))
+        .collect();
+    for r in 0..side {
+        for c in 0..side {
+            let u = r * side + c;
+            if c + 1 < side {
+                let _ = g
+                    .add_row_with_entries(
+                        iv(None, Some(2)),
+                        &[(*xs.get(u).expect("u"), 1), (*xs.get(u + 1).expect("r"), 1)],
+                    )
+                    .expect("h");
+            }
+            if r + 1 < side {
+                let _ = g
+                    .add_row_with_entries(
+                        iv(None, Some(2)),
+                        &[
+                            (*xs.get(u).expect("u"), 1),
+                            (*xs.get(u + side).expect("d"), 1),
+                        ],
+                    )
+                    .expect("v");
+            }
+        }
+    }
+    let grid = g.build().expect("grid");
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let LpOutcome::Optimal(grid_cert) =
+        solve(&grid, &barrier_pol, &exec, &mut ctrl).expect("grid barrier+crossover")
+    else {
+        panic!("expected Optimal certificate on grid LP");
+    };
+    grid_cert.verify_against(&grid).expect("grid cert verify");
+    assert_eq!(grid_cert.objective(), &CertValue::from_i64(-100));
+
+    // 2. Dense-column LP (80 rows, 1 full dense linking column -> triggers DenseSplit + SMW):
+    //    min -sum x_i - 2*d  s.t. x_i + x_{i-1} + d <= 5, 0 <= x_i, d <= 10 -> exact opt = -200.
+    let rows = 80;
+    let mut d = Model::builder().with_sense(ObjSense::Minimize);
+    let mut vars = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        vars.push(d.add_var(iv(Some(0), Some(10)), -1).expect("x"));
+    }
+    let dense = d.add_var(iv(Some(0), Some(10)), -2).expect("dense");
+    for (i, &xi) in vars.iter().enumerate() {
+        let mut entries = vec![(xi, 1), (dense, 1)];
+        if let Some(prev) = i.checked_sub(1).and_then(|idx| vars.get(idx)) {
+            entries.push((*prev, 1));
+        }
+        let _ = d
+            .add_row_with_entries(iv(None, Some(5)), &entries)
+            .expect("row");
+    }
+    let dense_model = d.build().expect("dense");
+    let mut clock2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl2 = run_control_unbounded(&mut clock2);
+    let LpOutcome::Optimal(dense_cert) =
+        solve(&dense_model, &barrier_pol, &exec, &mut ctrl2).expect("dense barrier+crossover")
+    else {
+        panic!("expected Optimal certificate on dense-column LP");
+    };
+    dense_cert
+        .verify_against(&dense_model)
+        .expect("dense cert verify");
+    assert_eq!(dense_cert.objective(), &CertValue::from_i64(-200));
+}
+
+#[test]
+fn free_variable_unbounded_lp_certifies_all_modes() {
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let unb_free = b.add_var(iv(None, None), -1).expect("free");
+    let unb_x = b.add_var(iv(Some(0), None), -2).expect("x");
+    let unb_y = b.add_var(iv(Some(0), None), 1).expect("y");
+    let unb_box = b.add_var(iv(Some(1), Some(4)), -3).expect("box");
+    let unb_hi = b.add_var(iv(None, Some(2)), 2).expect("hi");
+    let _ = b
+        .add_row_with_entries(
+            iv(Some(2), Some(2)),
+            &[(unb_free, 1), (unb_x, -1), (unb_y, 1)],
+        )
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(
+            iv(Some(1), None),
+            &[(unb_free, 1), (unb_x, 1), (unb_box, 1), (unb_hi, -1)],
+        )
+        .expect("r1");
+    let model = b.build().expect("model");
+    let exec = Execution::Inline;
+
+    for (presolve, engine) in [
+        (PresolveMode::Off, Method::Dual),
+        (PresolveMode::Off, Method::Primal),
+        (PresolveMode::Off, Method::Auto),
+        (PresolveMode::Standard, Method::Auto),
     ] {
-        let prob = problem_with_trailing_slack(vec![one()], 0, rows);
-        let err = super::problem_col_scales(&prob).expect_err(label);
+        let policy = Policy::new().with_presolve(presolve).with_method(engine);
+        let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+        let mut ctrl = run_control_unbounded(&mut clock);
+        let out = solve(&model, &policy, &exec, &mut ctrl);
         assert!(
-            matches!(err, crate::LpError::NotPureLp { .. }),
-            "{label}: {err:?}"
-        );
-        let extended = milp_core::check::extend_scaled_point(&prob, vec![one()]);
-        assert!(
-            matches!(
-                extended,
-                Err(milp_core::check::Violation::LengthMismatch {
-                    expected: 2,
-                    actual: 1
-                })
-            ),
-            "{label}: {extended:?}"
+            matches!(out, Ok(LpOutcome::Unbounded(_))),
+            "expected Unbounded for presolve={presolve:?}, engine={engine:?}, got {out:?}"
         );
     }
+
+    // Warm handoff from Dual Phase-I exit into Primal must not freeze doubly-bounded box vars.
+    let mut b2 = Model::builder().with_sense(ObjSense::Minimize);
+    let z_free = b2.add_var(iv(None, None), -1).expect("z_free");
+    let z_box = b2.add_var(iv(Some(0), Some(5)), -10).expect("z_box");
+    let z_hi = b2.add_var(iv(None, Some(3)), 4).expect("z_hi");
+    let _ = b2
+        .add_row_with_entries(iv(Some(0), Some(0)), &[(z_free, 1), (z_hi, -1)])
+        .expect("z_r0");
+    let _ = b2
+        .add_row_with_entries(iv(None, Some(6)), &[(z_box, 1)])
+        .expect("z_r1");
+    let m2 = b2.build().expect("m2");
+    let policy = Policy::new().with_presolve(PresolveMode::Off);
+    let core = SharedLpCore::new(m2, &policy).expect("core");
+    let view = WorkingView::from_model(core.model());
+    let mut state = EngineState::logical(view, &policy).expect("st");
+    let row_count = state.basis.partition().row_count();
+    let col_count = state.basis.partition().col_count();
+    let col_u32 = state.basis.partition().col_count_u32();
+    let mut dual_w = EdgeWeightEngine::new(
+        policy.pricing(),
+        row_count,
+        col_u32,
+        milp_core::units::PositiveFiniteF64::new(policy.min_edge_weight()).expect("floor"),
+    )
+    .expect("dw");
+    let mut primal_w = EdgeWeightEngine::new(
+        policy.pricing(),
+        col_count,
+        col_u32,
+        milp_core::units::PositiveFiniteF64::new(policy.min_edge_weight()).expect("floor"),
+    )
+    .expect("pw");
+    let mut ws = SimplexWorkspace::new();
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let ctx = SolveContext::new(core.scaled(), view, &policy);
+    let d_out = state
+        .solve_dual(ctx, &mut dual_w, &mut ws, &mut ctrl)
+        .expect("dual");
+    assert!(matches!(d_out, PhaseOutcome::DualInfeasible { .. }));
+    let box_col = Col::structural(z_box);
+    let hi_col = Col::structural(z_hi);
+    assert_ne!(
+        state.basis.partition().status(box_col),
+        Some(Status::Nonbasic(NonbasicStatus::Fixed)),
+        "non-fixed doubly-bounded column must not exit Phase-I as Status::Nonbasic(NonbasicStatus::Fixed)"
+    );
+    assert_ne!(
+        state.basis.partition().status(hi_col),
+        Some(Status::Nonbasic(NonbasicStatus::AtLower)),
+        "(-inf, b] column must not exit Phase-I as Status::Nonbasic(NonbasicStatus::AtLower)"
+    );
+    let p_out = state
+        .solve_primal(ctx, &mut primal_w, &mut ws, &mut ctrl)
+        .expect("primal_handoff");
+    assert!(matches!(p_out, PhaseOutcome::DualInfeasible { .. }));
+}
+
+#[test]
+fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
+    use crate::basis::Status;
+
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let y = b.add_var(iv(Some(0), Some(5)), -1).expect("y");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(10)), &[(x, 1), (y, 1)])
+        .expect("r0");
+    let mut session = Session::new(
+        b.build().expect("model"),
+        Policy::new().with_scaling(ScalingMode::Off),
+    )
+    .expect("s");
+    let set_status = |sess: &mut Session, col: Col, st: NonbasicStatus| {
+        sess.problem.ensure_materialized(&sess.policy).expect("mat");
+        let mut part = sess.problem.warm().basis().partition().clone();
+        part.set_nonbasic_status(col, st).expect("set status");
+        sess.restore_basis(&part.snapshot()).expect("install");
+    };
+    let status_of = |sess: &Session, col: LpCol| {
+        sess.problem
+            .warm()
+            .basis()
+            .partition()
+            .status(Col::structural(col))
+    };
+
+    let m1 = session.mark();
+    assert!(
+        session
+            .tighten_col(x, BoundSide::Upper, Endpoint::Finite(3))
+            .expect("x <= 3")
+    );
+    set_status(&mut session, Col::structural(x), NonbasicStatus::AtUpper);
+    let child_upper_snap = session.basis_snapshot().expect("upper");
+    session.undo(m1);
+    session
+        .problem
+        .ensure_materialized(&session.policy)
+        .expect("mat undo1");
+    assert_eq!(
+        status_of(&session, x),
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
+    );
+
+    let m2 = session.mark();
+    assert!(
+        session
+            .tighten_col(y, BoundSide::Lower, Endpoint::Finite(2))
+            .expect("y >= 2")
+    );
+    assert!(
+        session
+            .tighten_col(y, BoundSide::Upper, Endpoint::Finite(2))
+            .expect("y <= 2")
+    );
+    set_status(&mut session, Col::structural(y), NonbasicStatus::Fixed);
+    let child_fixed_snap = session.basis_snapshot().expect("fixed");
+    session.undo(m2);
+    session
+        .problem
+        .ensure_materialized(&session.policy)
+        .expect("mat undo2");
+    assert_eq!(
+        status_of(&session, y),
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
+    );
+
+    session
+        .restore_basis(&child_upper_snap)
+        .expect("restore upper snap");
+    assert_eq!(
+        status_of(&session, x),
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
+    );
+    session
+        .restore_basis(&child_fixed_snap)
+        .expect("restore fixed snap");
+    assert_eq!(
+        status_of(&session, y),
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
+    );
+    let mut cw = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl_warm = run_control_unbounded(&mut cw);
+    session.policy = session.policy.with_method(Method::Dual);
+    assert!(
+        session
+            .solve(&Execution::Inline, &mut ctrl_warm)
+            .expect("dual")
+            .is_certified_terminal()
+    );
+    session.policy = session.policy.with_method(Method::Primal);
+    assert!(
+        session
+            .solve(&Execution::Inline, &mut ctrl_warm)
+            .expect("primal")
+            .is_certified_terminal()
+    );
+
+    let _ = session
+        .add_row(iv(None, Some(8)), &[(x, 1)])
+        .expect("add cut");
+    session
+        .problem
+        .ensure_materialized(&session.policy)
+        .expect("mat cut");
+    session
+        .problem
+        .warm()
+        .basis()
+        .partition()
+        .validate()
+        .expect("migrated partition valid");
+    assert!(matches!(
+        status_of(&session, x),
+        Some(
+            Status::Basic(_) | Status::Nonbasic(NonbasicStatus::AtLower | NonbasicStatus::AtUpper)
+        )
+    ));
+}
+
+#[test]
+fn ensure_materialized_sanitizes_free_to_bounded_status() {
+    use crate::basis::Status;
+
+    let mut bf = Model::builder().with_sense(ObjSense::Minimize);
+    let fx = bf.add_var(iv(None, None), 0).expect("fx");
+    let _ = bf
+        .add_row_with_entries(iv(None, Some(5)), &[(fx, 1)])
+        .expect("rf");
+    let mut sf = Session::new(
+        bf.build().expect("mf"),
+        Policy::new().with_scaling(ScalingMode::Off),
+    )
+    .expect("sf");
+    let mf = sf.mark();
+    sf.problem.ensure_materialized(&sf.policy).expect("mat");
+    let mut part = sf.problem.warm().basis().partition().clone();
+    part.set_nonbasic_status(Col::structural(fx), NonbasicStatus::Free)
+        .expect("free");
+    sf.restore_basis(&part.snapshot()).expect("install");
+    assert!(
+        sf.tighten_col(fx, BoundSide::Lower, Endpoint::Finite(1))
+            .expect("fx >= 1")
+    );
+    assert!(
+        sf.tighten_col(fx, BoundSide::Upper, Endpoint::Finite(4))
+            .expect("fx <= 4")
+    );
+    sf.problem.ensure_materialized(&sf.policy).expect("mat f1");
+    assert_eq!(
+        sf.problem
+            .warm()
+            .basis()
+            .partition()
+            .status(Col::structural(fx)),
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
+    );
+    let mut cf = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrlf = run_control_unbounded(&mut cf);
+    sf.policy = sf.policy.with_method(Method::Dual);
+    assert!(
+        sf.solve(&Execution::Inline, &mut ctrlf)
+            .expect("dual")
+            .is_certified_terminal()
+    );
+    sf.policy = sf.policy.with_method(Method::Primal);
+    assert!(
+        sf.solve(&Execution::Inline, &mut ctrlf)
+            .expect("primal")
+            .is_certified_terminal()
+    );
+    sf.undo(mf);
+    sf.problem
+        .ensure_materialized(&sf.policy)
+        .expect("mat f undo");
+}
+
+#[test]
+fn bug1_mid_batch_cut_errors_leave_cuts_and_dirty_untouched() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("s");
+    let mut clk = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clk);
+    let _ = session.solve(&Execution::Inline, &mut ctrl).expect("root");
+
+    let c0 = session
+        .add_row(iv(None, Some(2)), &[(LpCol::new(0), 1), (LpCol::new(1), 1)])
+        .expect("c0");
+    let _ = session
+        .solve(&Execution::Inline, &mut ctrl)
+        .expect("solve c0");
+    assert_eq!(session.active_cut_count(), 1);
+    assert_eq!(session.active_cuts(), vec![(LpRow::new(2), c0)]);
+
+    // Mid-batch add_rows error (duplicate col in second row) leaves cut table unchanged.
+    let valid_entries = [(LpCol::new(0), 1_i64)];
+    let dup_entries = [(LpCol::new(0), 1_i64), (LpCol::new(0), 2_i64)];
+    let add_err = session.add_rows(&[
+        CutRow {
+            bounds: iv(None, Some(5)),
+            entries: &valid_entries,
+        },
+        CutRow {
+            bounds: iv(None, Some(5)),
+            entries: &dup_entries,
+        },
+    ]);
+    assert!(add_err.is_err());
+    assert_eq!(session.active_cut_count(), 1);
+    assert_eq!(session.active_cuts(), vec![(LpRow::new(2), c0)]);
+
+    // Mid-batch deactivate_rows error (unknown id in second position) leaves c0 active.
+    let bogus = milp_core::coord::CutId::new(999);
+    let deact_err = session.deactivate_rows(&[c0, bogus]);
+    assert_eq!(deact_err, Err(Error::UnknownCut(bogus)));
+    assert_eq!(session.active_cut_count(), 1);
+    assert_eq!(session.active_cuts(), vec![(LpRow::new(2), c0)]);
+}
+
+#[test]
+fn bug2_probe_dual_bound_includes_nonzero_obj_offset_for_min_and_max() {
+    for (sense, offset, expected_approx) in [
+        (ObjSense::Minimize, 100_i64, 100.0 - 8.0 / 3.0),
+        (ObjSense::Maximize, 50_i64, 50.0 + 8.0 / 3.0),
+    ] {
+        let mut b = Model::builder().with_sense(sense);
+        b.set_obj_offset(offset).expect("offset");
+        let obj_coeff = match sense {
+            ObjSense::Minimize => -1,
+            ObjSense::Maximize => 1,
+        };
+        let x = b.add_var(iv(Some(0), None), obj_coeff).expect("x");
+        let y = b.add_var(iv(Some(0), None), obj_coeff).expect("y");
+        let _ = b
+            .add_row_with_entries(iv(None, Some(4)), &[(x, 2), (y, 1)])
+            .expect("r0");
+        let _ = b
+            .add_row_with_entries(iv(None, Some(4)), &[(x, 1), (y, 2)])
+            .expect("r1");
+        let model = b.build().expect("model");
+        let mut session =
+            Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("session");
+        let mut pscratch = ProbeScratch::new();
+        let mut clk = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+        let mut ctrl = run_control_unbounded(&mut clk);
+        let bound = session
+            .probe_dual_bound(&mut pscratch, &mut ctrl)
+            .expect("probe");
+        let ProbeBound::DualBound(val) = bound else {
+            panic!("expected DualBound for {sense:?}, got {bound:?}");
+        };
+        assert!(
+            (val.get() - expected_approx).abs() < 1e-6,
+            "sense={sense:?}: got {}, expected {expected_approx}",
+            val.get()
+        );
+    }
+}
+
+#[test]
+fn sound1_dual_farkas_outcome_verifies_and_is_certified_terminal() {
+    // Infeasible + improving recession ray: x0, x1 >= 0, x0 + x1 <= 1, x0 + x1 >= 2, x2 >= 0, min -x2.
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = b.add_var(iv(Some(0), None), 0).expect("x0");
+    let x1 = b.add_var(iv(Some(0), None), 0).expect("x1");
+    let x2 = b.add_var(iv(Some(0), None), -1).expect("x2");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(1)), &[(x0, 1), (x1, 1)])
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(iv(Some(2), None), &[(x0, 1), (x1, 1)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let cert = DualFarkasCertificate::verify(&model, vec![(x2, CertValue::ONE)]).expect("valid");
+    cert.verify_against(&model).expect("re-verify");
+    assert!(LpOutcome::DualInfeasible(cert).is_certified_terminal());
+    assert!(DualFarkasCertificate::verify(&model, vec![(x0, CertValue::ONE)]).is_err());
+    assert!(DualFarkasCertificate::verify(&model, vec![(x2, CertValue::from_i64(-1))]).is_err());
+}
+
+#[test]
+fn edge4_probe_dual_bound_preserves_cold_basis_and_reuses_scratch() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("s");
+    assert!(session.problem.warm().is_cold_basis());
+
+    let mut scratch = ProbeScratch::new();
+    let mut clk = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clk);
+    let b1 = session
+        .probe_dual_bound(&mut scratch, &mut ctrl)
+        .expect("probe 1");
+    assert!(matches!(b1, ProbeBound::DualBound(_)));
+    assert!(
+        session.problem.warm().is_cold_basis(),
+        "probe_dual_bound on cold session must preserve cold_basis"
+    );
+    assert!(
+        !session.problem.warm().basis().has_factor(),
+        "probe_dual_bound must restore the pre-probe unfactored cold basis"
+    );
+    assert!(
+        scratch
+            .saved
+            .as_ref()
+            .is_some_and(|s| s.cold_basis() && s.has_factor()),
+        "std::mem::swap must retain WarmSnapshot with the probe's LU factor inside ProbeScratch"
+    );
+    let rho_len_after_first = scratch.ws.rho.len();
+    assert!(rho_len_after_first >= 2);
+    let b2 = session
+        .probe_dual_bound(&mut scratch, &mut ctrl)
+        .expect("probe 2");
+    assert_eq!(b1, b2);
+    assert!(session.problem.warm().is_cold_basis());
+    assert!(scratch.saved.is_some());
+    assert_eq!(scratch.ws.rho.len(), rho_len_after_first);
+}
+
+#[test]
+fn inv2_tableau_view_and_active_cuts_reflect_pending_mutations() {
+    let model = small_lp();
+    let mut session = Session::new(model, Policy::new().with_scaling(ScalingMode::Off)).expect("s");
+    let mut clk = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clk);
+    let _ = session.solve(&Execution::Inline, &mut ctrl).expect("root");
+
+    let c0 = session
+        .add_row(iv(None, Some(2)), &[(LpCol::new(0), 1), (LpCol::new(1), 1)])
+        .expect("c0");
+    // Live active_cuts matches active_cut_count BEFORE materialization.
+    assert_eq!(session.active_cut_count(), 1);
+    assert_eq!(session.active_cuts(), vec![(LpRow::new(2), c0)]);
+
+    // tableau_view(&mut self) materializes pending cuts immediately.
+    {
+        let tv = session.tableau_view().expect("tv");
+        assert_eq!(
+            tv.row_source(LpRow::new(2)),
+            Some(super::LpRowSource::Cut(c0))
+        );
+    }
+
+    assert!(session.deactivate_row(c0).expect("deact"));
+    assert_eq!(session.active_cut_count(), 0);
+    assert!(session.active_cuts().is_empty());
+    let tv_after = session.tableau_view().expect("tv after");
+    assert_eq!(tv_after.row_source(LpRow::new(2)), None);
+}
+
+#[test]
+fn set_objective_override_is_atomic_on_error() {
+    let model = small_lp();
+    let policy = Policy::new()
+        .with_scaling(ScalingMode::Off)
+        .with_method(Method::Dual);
+    let mut session = Session::new(model, policy).expect("session");
+    session.set_objective_override(&[0, -1]).expect("valid ov");
+    // Second entry is invalid (`i64::MIN`); prior override [0, -1] must stay intact.
+    assert!(session.set_objective_override(&[-5, i64::MIN]).is_err());
+    let mut clk = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clk);
+    let out = session.solve(&Execution::Inline, &mut ctrl).expect("solve");
+    assert_eq!(out.objective(), Some(&CertValue::from_i64(-2)));
+}
+
+#[test]
+fn o1_tighten_and_undo_sanitize_nonbasic_statuses() {
+    use crate::basis::Status;
+
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x = b.add_var(iv(Some(0), None), -1).expect("x");
+    let _ = b
+        .add_row_with_entries(iv(None, Some(5)), &[(x, 1)])
+        .expect("r0");
+    let mut session = Session::new(
+        b.build().expect("model"),
+        Policy::new().with_scaling(ScalingMode::Off),
+    )
+    .expect("session");
+    let m0 = session.mark();
+    assert!(
+        session
+            .tighten_col(x, BoundSide::Upper, Endpoint::Finite(3))
+            .expect("x <= 3")
+    );
+    let mut part = session.problem.warm().basis().partition().clone();
+    part.set_nonbasic_status(Col::structural(x), NonbasicStatus::AtUpper)
+        .expect("at upper");
+    session.restore_basis(&part.snapshot()).expect("restore");
+    assert_eq!(
+        session
+            .problem
+            .warm()
+            .basis()
+            .partition()
+            .status(Col::structural(x)),
+        Some(Status::Nonbasic(NonbasicStatus::AtUpper))
+    );
+    // Tightening lower bound to 3 makes x fixed -> O(1) sanitize updates status immediately.
+    assert!(
+        session
+            .tighten_col(x, BoundSide::Lower, Endpoint::Finite(3))
+            .expect("x >= 3")
+    );
+    assert_eq!(
+        session
+            .problem
+            .warm()
+            .basis()
+            .partition()
+            .status(Col::structural(x)),
+        Some(Status::Nonbasic(NonbasicStatus::Fixed))
+    );
+    // Invalid bound (x >= 4 > 3) leaves both overlay and status untouched.
+    assert!(
+        session
+            .tighten_col(x, BoundSide::Lower, Endpoint::Finite(4))
+            .is_err()
+    );
+    assert_eq!(
+        session
+            .problem
+            .warm()
+            .basis()
+            .partition()
+            .status(Col::structural(x)),
+        Some(Status::Nonbasic(NonbasicStatus::Fixed))
+    );
+    // Undo back to mark reverts [0, +inf) and sanitizes status back to AtLower.
+    session.undo(m0);
+    assert_eq!(
+        session
+            .problem
+            .warm()
+            .basis()
+            .partition()
+            .status(Col::structural(x)),
+        Some(Status::Nonbasic(NonbasicStatus::AtLower))
+    );
 }

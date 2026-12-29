@@ -1,573 +1,298 @@
-use std::cmp::Ordering;
+//! Unit and property tests for [`Wide`] and the shared limb kernels.
+
+#![expect(
+    clippy::disallowed_methods,
+    reason = "bit-exact IEEE-754 test assertions"
+)]
+
+use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 
-use crate::integer::Integer as _;
-use crate::wide;
+use super::{Wide, limb};
+use crate::integer::Integer;
 
-const SAMPLES: [i128; 9] = [
-    0,
-    1,
-    -1,
-    7,
-    -12_345_678_901_234,
-    i64::MAX as i128,
-    i64::MIN as i128,
-    i128::MAX >> 3,
-    -(i128::MAX >> 5),
-];
-
-#[derive(Clone, Copy, Debug)]
-enum Term {
-    Small(i128),
-    Large(wide::Wide),
+fn wide(value: i128) -> Wide {
+    Wide::from_i128(value)
 }
 
-// Each prefix's sum, one 384-bit addition per term, None from the first that overflows.
-fn one_by_one(terms: &[Term]) -> Vec<Option<wide::Wide>> {
-    let mut sum = Some(wide::Wide::ZERO);
-    terms
-        .iter()
-        .map(|term| {
-            let wide = match *term {
-                Term::Small(value) => wide::Wide::from_i128(value),
-                Term::Large(value) => value,
-            };
-            sum = sum.and_then(|sum| sum.checked_add(wide));
-            sum
-        })
-        .collect()
-}
-
-fn totals(terms: &[Term]) -> Vec<Option<wide::Wide>> {
-    let mut total = Some(wide::Total::ZERO);
-    terms
-        .iter()
-        .map(|term| {
-            total = total.and_then(|mut total| {
-                match *term {
-                    Term::Small(value) => total.add(value),
-                    Term::Large(value) => total.add_wide(value),
-                }
-                .map(|()| total)
-            });
-            total.and_then(wide::Total::value)
-        })
-        .collect()
-}
-
-fn large(value: i128, shift: u32) -> Option<Term> {
-    wide::Wide::from_i128(value)
-        .checked_shl(shift)
-        .map(Term::Large)
-}
-
-fn term() -> impl Strategy<Value = Option<Term>> {
+/// Values of every length and sign, including the ends of the range.
+fn any_wide() -> impl Strategy<Value = Wide> {
     prop_oneof![
-        any::<i128>().prop_map(|value| Some(Term::Small(value))),
-        prop_oneof![
-            Just(i128::MAX),
-            Just(i128::MIN),
-            Just(i128::MAX - 1),
-            Just(i128::MIN + 1)
-        ]
-        .prop_map(|value| Some(Term::Small(value))),
-        (any::<i64>(), 0_u32..=64)
-            .prop_map(|(value, shift)| Some(Term::Small(i128::from(value) << shift))),
-        (any::<i128>(), 200_u32..=258).prop_map(|(value, shift)| large(value, shift)),
-        (
-            prop_oneof![Just(1_i128), Just(-1), Just(3), Just(-3)],
-            380_u32..=382
-        )
-            .prop_map(|(value, shift)| large(value, shift)),
+        8 => (any::<[u64; 6]>(), 0_u32..384)
+            .prop_map(|(limbs, bits)| Wide { limbs }.shr(bits)),
+        1 => prop_oneof![
+            Just(Wide::MIN),
+            Just(Wide::MAX),
+            Just(Wide::ZERO),
+            Just(Wide::ONE),
+            Just(wide(-1)),
+        ],
     ]
 }
 
-fn edges() -> Vec<i128> {
-    let mut values = vec![0, 1, -1, 2, -2, 3, -3];
-    for shift in [31_u32, 32, 62, 63, 64, 65, 95, 96, 125, 126] {
-        let power = 1_i128 << shift;
-        values.extend([power, power - 1, power + 1, -power, -power + 1, -power - 1]);
-    }
-    values.extend([i128::MAX, i128::MIN, i128::MAX - 1, i128::MIN + 1]);
-    values.extend([
-        i128::from(i64::MAX),
-        i128::from(i64::MIN),
-        i128::from(u64::MAX),
-    ]);
-    values
+/// Values that multiply pairwise without overflow.
+fn half_wide() -> impl Strategy<Value = Wide> {
+    any_wide().prop_map(|value| value.shr(193))
 }
 
 #[test]
-fn small_values_round_trip_and_agree_with_i128_arithmetic() {
-    for a in SAMPLES {
-        assert_eq!(wide::Wide::from_i128(a).to_i128(), Some(a));
-        assert_eq!(wide::Wide::from_i128(a).signum(), a.cmp(&0));
-
-        for b in SAMPLES {
-            let (x, y) = (wide::Wide::from_i128(a), wide::Wide::from_i128(b));
-            if let Some(sum) = a.checked_add(b) {
-                assert_eq!(x.checked_add(y).unwrap().to_i128(), Some(sum));
-            }
-            if let Some(difference) = a.checked_sub(b) {
-                assert_eq!(x.checked_sub(y).unwrap().to_i128(), Some(difference));
-            }
-            if let Some(product) = a.checked_mul(b) {
-                assert_eq!(x.checked_mul_i128(b).unwrap().to_i128(), Some(product));
-            }
-            assert_eq!(x.cmp(&y), a.cmp(&b), "{a} {b}");
-        }
+fn conversions_accept_exactly_their_range() {
+    for value in [i128::MIN, -1, 0, 1, i128::MAX] {
+        assert_eq!(wide(value).to_i128(), Some(value));
     }
-}
-
-#[test]
-fn products_beyond_i128_stay_exact() {
-    let big = wide::Wide::from_i128(i128::MAX)
-        .checked_mul_i128(i128::MAX)
-        .unwrap();
-
-    assert_eq!(big.to_i128(), None);
+    for value in [i64::MIN, -1, 0, 1, i64::MAX] {
+        assert_eq!(Wide::from_i64(value).to_i64(), Some(value));
+    }
+    assert_eq!(wide(i128::from(i64::MAX) + 1).to_i64(), None);
+    assert_eq!(wide(i128::from(i64::MIN) - 1).to_i64(), None);
     assert_eq!(
-        big.checked_sub(wide::Wide::from_i128(1)).unwrap().signum(),
-        Ordering::Greater
+        wide(i128::MAX).checked_add(&Wide::ONE).unwrap().to_i128(),
+        None
     );
     assert_eq!(
-        big.divide(wide::Wide::from_i128(i128::MAX))
-            .unwrap()
-            .to_i128(),
-        Some(i128::MAX)
+        wide(i128::MIN).checked_sub(&Wide::ONE).unwrap().to_i128(),
+        None
+    );
+}
+
+#[test]
+fn arithmetic_refuses_results_just_past_the_range() {
+    let minus_one = wide(-1);
+    assert_eq!(Wide::MAX.checked_add(&Wide::ONE), None);
+    assert_eq!(Wide::MIN.checked_sub(&Wide::ONE), None);
+    assert_eq!(Wide::MIN.checked_neg(), None);
+    assert_eq!(Wide::MIN.checked_abs(), None);
+    assert_eq!(Wide::MIN.checked_mul(&minus_one), None);
+    assert_eq!(Wide::MIN.div_rem(&minus_one), None);
+    assert_eq!(Wide::ZERO.checked_sub(&Wide::MIN), None);
+    assert_eq!(Wide::MIN.checked_add(&Wide::MAX), Some(minus_one));
+    assert_eq!(minus_one.checked_sub(&Wide::MAX), Some(Wide::MIN));
+    assert_eq!(Wide::MIN.checked_mul(&Wide::ONE), Some(Wide::MIN));
+}
+
+#[test]
+fn a_product_may_land_exactly_on_the_minimum() {
+    let factor = Wide::ONE.shl(200).unwrap();
+    let other = wide(-1).shl(183).unwrap();
+    assert_eq!(factor.checked_mul(&other), Some(Wide::MIN));
+    assert_eq!(factor.checked_mul(&other.checked_neg().unwrap()), None);
+    assert_eq!(factor.checked_mul(&factor), None);
+}
+
+#[test]
+fn shifts_stop_at_the_sign_bit_and_round_down() {
+    assert_eq!(Wide::ONE.shl(383), None);
+    assert_eq!(wide(-1).shl(383), Some(Wide::MIN));
+    assert_eq!(wide(-1).shl(384), None);
+    assert_eq!(Wide::ZERO.shl(u32::MAX), Some(Wide::ZERO));
+    assert_eq!(Wide::ONE.shl(u32::MAX), None);
+    assert_eq!(wide(-5).shr(1), wide(-3));
+    assert_eq!(wide(5).shr(1), wide(2));
+    assert_eq!(Wide::MIN.shr(383), wide(-1));
+    assert_eq!(wide(-1).shr(u32::MAX), wide(-1));
+    assert_eq!(Wide::MAX.shr(384), Wide::ZERO);
+}
+
+#[test]
+fn division_truncates_and_the_remainder_follows_the_numerator() {
+    for (a, b) in [(7, 2), (-7, 2), (7, -2), (-7, -2), (1, 9), (0, 3)] {
+        assert_eq!(wide(a).div_rem(&wide(b)), Some((wide(a / b), wide(a % b))));
+    }
+    assert_eq!(Wide::ONE.div_rem(&Wide::ZERO), None);
+    assert_eq!(Wide::MIN.div_rem(&Wide::MIN), Some((Wide::ONE, Wide::ZERO)));
+    assert_eq!(Wide::MAX.div_rem(&Wide::MIN), Some((Wide::ZERO, Wide::MAX)));
+}
+
+#[test]
+fn long_division_corrects_an_overestimated_digit() {
+    // The two-limb digit estimate is one too large here, which forces the add-back step.
+    let mut numerator = [0, 0, 1 << 63, (1 << 63) - 1, 0];
+    let mut divisor = [u64::MAX, 0, 1 << 63];
+    let original = (numerator, divisor);
+    let mut quotient = [0; 2];
+    limb::divide(&mut numerator, &mut divisor, &mut quotient).unwrap();
+    assert_eq!(divisor, original.1);
+    assert!(limb::compare(&numerator, &divisor).is_lt());
+    let mut rebuilt = [0; 5];
+    limb::multiply(&mut rebuilt, &quotient, &divisor);
+    assert!(!limb::add_assign(&mut rebuilt, &numerator));
+    assert_eq!(rebuilt, original.0);
+}
+
+#[test]
+fn gcds_cover_zero_and_the_minimum() {
+    assert_eq!(Wide::ZERO.gcd(&Wide::ZERO), Some(Wide::ZERO));
+    assert_eq!(Wide::ZERO.gcd(&wide(-6)), Some(wide(6)));
+    assert_eq!(wide(-12).gcd(&wide(18)), Some(wide(6)));
+    assert_eq!(Wide::MIN.gcd(&Wide::MIN), None);
+    assert_eq!(Wide::MIN.gcd(&Wide::ZERO), None);
+    assert_eq!(Wide::MIN.gcd(&wide(12)), Some(wide(4)));
+}
+
+#[test]
+fn consecutive_fibonacci_numbers_are_coprime() {
+    // Every quotient is one, the longest run of Euclidean steps for this width.
+    let (mut a, mut b) = (Wide::ONE, Wide::ONE);
+    while let Some(next) = a.checked_add(&b) {
+        (a, b) = (b, next);
+    }
+    assert!(b.bit_length() > 380);
+    assert_eq!(a.gcd(&b), Some(Wide::ONE));
+}
+
+#[test]
+fn display_matches_known_decimals() {
+    assert_eq!(Wide::ZERO.to_string(), "0");
+    assert_eq!(
+        Wide::ONE.shl(128).unwrap().to_string(),
+        "340282366920938463463374607431768211456"
+    );
+    // An all-zero chunk in the middle keeps its padding.
+    let ten_to_38 = 10_i128.pow(38);
+    assert_eq!(wide(-ten_to_38).to_string(), (-ten_to_38).to_string());
+    assert_eq!(format!("{:>+5}", wide(42)), "  +42");
+}
+
+#[test]
+fn floats_round_to_nearest_even() {
+    let bits = |value: Wide| value.to_f64().to_bits();
+    let two_to_53 = 1_i128 << 53;
+    assert_eq!(bits(Wide::ZERO), 0.0_f64.to_bits());
+    assert_eq!(bits(wide(-3)), (-3.0_f64).to_bits());
+    assert_eq!(
+        bits(wide(two_to_53 + 1)),
+        9_007_199_254_740_992.0_f64.to_bits()
     );
     assert_eq!(
-        big.checked_neg().unwrap().checked_add(big).unwrap(),
-        wide::Wide::ZERO
+        bits(wide(two_to_53 + 3)),
+        9_007_199_254_740_996.0_f64.to_bits()
     );
+    assert_eq!(bits(Wide::MIN), (-(2.0_f64.powi(383))).to_bits());
+    assert_eq!(bits(Wide::MAX), 2.0_f64.powi(383).to_bits());
 }
 
 #[test]
-fn overflow_is_detected_never_wrapped() {
-    let top = wide::Wide::from_i128(1).checked_shl(382).unwrap();
-
-    assert!(top.checked_add(top).is_none());
-    assert!(top.checked_shl(1).is_none());
-    assert!(top.checked_mul_i128(2).is_none());
-    let minimum = top.checked_neg().unwrap().checked_sub(top).unwrap();
-    assert_eq!(minimum.signum(), Ordering::Less);
-    assert!(minimum.checked_sub(wide::Wide::from_i128(1)).is_none());
-    assert!(minimum.checked_neg().is_none());
-}
-
-#[test]
-fn arithmetic_shift_is_the_floor() {
-    assert_eq!(wide::Wide::from_i128(7).floor_shr(1).to_i128(), Some(3));
-    assert_eq!(wide::Wide::from_i128(-7).floor_shr(1).to_i128(), Some(-4));
-    assert_eq!(wide::Wide::from_i128(-7).floor_shr(500).to_i128(), Some(-1));
-    assert_eq!(wide::Wide::from_i128(7).floor_shr(500).to_i128(), Some(0));
-    assert_eq!(
-        wide::Wide::from_i128(5)
-            .checked_shl(200)
-            .unwrap()
-            .floor_shr(200)
-            .to_i128(),
-        Some(5)
-    );
-}
-
-#[test]
-fn division_is_the_floor_for_positive_operands() {
-    assert_eq!(
-        wide::Wide::from_i128(100)
-            .divide(wide::Wide::from_i128(7))
-            .unwrap()
-            .to_i128(),
-        Some(14)
-    );
-    assert!(
-        wide::Wide::from_i128(-1)
-            .divide(wide::Wide::from_i128(7))
-            .is_none()
-    );
-    assert!(wide::Wide::from_i128(1).divide(wide::Wide::ZERO).is_none());
-}
-
-#[test]
-fn approximation_is_close() {
-    let value = wide::Wide::from_i128(-3).checked_shl(300).unwrap();
-    let expected = -3.0 * 2_f64.powi(300);
-
-    assert!((value.approximate() - expected).abs() <= expected.abs() * 1e-15);
-}
-
-#[test]
-fn the_low_bits_and_their_sign_extension_take_the_residue() {
-    let value = wide::Wide::from_i128(-0x1234_5678_9abc_def0_1234);
-    assert_eq!(value.low(384), value);
-    assert_eq!(value.sign_extended(384), value);
-    assert_eq!(value.low(0), wide::Wide::ZERO);
-    assert_eq!(value.low(16).to_i128(), Some(0x10000 - 0x1234));
-    assert_eq!(value.sign_extended(16).to_i128(), Some(-0x1234));
-    assert_eq!(
-        wide::Wide::from_i128(0x7fff).sign_extended(16).to_i128(),
-        Some(0x7fff)
-    );
-    assert_eq!(
-        wide::Wide::from_i128(0x8000).sign_extended(16).to_i128(),
-        Some(-0x8000)
-    );
-    assert_eq!(value.low(200).floor_shr(128).to_i128(), Some((1 << 72) - 1));
-    assert_eq!(value.bit_length(), 77);
-    assert_eq!(wide::Wide::ZERO.bit_length(), 0);
-}
-
-#[test]
-fn small_terms_near_the_edge_of_the_range_fail_where_one_by_one_fails() {
-    let quarter = wide::Wide::from_i128(1).checked_shl(382).unwrap();
-    let below = quarter.checked_sub(wide::Wide::from_i128(1)).unwrap();
-    for start in [
-        quarter,
-        below,
-        quarter.checked_neg().unwrap(),
-        below.checked_neg().unwrap(),
-    ] {
-        let mut terms = vec![Term::Large(start), Term::Large(start)];
-        terms.extend([Term::Small(i128::MAX); 8]);
-        terms.extend([Term::Small(i128::MIN); 20]);
-        terms.push(Term::Large(start));
-        assert_eq!(totals(&terms), one_by_one(&terms));
-    }
-}
-
-#[test]
-fn many_small_terms_carry_past_i128() {
-    let terms = vec![Term::Small(i128::MAX); 1_000];
-    let sums = totals(&terms);
-    assert_eq!(sums, one_by_one(&terms));
-    let expected = wide::Wide::from_i128(i128::MAX)
-        .checked_mul_i128(1_000)
-        .unwrap();
-    assert_eq!(sums.last().copied().flatten(), Some(expected));
-}
-
-#[test]
-fn fast_shift_constructors_match_checked_shl_reference() {
-    let shl128_values = [
-        0_i128,
-        1,
-        -1,
-        7,
-        -7,
-        i128::from(i64::MAX),
-        i128::from(i64::MIN),
-        i128::MAX,
-        i128::MIN,
-        i128::MAX >> 1,
-        i128::MIN >> 1,
+fn ordering_agrees_across_signs_and_lengths() {
+    let ascending = [
+        Wide::MIN,
+        wide(i128::MIN),
+        wide(-1),
+        Wide::ZERO,
+        Wide::ONE,
+        wide(i128::MAX),
+        Wide::MAX,
     ];
-    for value in shl128_values {
-        assert_eq!(
-            Some(wide::Wide::from_i128_shl128(value)),
-            wide::Wide::from_i128(value).checked_shl(128),
-            "from_i128_shl128({value})"
-        );
-    }
-
-    let magnitudes = [
-        0_u64,
-        1,
-        2,
-        1_u64 << 52,
-        (1_u64 << 53) - 1,
-        i64::MAX as u64,
-        u64::MAX,
-    ];
-    let shifts = [
-        0_u32, 1, 63, 64, 65, 127, 128, 319, 320, 330, 331, 382, 383, 384,
-    ];
-    for magnitude in magnitudes {
-        for shift in shifts {
-            for negative in [false, true] {
-                let reference = {
-                    let base = wide::Wide::from_i128(i128::from(magnitude));
-                    let signed = if negative {
-                        base.checked_neg()
-                    } else {
-                        Some(base)
-                    };
-                    signed.and_then(|w| w.checked_shl(shift))
-                };
-                assert_eq!(
-                    wide::Wide::from_u64_shl_signed(magnitude, shift, negative),
-                    reference,
-                    "from_u64_shl_signed({magnitude}, {shift}, {negative})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn checked_add_u128_shl_signed_and_mul_i128_match_reference_across_boundaries() {
-    let min_384 = wide::Wide::from_limbs([0, 0, 0, 0, 0, 1_u64 << 63]);
-    let max_384 = wide::Wide::from_limbs([
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        (1_u64 << 63) - 1,
-    ]);
-    let pow_382 = wide::Wide::from_i128(1).checked_shl(382).unwrap();
-    let bases = [
-        wide::Wide::ZERO,
-        wide::Wide::ONE,
-        wide::Wide::from_i128(-1),
-        wide::Wide::from_i128(i128::MAX),
-        wide::Wide::from_i128(i128::MIN),
-        pow_382,
-        pow_382.checked_neg().unwrap(),
-        max_384,
-        min_384,
-    ];
-    let magnitudes = [
-        0_u128,
-        1,
-        (1_u128 << 53) - 1,
-        u128::from(u64::MAX),
-        u128::from(u64::MAX) + 1,
-        (1_u128 << 117) - 1,
-        u128::MAX,
-    ];
-    let shifts = [
-        0_u32, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 319, 320, 381, 382, 383, 384,
-    ];
-    for base in bases {
-        for magnitude in magnitudes {
-            for shift in shifts {
-                for negative in [false, true] {
-                    let ref_term = if magnitude == 0 {
-                        Some(wide::Wide::ZERO)
-                    } else if shift >= 384 {
-                        None
-                    } else {
-                        let lo = magnitude as u64;
-                        let hi = (magnitude >> 64) as u64;
-                        let lo_shifted = wide::Wide::from_u64_shl_signed(lo, shift, negative);
-                        let hi_shifted = if hi == 0 {
-                            Some(wide::Wide::ZERO)
-                        } else if shift.saturating_add(64) >= 384 {
-                            None
-                        } else {
-                            wide::Wide::from_u64_shl_signed(hi, shift + 64, negative)
-                        };
-                        lo_shifted
-                            .zip(hi_shifted)
-                            .and_then(|(a, b)| a.checked_add(b))
-                    };
-                    let reference = ref_term.and_then(|t| base.checked_add(t));
-                    assert_eq!(
-                        base.checked_add_u128_shl_signed(magnitude, shift, negative),
-                        reference,
-                        "checked_add_u128_shl_signed(mag={magnitude}, shift={shift}, neg={negative})"
-                    );
-                }
-            }
-        }
-    }
-
-    let factors = [
-        0_i128,
-        1,
-        -1,
-        2,
-        -2,
-        i128::from(i64::MIN),
-        i128::from(i64::MAX),
-        i128::MIN,
-        i128::MAX,
-    ];
-    for base in bases {
-        for factor in factors {
-            let direct = base.checked_mul_i128(factor);
-            let neg_factor = factor
-                .checked_neg()
-                .and_then(|nf| base.checked_mul_i128(nf));
-            if let Some(nf_prod) = neg_factor {
-                assert_eq!(direct, nf_prod.checked_neg(), "factor={factor}");
-            }
-            if factor == 0 {
-                assert_eq!(direct, Some(wide::Wide::ZERO));
-            } else if factor == 1 {
-                assert_eq!(direct, (base != min_384).then_some(base));
-            } else if factor == -1 {
-                assert_eq!(direct, base.checked_neg());
-            } else if base != min_384 && factor != i128::MIN {
-                assert_eq!(
-                    base.checked_neg()
-                        .and_then(|nb| nb.checked_mul_i128(factor)),
-                    direct.and_then(wide::Wide::checked_neg),
-                    "neg(base)*factor vs neg(base*factor) for factor={factor}"
-                );
-            }
-            // Verify single-limb fast path matches double-and-add reference.
-            let mut abs = factor.unsigned_abs();
-            let mut cur = if base.is_negative() {
-                base.checked_neg()
-            } else {
-                Some(base)
-            };
-            let mut acc = Some(wide::Wide::ZERO);
-            while abs > 0 {
-                if abs & 1 == 1 {
-                    acc = acc.zip(cur).and_then(|(s, c)| s.checked_add(c));
-                }
-                abs >>= 1;
-                if abs > 0 {
-                    cur = cur.and_then(|c| c.checked_add(c));
-                }
-            }
-            let expected = if (base.is_negative() != (factor < 0)) && factor != 0 {
-                acc.and_then(wide::Wide::checked_neg)
-            } else {
-                acc
-            };
-            let _ = expected; // Compare with exact signed product excluding -2^383 asymmetry:
-            if direct.is_some() {
-                assert_eq!(
-                    direct.map(|w| w.magnitude()),
-                    acc.map(|w| w.magnitude()),
-                    "magnitude mismatch for factor={factor}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn the_product_matches_the_checked_multiply_on_the_edges() {
-    let values = edges();
-    for &a in &values {
-        let Ok(a) = i64::try_from(a) else {
-            continue;
-        };
-        for &b in &values {
-            assert_eq!(
-                wide::Narrow::product(a, b),
-                i128::from(a).checked_mul(b),
-                "{a} * {b}"
-            );
-        }
-    }
+    let sorted: Vec<Wide> = ascending
+        .iter()
+        .rev()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(sorted, ascending);
 }
 
 proptest! {
     #[test]
-    fn every_partial_sum_matches_adding_one_by_one(
-        terms in proptest::collection::vec(term(), 0..60)
-    ) {
-        let terms: Vec<Term> = terms.into_iter().flatten().collect();
-        prop_assert_eq!(totals(&terms), one_by_one(&terms));
+    fn subtraction_undoes_addition(a in any_wide(), b in any_wide()) {
+        if let Some(sum) = a.checked_add(&b) {
+            prop_assert_eq!(sum.checked_sub(&b), Some(a));
+        } else {
+            prop_assert_eq!(a.is_negative(), b.is_negative());
+        }
     }
 
     #[test]
-    fn the_product_matches_the_checked_multiply(
-        a in any::<i64>(),
-        b in any::<i128>(),
-        shift in 0_u32..127,
+    fn multiplication_distributes_over_addition(
+        a in half_wide(), b in half_wide(), c in half_wide(),
     ) {
-        prop_assert_eq!(wide::Narrow::product(a, b), i128::from(a).checked_mul(b));
-        let small = b >> shift;
-        prop_assert_eq!(wide::Narrow::product(a, small), i128::from(a).checked_mul(small));
+        let left = a.checked_mul(&b.shr(1).checked_add(&c.shr(1)).unwrap());
+        let right = a
+            .checked_mul(&b.shr(1))
+            .and_then(|ab| ab.checked_add(&a.checked_mul(&c.shr(1))?));
+        prop_assert!(left.is_some());
+        prop_assert_eq!(left, right);
+        prop_assert_eq!(a.checked_mul(&b), b.checked_mul(&a));
+    }
+
+    #[test]
+    fn division_rebuilds_the_numerator(a in any_wide(), b in any_wide()) {
+        prop_assume!(!(b.is_zero() || (a == Wide::MIN && b == wide(-1))));
+        let (quotient, remainder) = a.div_rem(&b).unwrap();
+        prop_assert!(remainder.is_zero() || remainder.is_negative() == a.is_negative());
+        prop_assert!(limb::compare(&remainder.magnitude(), &b.magnitude()).is_lt());
+        let rebuilt = quotient.checked_mul(&b).and_then(|product| product.checked_add(&remainder));
+        prop_assert_eq!(rebuilt, Some(a));
+    }
+
+    #[test]
+    fn a_gcd_divides_both_and_leaves_coprime_cofactors(
+        a in half_wide(), b in half_wide(), c in half_wide(),
+    ) {
+        prop_assume!(!a.is_zero() && !b.is_zero() && !c.is_zero());
+        let (first, second) = (a.checked_mul(&c).unwrap(), b.checked_mul(&c).unwrap());
+        let common = first.gcd(&second).unwrap();
+        prop_assert!(common > Wide::ZERO);
+        prop_assert_eq!(common.div_rem(&c).unwrap().1, Wide::ZERO);
+        let (left, left_rest) = first.div_rem(&common).unwrap();
+        let (right, right_rest) = second.div_rem(&common).unwrap();
+        prop_assert!(left_rest.is_zero() && right_rest.is_zero());
+        prop_assert_eq!(left.gcd(&right), Some(Wide::ONE));
+    }
+
+    #[test]
+    fn shifts_match_powers_of_two(a in any_wide(), bits in 0_u32..382) {
+        let power = Wide::ONE.shl(bits).unwrap();
+        prop_assert_eq!(a.shl(bits), a.checked_mul(&power));
+        prop_assert_eq!(Some(a.shr(bits)), crate::integer::checked_floor_div(&a, &power));
+    }
+
+    #[test]
+    fn order_matches_the_sign_of_the_difference(a in half_wide(), b in half_wide()) {
+        let difference = a.checked_sub(&b).unwrap();
+        prop_assert_eq!(a.cmp(&b), difference.cmp(&Wide::ZERO));
     }
 }
 
-#[test]
-fn from_split_round_trips_and_matches_wide_sum() {
-    let wholes = [0_i128, 1, -1, 42, -42, i128::MIN, i128::MAX];
-    let fracs = [0_u128, 1, u128::from(u64::MAX), 1_u128 << 127, u128::MAX];
-    for &w in &wholes {
-        for &f in &fracs {
-            let wide = wide::Wide::from_split(w, f);
-            assert_eq!(wide.split(), Some((w, f)));
-            let expected = wide::Wide::from_i128_shl128(w)
-                .checked_add_u128_shl_signed(f, 0, false)
-                .unwrap();
-            assert_eq!(wide, expected);
-        }
+/// Comparison with an independent arbitrary-precision implementation.
+#[cfg(feature = "bigint")]
+mod oracle {
+    use num_bigint::BigInt;
+    use num_integer::Integer as _;
+    use proptest::prelude::*;
+
+    use super::{Wide, any_wide};
+    use crate::integer::Integer as _;
+
+    fn big(value: &Wide) -> BigInt {
+        value.to_string().parse().unwrap()
     }
-}
 
-#[test]
-fn narrow_fast_paths_agree_at_signed_boundaries() {
-    use crate::integer::{self, Integer as _};
+    fn in_range(value: &BigInt) -> bool {
+        *value >= big(&Wide::MIN) && *value <= big(&Wide::MAX)
+    }
 
-    let vals = [
-        0_i128,
-        1,
-        -1,
-        i128::from(i64::MIN),
-        i128::from(i64::MAX),
-        i128::from(u64::MAX),
-        -i128::from(u64::MAX),
-        i128::MIN,
-        i128::MAX,
-    ];
-    for &a in &vals {
-        let wa = wide::Wide::from_i128(a);
-        assert_eq!(
-            wa.checked_neg(),
-            a.checked_neg()
-                .map(wide::Wide::from_i128)
-                .or_else(|| { wide::Wide::ZERO.checked_sub(wa) })
-        );
-        for bits in [0_u32, 1, 63, 64, 65, 127, 128] {
-            let expected = if bits == 0 {
-                a
-            } else if bits < 128 {
-                a >> bits
-            } else if a < 0 {
-                -1
-            } else {
-                0
-            };
-            assert_eq!(wa.floor_shr(bits), wide::Wide::from_i128(expected));
-        }
-        for &d in &[1_i128, -1, 2, -2, 6, -6, 3, -3, 17, -17, 1_000_003] {
-            let wd = wide::Wide::from_i128(d);
-            let div = integer::Divisor::new(&wd).unwrap();
-            let ab = num_bigint::BigInt::from(a);
-            let db = num_bigint::BigInt::from(d);
-            let exact = ((&ab % &db) == num_bigint::BigInt::from(0_i32)).then(|| {
-                let q = &ab / &db;
-                i128::try_from(&q).map_or_else(
-                    |_| wide::Wide::from_i128(i128::MIN).checked_neg().unwrap(),
-                    wide::Wide::from_i128,
-                )
-            });
-            assert_eq!(div.exact(&wa), exact, "{a}/{d}");
-            assert_eq!(div.exact_bareiss(&wa), exact, "bareiss {a}/{d}");
-        }
-        for &b in &vals {
-            let wb = wide::Wide::from_i128(b);
-            let got = wa.checked_mul(wb).unwrap();
-            let expected = num_bigint::BigInt::from(a) * num_bigint::BigInt::from(b);
-            assert_eq!(got.to_i128(), i128::try_from(&expected).ok(), "{a}*{b}");
-            if let Some(s) = a.checked_add(b) {
-                assert_eq!(wa.checked_add(wb), Some(wide::Wide::from_i128(s)));
+    proptest! {
+        #[test]
+        fn arithmetic_matches_big_integers(a in any_wide(), b in any_wide(), bits in 0_u32..384) {
+            let (x, y) = (big(&a), big(&b));
+            for (ours, theirs) in [
+                (a.checked_add(&b), &x + &y),
+                (a.checked_sub(&b), &x - &y),
+                (a.checked_mul(&b), &x * &y),
+                (a.gcd(&b), num_integer::Integer::gcd(&x, &y)),
+                (a.shl(bits), &x << bits),
+            ] {
+                prop_assert_eq!(ours.as_ref().map(big), Some(theirs).filter(in_range));
             }
-            if let Some(diff) = a.checked_sub(b) {
-                assert_eq!(wa.checked_sub(wb), Some(wide::Wide::from_i128(diff)));
+            if let Some((quotient, remainder)) = a.div_rem(&b) {
+                prop_assert_eq!((big(&quotient), big(&remainder)), (&x / &y, &x % &y));
+            }
+            if bits < 383 {
+                let low = a.mul_low(&b, bits).unwrap();
+                prop_assert_eq!(big(&low), (&x * &y).mod_floor(&(BigInt::from(1) << bits)));
             }
         }
     }
-    assert_eq!(
-        wide::Wide::from_i128(i128::MIN).exact_div_odd_u64(3, integer::inv_mod_2_64(3)),
-        None
-    );
-    assert_eq!(
-        wide::Wide::from_i128((1_i128 << 65) - 3).exact_div_odd_u64(3, integer::inv_mod_2_64(3)),
-        None
-    );
-    assert_eq!(
-        wide::Wide::from_i128(i128::MIN).exact_div_odd_u64(1, 1),
-        Some(wide::Wide::from_i128(i128::MIN))
-    );
 }

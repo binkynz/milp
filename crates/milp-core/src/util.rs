@@ -1,142 +1,136 @@
-//! Shared low-level numeric, hashing, and timeout-forwarding primitives.
+//! Shared lossless numeric conversions, bit iteration, and deterministic sorting.
+//!
+//! Also hosts float-valued inherent methods for [`IndexVec`] and [`DeterministicRng`]
+//! so `index` and `rng` remain strictly float-free under `NO_FLOAT_IN_EXACT_ZONE`.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::ops::{Mul, Neg, Sub};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-use std::{io, iter};
+use std::iter::FusedIterator;
 
-use crate::clock;
-#[cfg(feature = "bigint")]
-use crate::domain;
-#[cfg(feature = "bigint")]
-use crate::problem::column;
+use crate::index::{DimensionError, IndexVec, Key};
+use crate::rng::DeterministicRng;
 
-#[cfg(test)]
-mod tests;
+#[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
+compile_error!("milp-core requires a 32-bit or 64-bit pointer width");
 
-const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
-const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const U64_UPPER_EXCLUSIVE: f64 = (1_u128 << 64) as f64;
-const U128_UPPER_EXCLUSIVE: f64 = ((1_u128 << 127) as f64) * 2.0;
-const I64_UPPER_EXCLUSIVE: f64 = (1_u128 << 63) as f64;
-const I64_LOWER_INCLUSIVE: f64 = i64::MIN as f64;
-
-/// Computes exact mathematical `floor(a / b)`, returning `None` when `b == 0` or on `i128`
-/// overflow (`i128::MIN / -1`).
-///
-/// When `Some(q)` is returned:
-/// - for `b > 0`: `q * b <= a < (q + 1) * b`;
-/// - for `b < 0`: `q * b >= a > (q + 1) * b`.
-#[inline]
+/// Losslessly widens a `u32` to `usize` on 32-bit and 64-bit targets.
 #[must_use]
-pub const fn floor_div_i128(a: i128, b: i128) -> Option<i128> {
-    if b == 0 {
-        return None;
-    }
-    if b == 1 {
-        return Some(a);
-    }
-    if b == -1 {
-        return a.checked_neg();
-    }
-    if a >= i64::MIN as i128
-        && a <= i64::MAX as i128
-        && b >= i64::MIN as i128
-        && b <= i64::MAX as i128
-    {
-        let n = a as i64;
-        let d = b as i64;
-        let q = n / d;
-        let r = n % d;
-        let adj = if r != 0 && ((r < 0) != (d < 0)) { 1 } else { 0 };
-        return Some((q - adj) as i128);
-    }
-    let Some(q) = a.checked_div(b) else {
-        return None;
-    };
-    let Some(r) = a.checked_rem(b) else {
-        return None;
-    };
-    if r != 0 && ((r < 0) != (b < 0)) {
-        q.checked_sub(1)
-    } else {
-        Some(q)
-    }
+pub const fn u32_to_usize(value: u32) -> usize {
+    crate::index::u32_to_usize(value)
 }
 
-/// Computes exact mathematical `ceil(a / b)`, returning `None` when `b == 0` or on `i128`
-/// overflow (`i128::MIN / -1`).
-///
-/// When `Some(q)` is returned:
-/// - for `b > 0`: `(q - 1) * b < a <= q * b`;
-/// - for `b < 0`: `(q - 1) * b > a >= q * b`.
-#[inline]
+/// Losslessly widens a `usize` to `u64` on 32-bit and 64-bit targets.
 #[must_use]
-pub const fn ceil_div_i128(a: i128, b: i128) -> Option<i128> {
-    if b == 0 {
-        return None;
-    }
-    if b == 1 {
-        return Some(a);
-    }
-    if b == -1 {
-        return a.checked_neg();
-    }
-    if a >= i64::MIN as i128
-        && a <= i64::MAX as i128
-        && b >= i64::MIN as i128
-        && b <= i64::MAX as i128
-    {
-        let n = a as i64;
-        let d = b as i64;
-        let q = n / d;
-        let r = n % d;
-        let adj = if r != 0 && ((r > 0) == (d > 0)) { 1 } else { 0 };
-        return Some((q + adj) as i128);
-    }
-    let Some(q) = a.checked_div(b) else {
-        return None;
-    };
-    let Some(r) = a.checked_rem(b) else {
-        return None;
-    };
-    if r != 0 && ((r > 0) == (b > 0)) {
-        q.checked_add(1)
-    } else {
-        Some(q)
-    }
+#[cfg(target_pointer_width = "64")]
+pub const fn usize_to_u64(value: usize) -> u64 {
+    u64::from_le_bytes(value.to_le_bytes())
 }
 
-/// Returns the largest value of `terms` over the bounds of `columns`, or `None` when a needed bound
-/// is missing or the activity leaves [`domain::Bounds`] range.
-#[cfg(feature = "bigint")]
+/// Losslessly widens a `usize` to `u64` on 32-bit and 64-bit targets.
 #[must_use]
-pub fn checked_max_activity(
-    columns: &[column::Column],
-    terms: &[(column::Id, i64)],
-) -> Option<i64> {
-    let mut max_act: i128 = 0;
-    for &(col, coeff) in terms {
-        let info = columns.get(col.slot())?;
-        let side = if coeff > 0 {
-            info.upper()
+#[cfg(target_pointer_width = "32")]
+pub const fn usize_to_u64(value: usize) -> u64 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+/// Splits a `u64` into `(high, low)` 32-bit halves without truncating casts.
+#[must_use]
+pub const fn split_u64(value: u64) -> (u32, u32) {
+    let [l0, l1, l2, l3, h0, h1, h2, h3] = value.to_le_bytes();
+    (
+        u32::from_le_bytes([h0, h1, h2, h3]),
+        u32::from_le_bytes([l0, l1, l2, l3]),
+    )
+}
+
+/// Saturatingly narrows a `u128` to `u64`.
+#[must_use]
+pub const fn saturating_u64(value: u128) -> u64 {
+    if (value >> 64) != 0 {
+        return u64::MAX;
+    }
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+/// Converts a `u64` to `f64` (exact for values below `2^53`) without precision-loss casts.
+#[must_use]
+pub fn u64_to_f64(value: u64) -> f64 {
+    let (hi, lo) = split_u64(value);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+/// Converts any signed `i64` to `f64` (exact for magnitudes below `2^53`) without precision-loss casts.
+#[must_use]
+pub fn i64_to_f64(value: i64) -> f64 {
+    let mag = u64_to_f64(value.unsigned_abs());
+    if value < 0 { -mag } else { mag }
+}
+
+/// Saturating truncation of `f64` to `u64` (`<= 0`, `-0.0`, or `NaN` -> `0`; `>= 2^64` or
+/// `+inf` -> `u64::MAX`), implemented via [`milp_exact::Dyadic::from_f64`].
+#[must_use]
+pub fn f64_to_u64_saturating(value: f64) -> u64 {
+    let Some(dyadic) = milp_exact::Dyadic::from_f64(value) else {
+        return if value.is_sign_positive() && value.is_infinite() {
+            u64::MAX
         } else {
-            info.lower()
+            0
         };
-        let term = i128::from(coeff).checked_mul(i128::from(side.finite()?))?;
-        max_act = max_act.checked_add(term)?;
+    };
+    if dyadic.mantissa() <= 0 {
+        return 0;
     }
-
-    domain::Bounds::admits(max_act)
-        .then(|| i64::try_from(max_act).ok())
-        .flatten()
+    let mag = dyadic.mantissa().unsigned_abs();
+    let exp = dyadic.exponent();
+    if exp >= 0 {
+        let shift = exp.unsigned_abs();
+        if shift >= u64::BITS || mag.leading_zeros() < shift {
+            u64::MAX
+        } else {
+            mag << shift
+        }
+    } else {
+        let shift = exp.unsigned_abs();
+        if shift >= u64::BITS { 0 } else { mag >> shift }
+    }
 }
 
-/// Sorts `items` by descending `score` under [`f64::total_cmp`], breaking ties by ascending `key`.
+/// Iterator over the indices of set bits in a `u64` mask in ascending order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitIter(u64);
+
+/// Returns an iterator yielding each set bit index (`0..64`) in `mask` in ascending order.
+#[must_use]
+pub const fn set_bits(mask: u64) -> BitIter {
+    BitIter(mask)
+}
+
+impl Iterator for BitIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let bit = u32_to_usize(self.0.trailing_zeros());
+        self.0 &= self.0 - 1;
+        Some(bit)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let count = u32_to_usize(self.0.count_ones());
+        (count, Some(count))
+    }
+}
+
+impl ExactSizeIterator for BitIter {}
+
+impl FusedIterator for BitIter {}
+
+/// Sorts `items` by descending `score` under [`f64::total_cmp`], breaking ties by
+/// ascending `key`.
 pub fn sort_by_score_desc<T, K: Ord>(
     items: &mut [T],
     score: impl Fn(&T) -> f64,
@@ -149,302 +143,217 @@ pub fn sort_by_score_desc<T, K: Ord>(
     });
 }
 
-/// Yields `(key, scale * target - base)` in ascending key order over the union of both maps, reading
-/// a missing entry as zero.
-pub fn merge_scaled_deltas<'a, K, V>(
-    base: &'a BTreeMap<K, V>,
-    target: &'a BTreeMap<K, V>,
-    scale: &'a V,
-) -> impl Iterator<Item = (K, V)> + 'a
-where
-    K: Copy + Ord,
-    &'a V: Mul<Output = V> + Neg<Output = V>,
-    V: Sub<&'a V, Output = V>,
-{
-    let mut base = base.iter().peekable();
-    let mut target = target.iter().peekable();
-    iter::from_fn(move || {
-        let order = match (base.peek(), target.peek()) {
-            (Some((b, _)), Some((t, _))) => b.cmp(t),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => return None,
-        };
-        match order {
-            Ordering::Less => base.next().map(|(&key, b)| (key, -b)),
-            Ordering::Greater => target.next().map(|(&key, t)| (key, t * scale)),
-            Ordering::Equal => {
-                let ((&key, b), (_, t)) = base.next().zip(target.next())?;
-                Some((key, t * scale - b))
-            }
-        }
-    })
-}
-
-/// Computes the exact integer square root `floor(sqrt(n))` without overflow for all `u64` inputs.
-#[must_use]
-pub const fn integer_sqrt(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut lo = 1_u64;
-    let hi_cap = 1_u64 << 32;
-    let mut hi = if n < hi_cap { n } else { hi_cap };
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if mid <= n / mid {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-
-    lo
-}
-
-/// Converts `v` to `u64`, mapping `NaN` and negative values to `0` and saturating values at or
-/// above `2^64` (including `+inf`) to `u64::MAX`.
-#[must_use]
-pub const fn f64_to_u64_clamped(v: f64) -> u64 {
-    if v.is_nan() || v <= 0.0 {
-        0
-    } else if v >= U64_UPPER_EXCLUSIVE {
-        u64::MAX
-    } else {
-        v as u64
-    }
-}
-
-/// Converts `v` to `u128`, mapping `NaN` and negative values to `0` and saturating values at or
-/// above `2^128` (including `+inf`) to `u128::MAX`.
-#[must_use]
-pub const fn f64_to_u128_clamped(v: f64) -> u128 {
-    if v.is_nan() || v <= 0.0 {
-        0
-    } else if v >= U128_UPPER_EXCLUSIVE {
-        u128::MAX
-    } else {
-        v as u128
-    }
-}
-
-/// Converts `v` to `i64`, mapping `NaN` to `0` and saturating out-of-range finite or infinite
-/// values to `i64::MIN` / `i64::MAX`.
-#[must_use]
-pub const fn f64_to_i64_clamped(v: f64) -> i64 {
-    if v.is_nan() {
-        0
-    } else if v >= I64_UPPER_EXCLUSIVE {
-        i64::MAX
-    } else if v <= I64_LOWER_INCLUSIVE {
-        i64::MIN
-    } else {
-        v as i64
-    }
-}
-
-/// Converts `n` to `u64`, saturating at `u64::MAX` on targets where `usize` is wider.
-#[must_use]
-pub const fn sat_u64(n: usize) -> u64 {
-    let wide = n as u128;
-    if wide > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        wide as u64
-    }
-}
-
-/// Computes `floor(num * 1_000 / den)` for `usize` counts; see [`ratio_per_mille_u64`] for the
-/// zero-denominator and saturation behavior.
-#[must_use]
-pub const fn ratio_per_mille(num: usize, den: usize) -> u32 {
-    ratio_per_mille_u64(sat_u64(num), sat_u64(den))
-}
-
-/// Computes `floor(num * 1_000 / den)`, returning `0` when `den == 0`.
-///
-/// The product is formed in `u128`, so it never overflows. The ratio is not clamped to `1_000`:
-/// `num > den` yields a value above `1_000`, saturating at `u32::MAX`.
-#[must_use]
-pub const fn ratio_per_mille_u64(num: u64, den: u64) -> u32 {
-    if den == 0 {
-        return 0;
-    }
-    let ratio = (num as u128) * 1_000 / (den as u128);
-    if ratio > u32::MAX as u128 {
-        u32::MAX
-    } else {
-        ratio as u32
-    }
-}
-
-/// Adds `term` to the compensated sum `(sum, comp)` by one Neumaier step.
-///
-/// The rounding error of `sum + term` accumulates in `comp`; the compensated total is
-/// `sum + comp`. The operation order is fixed, so equal inputs give bit-identical results.
+/// Widens `u16` to `usize` losslessly.
 #[inline]
-pub fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
-    let next = *sum + term;
-    let delta = if sum.abs() >= term.abs() {
-        (*sum - next) + term
+#[must_use]
+pub fn u16_to_usize(value: u16) -> usize {
+    usize::from(value)
+}
+
+/// Widens `u32` to `u64` losslessly in `const` contexts.
+#[inline]
+#[must_use]
+pub const fn u32_to_u64(value: u32) -> u64 {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+/// Returns the larger of `a` and `b` under [`f64::total_cmp`], propagating `NaN` if either input is `NaN`.
+#[inline]
+#[must_use]
+pub fn f64_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a.total_cmp(&b).is_ge() {
+        a
     } else {
-        (term - next) + *sum
-    };
-    *comp += delta;
-    *sum = next;
+        b
+    }
 }
 
-/// Locks `mutex`, recovering the guarded value if a panicking holder poisoned it.
-///
-/// Use only where the guarded value stays valid after a panic mid-update.
-pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Computes the 64-bit FNV-1a hash of `bytes`.
+/// Returns the smaller of `a` and `b` under [`f64::total_cmp`], propagating `NaN` if either input is `NaN`.
+#[inline]
 #[must_use]
-pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
-    fnv1a_64_update(FNV1A_64_OFFSET_BASIS, bytes)
+pub fn f64_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a.total_cmp(&b).is_le() {
+        a
+    } else {
+        b
+    }
 }
 
-/// Updates an in-progress 64-bit FNV-1a hash `state` with `bytes`.
+/// Narrows an exact `i128` model coefficient or bound to `i64`, rejecting `i64::MIN`
+/// so exact negation and magnitude extraction never overflow.
+#[inline]
 #[must_use]
-pub const fn fnv1a_64_update(mut state: u64, mut bytes: &[u8]) -> u64 {
-    while let Some((&byte, rest)) = bytes.split_first() {
-        state ^= byte as u64;
-        state = state.wrapping_mul(FNV1A_64_PRIME);
-        bytes = rest;
+pub fn narrow_model_i64(value: i128) -> Option<i64> {
+    match i64::try_from(value) {
+        Ok(narrowed) if narrowed != i64::MIN => Some(narrowed),
+        Ok(_) | Err(_) => None,
+    }
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Deterministic 64-bit FNV-1a hasher for reproducible cross-platform fingerprinting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FnvHasher(u64);
+
+impl FnvHasher {
+    /// Creates a new hasher initialized with the 64-bit FNV-1a offset basis.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(FNV_OFFSET_BASIS)
     }
 
-    state
+    /// Mixes a single byte into the hash state.
+    #[inline]
+    pub const fn write_u8(&mut self, value: u8) {
+        self.0 ^= u64::from_le_bytes([value, 0, 0, 0, 0, 0, 0, 0]);
+        self.0 = self.0.wrapping_mul(FNV_PRIME);
+    }
+
+    /// Mixes a `u32` into the hash state in little-endian byte order.
+    #[inline]
+    pub const fn write_u32(&mut self, value: u32) {
+        let [b0, b1, b2, b3] = value.to_le_bytes();
+        self.write_u8(b0);
+        self.write_u8(b1);
+        self.write_u8(b2);
+        self.write_u8(b3);
+    }
+
+    /// Mixes a `u64` into the hash state in little-endian byte order.
+    #[inline]
+    pub const fn write_u64(&mut self, value: u64) {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
+        self.write_u8(b0);
+        self.write_u8(b1);
+        self.write_u8(b2);
+        self.write_u8(b3);
+        self.write_u8(b4);
+        self.write_u8(b5);
+        self.write_u8(b6);
+        self.write_u8(b7);
+    }
+
+    /// Mixes an `i64` into the hash state in little-endian byte order.
+    #[inline]
+    pub const fn write_i64(&mut self, value: i64) {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_le_bytes();
+        self.write_u8(b0);
+        self.write_u8(b1);
+        self.write_u8(b2);
+        self.write_u8(b3);
+        self.write_u8(b4);
+        self.write_u8(b5);
+        self.write_u8(b6);
+        self.write_u8(b7);
+    }
+
+    /// Mixes a slice of bytes into the hash state.
+    #[inline]
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u8(byte);
+        }
+    }
+
+    /// Returns the current 64-bit hash digest.
+    #[inline]
+    #[must_use]
+    pub const fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
-struct WatchdogWorker {
-    state: Arc<(Mutex<bool>, Condvar)>,
-    handle: JoinHandle<()>,
+impl Default for FnvHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// Cooperative cancellation forwarder combining an optional wall-clock timeout with zero or more
-/// external [`clock::CancelToken`]s.
-///
-/// When `time_limit` is `None` and at most one external token is provided, no OS thread is
-/// spawned. Otherwise a named background thread waits on a [`Condvar`] and joins cleanly on drop.
-pub struct TimeoutWatchdog {
-    token: clock::CancelToken,
-    worker: Option<WatchdogWorker>,
+/// Returns the largest finite absolute value in `values` (`0.0` when empty or when all
+/// entries are zero or non-finite).
+#[must_use]
+pub fn max_finite_abs(values: &[f64]) -> f64 {
+    let mut peak = crate::units::Peak::ZERO;
+    for &value in values {
+        if value.is_finite() {
+            peak.raise(value.abs());
+        }
+    }
+    peak.get()
 }
 
-impl TimeoutWatchdog {
-    /// Starts a watchdog forwarding `time_limit` and all `external` tokens into
-    /// [`TimeoutWatchdog::token`].
+/// Compares two `f64` slices for exact equality under [`f64::total_cmp`].
+#[must_use]
+pub fn total_eq_slice(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.total_cmp(y).is_eq())
+}
+
+/// Normalizes `-0.0` to `+0.0`, leaving all other floating-point values unchanged.
+#[must_use]
+pub fn canonical_zero(v: f64) -> f64 {
+    if v.total_cmp(&-0.0).is_eq() { 0.0 } else { v }
+}
+
+impl<K: Key> IndexVec<K, f64> {
+    /// Returns the inner product with `other`, or `None` if lengths disagree.
+    #[must_use]
+    pub fn dot(&self, other: &IndexVec<K, f64>) -> Option<f64> {
+        let lhs = self.as_slice();
+        let rhs = other.as_slice();
+        if lhs.len() != rhs.len() {
+            return None;
+        }
+        Some(lhs.iter().zip(rhs).map(|(a, b)| a * b).sum())
+    }
+
+    /// Adds `alpha * other` to `self`.
     ///
-    /// Propagates [`io::Error`] if OS thread creation fails.
-    pub fn spawn(
-        time_limit: Option<Duration>,
-        external: &[clock::CancelToken],
-    ) -> io::Result<TimeoutWatchdog> {
-        if time_limit.is_none() {
-            let token = match external.first() {
-                Some(first) if external.len() == 1 => first.clone(),
-                None => clock::CancelToken::new(),
-                Some(_) => {
-                    return TimeoutWatchdog::spawn_thread(None, external.to_vec());
-                }
-            };
-            return Ok(TimeoutWatchdog {
-                token,
-                worker: None,
+    /// # Errors
+    ///
+    /// Returns [`DimensionError`] if lengths disagree.
+    pub fn axpy(&mut self, alpha: f64, other: &IndexVec<K, f64>) -> Result<(), DimensionError> {
+        let rhs = other.as_slice();
+        let lhs = self.as_mut_slice();
+        if lhs.len() != rhs.len() {
+            return Err(DimensionError {
+                expected: lhs.len(),
+                actual: rhs.len(),
             });
         }
-
-        if time_limit == Some(Duration::ZERO)
-            || external.iter().any(clock::CancelToken::is_cancelled)
-        {
-            let token = clock::CancelToken::new();
-            token.cancel();
-            return Ok(TimeoutWatchdog {
-                token,
-                worker: None,
-            });
+        for (slot, delta) in lhs.iter_mut().zip(rhs) {
+            *slot += alpha * delta;
         }
-
-        TimeoutWatchdog::spawn_thread(time_limit, external.to_vec())
+        Ok(())
     }
 
-    /// Returns the combined [`clock::CancelToken`] observed by downstream operations.
+    /// Returns the largest absolute entry (`0.0` when empty, `NaN` if any entry is `NaN`).
     #[must_use]
-    pub fn token(&self) -> &clock::CancelToken {
-        &self.token
-    }
-
-    /// Returns `true` if a background OS thread is backing this watchdog.
-    #[must_use]
-    pub fn has_thread(&self) -> bool {
-        self.worker.is_some()
-    }
-
-    fn spawn_thread(
-        time_limit: Option<Duration>,
-        external: Vec<clock::CancelToken>,
-    ) -> io::Result<TimeoutWatchdog> {
-        let token = clock::CancelToken::new();
-        let target = token.clone();
-        let state = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_state = Arc::clone(&state);
-        let deadline = time_limit.and_then(|limit| Instant::now().checked_add(limit));
-
-        let handle = thread::Builder::new()
-            .name(String::from("milp-watchdog"))
-            .spawn(move || {
-                let (lock, cvar) = &*worker_state;
-                let mut stopped = lock_unpoisoned(lock);
-                while !*stopped {
-                    if external.iter().any(clock::CancelToken::is_cancelled) {
-                        target.cancel();
-                        break;
-                    }
-                    let wait = match deadline {
-                        Some(end) => {
-                            let now = Instant::now();
-                            if now >= end {
-                                target.cancel();
-                                break;
-                            }
-                            let remaining = end.saturating_duration_since(now);
-                            if external.is_empty() {
-                                remaining
-                            } else {
-                                remaining.min(WATCHDOG_POLL_INTERVAL)
-                            }
-                        }
-                        None => WATCHDOG_POLL_INTERVAL,
-                    };
-                    let (next, _) = match cvar.wait_timeout(stopped, wait) {
-                        Ok(result) => result,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    stopped = next;
-                }
-            })?;
-
-        Ok(TimeoutWatchdog {
-            token,
-            worker: Some(WatchdogWorker { state, handle }),
-        })
+    pub fn norm_inf(&self) -> f64 {
+        let mut peak = crate::units::Peak::ZERO;
+        for &value in self.as_slice() {
+            peak.raise_abs(value);
+        }
+        peak.get()
     }
 }
 
-impl Drop for TimeoutWatchdog {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            let (lock, cvar) = &*worker.state;
-            let mut stopped = lock_unpoisoned(lock);
-            *stopped = true;
-            cvar.notify_all();
-            drop(stopped);
-            if worker.handle.join().is_err() {
-                tracing::error!("timeout watchdog thread panicked");
-            }
-        }
+impl DeterministicRng {
+    /// Returns a uniformly distributed finite float in `[0.0, 1.0)`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "canonical uniform [0.0, 1.0) IEEE-754 mantissa construction"
+    )]
+    pub fn next_f64(&mut self) -> f64 {
+        let top_53 = self.next_u64() >> 11;
+        f64::from_bits(0x3FF0_0000_0000_0000 | top_53) - 1.0
     }
 }

@@ -1,35 +1,17 @@
 # Changelog
 
-Changes that users of the `milp` library or the `milp` command-line tool will notice. The format
-follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
-[Semantic Versioning](https://semver.org/) as Cargo applies it before 1.0.
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
 ### Added
 
-- **Modeling:** `model::Model` with integer, binary, and real variables, operator syntax, the
-  `constraint!` macro (including `<=>` biconditional and `<-` reverse indicator arrows), native
-  indicator and cardinality constraints, and multiple objectives in priority order. Coefficients can
-  be `i64`, `exact::Rational`, or `exact::Decimal`.
-- **Ergonomics:** `milp::prelude` for common modeling types and a unified `#[non_exhaustive]`
-  `milp::Error` converting from every public error type (including `exact::ScalingError`).
-- **Exact solving:** Every reported solution, bound, infeasibility proof, and unbounded ray is
-  verified in exact arithmetic and returned as a typed `outcome::Outcome`.
-- **Deterministic runs:** The same model and options give the same search and result on any machine,
-  unless a wall-clock limit is set.
-- **Parallel search:** Solve inline, on dedicated threads, or on a `ThreadPool` you own.
-- **Multi-objective solves:** Earlier levels are held exactly or within a relative or absolute
-  tolerance. If a level hits a limit, `UnsettledPolicy` decides whether lower levels continue.
-- **Options:** Search emphasis, limits on work, time, and memory, a seed, cancellation, and
-  overrides for each level.
-- **Incremental LP:** `lp::LpModel` and `lp::LpSolver` re-solve from the previous basis and return
-  exact duals, Farkas proofs, and rays. `lp::LpExpr` now matches `model::LinearExpr` operator
-  ergonomics (note: `le`/`ge`/`eq` now accept `IntoLpRhs` instead of `IntoCoeff`).
-- **Callbacks:** `LazyCallback` adds constraints during the search, and `Observer` reports progress.
-- **Independent checking:** The `check` module verifies any outcome against the original model.
-- **MPS files:** The `mps` feature loads, solves, and checks `.mps` and `.mps.gz` files without
-  losing decimal precision.
-- **Proof certificates:** The `vipr` feature writes and verifies VIPR 1.0 proofs.
-- **Command-line tool:** `milp solve`, `milp check`, and `milp verify`, with `.sol` and `.json`
-  solution files and `--json` output.
+- `milp-exact`: zero-default-dependency `Wide` (384-bit), `Vast`, `Value`, `Dyadic`, `Integer`, `Mersenne61`, `Fraction`, and `bigint`-gated `Rational`, `PositiveRational`, `Decimal`, and exact sparse linear solver (`SquareSystem`, Markowitz + Dixon *p*-adic lifting).
+- `milp-core`: typed `IndexVec`/`BitSet`, `DeterministicRng`, dimensional `Work`/`WorkMark`/`Ops`/`BudgetCap`/`StopCap` clock stack (Stateright-verified), `domain`/`units` (including `Peak`), `sparse` CSC/CSR/scattered buffers, exact scaling (`scale_problem`), `space` (`HoldValidity`, Stateright-verified), and unified VIPR 1.0 proof IR & checker.
+- `milp-format`: exact streaming MPS, `.sol`, and VIPR 1.0 codecs with gzip decompression size guards.
+- `milp-lp`: exact-certified LP engine with presolve/postsolve, dual simplex, primal simplex, sifting, homogeneous self-dual barrier + crossover, incremental warm-start `Session`, and `Method::Auto` dispatch.
+- Tooling: 11 custom Dylint structural lints with UI tests, strict `clippy.toml`/`deny.toml`/nightly `rustfmt`, `fuzz/` targets for MPS and VIPR, Nix devShell, and CI/stress/pages workflows.
+- Documentation: `ARCHITECTURE.md`, `CONTRIBUTING.md`, `AGENTS.md`, and `README.md`.

@@ -1,395 +1,594 @@
-//! Backward replay of presolve reductions over exact numerators or a floating-point iterate.
+//! Exact reversible postsolve stack replaying [`RecoveryOp`] records over [`CertScalar`]
+//! (`Value` first, widening to `Rational` under `feature = "bigint"`), typed by orientation so
+//! invalid primal/dualized operations cannot compile.
 
-use std::num::NonZeroU64;
+mod replay;
 
-use num_traits::{One as _, Signed as _, Zero as _};
+use milp_core::coord::{LpCol, LpRow};
+use milp_core::domain::{Coeff, NonZeroCoeff, Sign};
+use milp_core::index::{BitSet, IndexVec, Key, TableKind};
+#[cfg(feature = "bigint")]
+use milp_exact::Rational;
+use milp_exact::value::Value;
 
-use milp_exact::{integer, number, rational};
-use milp_simplex::session::snapshot as simplex_snapshot;
-use milp_simplex::{model as simplex_model, presolve as simplex_presolve, solve as simplex_solve};
+use super::basis_map::BasisMap;
+use super::dualize::{DualizedModel, PrimalDualPair};
+use super::ops::RecoveryOp;
+use super::{Orientation, RawFarkas, RawRay, RawSolution};
+use crate::cert::{CertScalar, CertValue, Verifier as value};
+use crate::error::{CertError, Error};
 
-use crate::verify;
+/// Postsolved exact `(base_point, sparse_ray)` pair.
+pub(crate) type UnboundedPair<S> = (IndexVec<LpCol, S>, Vec<(LpCol, S)>);
 
-/// Column recovery recorded by one [`simplex_presolve::Reduction`], with unit coefficients folded
-/// into the scaled form.
-enum Step<'a> {
-    Fixed {
-        col: usize,
-        value: i64,
-    },
-    /// `coeff * col + terms = rhs`.
-    Substituted {
-        col: usize,
-        coeff: i64,
-        rhs: i64,
-        terms: &'a [(simplex_model::column::Id, simplex_model::term::Coefficient)],
-    },
-    Split(Split),
-    /// Row-only reduction that recovers no column.
-    Row,
+/// Primal-oriented postsolve stack mapping a reduced LP back to the original primal model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrimalPostsolve {
+    map: BasisMap,
+    ops: Vec<RecoveryOp>,
 }
 
-/// Merged column `partner + scale * col` to split back within both boxes.
-#[derive(Clone, Copy)]
-struct Split {
-    col: usize,
-    partner: usize,
-    scale: NonZeroU64,
-    col_bounds: simplex_model::column::Bounds,
-    partner_bounds: simplex_model::column::Bounds,
-}
+impl PrimalPostsolve {
+    /// Creates a primal postsolve stack from `map` and recorded LIFO `ops`.
+    #[must_use]
+    pub(crate) const fn new(map: BasisMap, ops: Vec<RecoveryOp>) -> Self {
+        Self { map, ops }
+    }
 
-fn slot(col: simplex_model::column::Id) -> usize {
-    col.get() as usize
-}
+    /// Original-to-reduced basis mapping.
+    #[must_use]
+    pub(crate) const fn basis_map(&self) -> &BasisMap {
+        &self.map
+    }
 
-/// Decodes `reduction`, or `None` for a kind this replay does not know.
-fn decode(reduction: &simplex_presolve::Reduction) -> Option<Step<'_>> {
-    Some(match reduction {
-        simplex_presolve::Reduction::FixedVar { col, value }
-        | simplex_presolve::Reduction::ParallelFixed { col, value, .. } => Step::Fixed {
-            col: slot(*col),
-            value: *value,
-        },
-        simplex_presolve::Reduction::SubstitutedCol {
-            col,
-            coeff,
-            rhs,
-            terms,
-            ..
-        } => Step::Substituted {
-            col: slot(*col),
-            coeff: coeff.as_i64(),
-            rhs: *rhs,
-            terms,
-        },
-        simplex_presolve::Reduction::SubstitutedScaledCol {
-            col,
-            coeff,
-            rhs,
-            terms,
-            ..
-        } => Step::Substituted {
-            col: slot(*col),
-            coeff: *coeff,
-            rhs: *rhs,
-            terms,
-        },
-        simplex_presolve::Reduction::ParallelMerged {
-            col,
-            partner,
-            partner_bounds,
-            col_bounds,
-        } => Step::Split(Split {
-            col: slot(*col),
-            partner: slot(*partner),
-            scale: NonZeroU64::MIN,
-            col_bounds: *col_bounds,
-            partner_bounds: *partner_bounds,
-        }),
-        simplex_presolve::Reduction::ParallelScaledMerged {
-            col,
-            partner,
-            partner_bounds,
-            col_bounds,
-            scale,
-        } => Step::Split(Split {
-            col: slot(*col),
-            partner: slot(*partner),
-            scale: *scale,
-            col_bounds: *col_bounds,
-            partner_bounds: *partner_bounds,
-        }),
-        simplex_presolve::Reduction::ParallelRowMerged { .. } => Step::Row,
-        _ => return None,
-    })
-}
+    pub(super) fn orig_row_count(&self) -> usize {
+        self.map.orig_row_count()
+    }
 
-/// Uncrushes reduced-model primals through `stack` in reverse order using caller-supplied
-/// value and status lookups (steering-only; never touches exact certificates).
-fn uncrush_primals(
-    stack: &simplex_presolve::PostsolveStack,
-    default_status: simplex_snapshot::Status,
-    value_of: impl Fn(simplex_model::column::Id) -> Option<f64>,
-    status_of: impl Fn(simplex_model::column::Id) -> Option<simplex_snapshot::Status>,
-) -> Option<Vec<f64>> {
-    let (mut primals, mut statuses): (Vec<f64>, Vec<simplex_snapshot::Status>) = stack
-        .col_map()
-        .iter()
-        .map(|mapped| {
-            (
-                mapped.and_then(&value_of).unwrap_or(0.0),
-                mapped.and_then(&status_of).unwrap_or(default_status),
-            )
+    pub(super) fn orig_var_count(&self) -> usize {
+        self.map.orig_var_count()
+    }
+
+    pub(super) fn ops(&self) -> &[RecoveryOp] {
+        &self.ops
+    }
+
+    /// Postsolves exact [`CertValue`] primal and minimization-oriented dual vectors.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`] or [`Error::ExactOverflow`].
+    pub(crate) fn postsolve_cert_primal_dual(
+        &self,
+        red_primal: &IndexVec<LpCol, CertValue>,
+        red_dual: &IndexVec<LpRow, CertValue>,
+    ) -> Result<PrimalDualPair<CertValue>, Error> {
+        value::escalate(
+            || {
+                Ok(
+                    match (value::narrow_vec(red_primal)?, value::narrow_vec(red_dual)?) {
+                        (Some(p), Some(d)) => {
+                            Some(self.postsolve_primal_dual(&p, &d).and_then(|(op, od)| {
+                                Ok((Self::map_cert_vec(&op)?, Self::map_cert_vec(&od)?))
+                            }))
+                        }
+                        _ => None,
+                    },
+                )
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let (op, od) = self.postsolve_primal_dual(
+                    &value::lift_vec(red_primal)?,
+                    &value::lift_vec(red_dual)?,
+                )?;
+                Ok((Self::map_cert_vec(&op)?, Self::map_cert_vec(&od)?))
+            },
+        )
+    }
+
+    /// Postsolves a sparse [`CertValue`] Farkas dual ray.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
+    pub(crate) fn postsolve_cert_farkas(
+        &self,
+        red_ray: &[(LpRow, CertValue)],
+    ) -> Result<Vec<(LpRow, CertValue)>, Error> {
+        value::escalate(
+            || {
+                Ok(value::narrow_pairs(red_ray).map(|ray| {
+                    self.postsolve_farkas(&ray).map(|out| {
+                        out.into_iter()
+                            .map(|(r, v)| (r, v.to_cert_value()))
+                            .collect()
+                    })
+                }))
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let out = self.postsolve_farkas(&value::lift_pairs(red_ray))?;
+                Ok(out
+                    .into_iter()
+                    .map(|(r, v)| (r, v.to_cert_value()))
+                    .collect())
+            },
+        )
+    }
+
+    /// Postsolves an unbounded [`CertValue`] ray `(base_point, ray)`.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
+    pub(crate) fn postsolve_cert_unbounded_ray(
+        &self,
+        red_base: &IndexVec<LpCol, CertValue>,
+        red_ray: &[(LpCol, CertValue)],
+    ) -> Result<UnboundedPair<CertValue>, Error> {
+        value::escalate(
+            || {
+                Ok(
+                    match (value::narrow_vec(red_base)?, value::narrow_pairs(red_ray)) {
+                        (Some(b), Some(r)) => {
+                            Some(self.postsolve_unbounded_ray(&b, &r).and_then(|(ob, oray)| {
+                                Ok((
+                                    Self::map_cert_vec(&ob)?,
+                                    oray.into_iter()
+                                        .map(|(c, v)| (c, v.to_cert_value()))
+                                        .collect(),
+                                ))
+                            }))
+                        }
+                        _ => None,
+                    },
+                )
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let (ob, oray) = self.postsolve_unbounded_ray(
+                    &value::lift_vec(red_base)?,
+                    &value::lift_pairs(red_ray),
+                )?;
+                Ok((
+                    Self::map_cert_vec(&ob)?,
+                    oray.into_iter()
+                        .map(|(c, v)| (c, v.to_cert_value()))
+                        .collect(),
+                ))
+            },
+        )
+    }
+
+    /// Postsolves a sparse [`CertValue`] dual-Farkas (improving recession) ray without requiring a
+    /// feasible base point.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
+    pub(crate) fn postsolve_cert_dual_farkas(
+        &self,
+        red_ray: &[(LpCol, CertValue)],
+    ) -> Result<Vec<(LpCol, CertValue)>, Error> {
+        value::escalate(
+            || {
+                Ok(value::narrow_pairs(red_ray).map(|ray| {
+                    self.postsolve_dual_farkas(&ray).map(|out| {
+                        out.into_iter()
+                            .map(|(c, v)| (c, v.to_cert_value()))
+                            .collect()
+                    })
+                }))
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let out = self.postsolve_dual_farkas(&value::lift_pairs(red_ray))?;
+                Ok(out
+                    .into_iter()
+                    .map(|(c, v)| (c, v.to_cert_value()))
+                    .collect())
+            },
+        )
+    }
+
+    /// Postsolves exact primal and minimization-oriented dual vectors generically over `S`.
+    pub(crate) fn postsolve_primal_dual<S: CertScalar>(
+        &self,
+        red_primal: &IndexVec<LpCol, S>,
+        red_dual: &IndexVec<LpRow, S>,
+    ) -> Result<PrimalDualPair<S>, Error> {
+        if red_primal.len() != self.map.red_var_count()
+            || red_dual.len() != self.map.red_row_count()
+        {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut primal = IndexVec::try_constant(self.orig_var_count(), S::zero())?;
+        let mut dual = IndexVec::try_constant(self.orig_row_count(), S::zero())?;
+        for (red_c, val) in red_primal.iter() {
+            let orig_c = self.map.orig_col(red_c).ok_or(Error::DimensionMismatch)?;
+            *primal.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val.clone();
+        }
+        for (red_r, val) in red_dual.iter() {
+            let orig_r = self.map.orig_row(red_r).ok_or(Error::DimensionMismatch)?;
+            *dual.get_mut(orig_r).ok_or(Error::DimensionMismatch)? = val.clone();
+        }
+        for op in self.ops.iter().rev() {
+            Self::apply_primal_dual_op(op, &mut primal, &mut dual)?;
+        }
+        Ok((primal, dual))
+    }
+
+    /// Postsolves a sparse Farkas dual ray generically over `S`.
+    pub(crate) fn postsolve_farkas<S: CertScalar>(
+        &self,
+        red_ray: &[(LpRow, S)],
+    ) -> Result<Vec<(LpRow, S)>, Error> {
+        let row_u32 = TableKind::Rows.check_u32(self.orig_row_count())?;
+        let mut seen = BitSet::new(row_u32);
+        let mut dual = IndexVec::try_constant(self.orig_row_count(), S::zero())?;
+        for (red_r, val) in red_ray {
+            let orig_r = self.map.orig_row(*red_r).ok_or(Error::DimensionMismatch)?;
+            if !seen.insert(orig_r) {
+                return Err(Error::InvalidCertificate(CertError::DuplicateRow));
+            }
+            *dual.get_mut(orig_r).ok_or(Error::DimensionMismatch)? = val.clone();
+        }
+        self.apply_farkas_ops(&mut dual)?;
+        Ok(dual
+            .iter()
+            .filter_map(|(r, v)| (!v.is_zero()).then_some((r, v.clone())))
+            .collect())
+    }
+
+    /// Postsolves an unbounded ray `(base_point, ray)` generically over `S`.
+    pub(crate) fn postsolve_unbounded_ray<S: CertScalar>(
+        &self,
+        red_base: &IndexVec<LpCol, S>,
+        red_ray: &[(LpCol, S)],
+    ) -> Result<UnboundedPair<S>, Error> {
+        if red_base.len() != self.map.red_var_count() {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut base = IndexVec::try_constant(self.orig_var_count(), S::zero())?;
+        for (red_c, val) in red_base.iter() {
+            let orig_c = self.map.orig_col(red_c).ok_or(Error::DimensionMismatch)?;
+            *base.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val.clone();
+        }
+        let mut ray = self.scatter_col_ray(red_ray)?;
+        self.apply_unbounded_ops(&mut base, &mut ray)?;
+        Ok((
+            base,
+            ray.iter()
+                .filter_map(|(c, v)| (!v.is_zero()).then_some((c, v.clone())))
+                .collect(),
+        ))
+    }
+
+    /// Postsolves a sparse improving recession ray generically over `S` without a base point.
+    pub(crate) fn postsolve_dual_farkas<S: CertScalar>(
+        &self,
+        red_ray: &[(LpCol, S)],
+    ) -> Result<Vec<(LpCol, S)>, Error> {
+        let mut ray = self.scatter_col_ray(red_ray)?;
+        self.apply_ray_ops(&mut ray)?;
+        Ok(ray
+            .iter()
+            .filter_map(|(c, v)| (!v.is_zero()).then_some((c, v.clone())))
+            .collect())
+    }
+
+    fn scatter_col_ray<S: CertScalar>(
+        &self,
+        red_ray: &[(LpCol, S)],
+    ) -> Result<IndexVec<LpCol, S>, Error> {
+        let var_u32 = TableKind::Columns.check_u32(self.orig_var_count())?;
+        let mut seen = BitSet::new(var_u32);
+        let mut ray = IndexVec::try_constant(self.orig_var_count(), S::zero())?;
+        for (red_c, val) in red_ray {
+            let orig_c = self.map.orig_col(*red_c).ok_or(Error::DimensionMismatch)?;
+            if !seen.insert(orig_c) {
+                return Err(Error::InvalidCertificate(CertError::DuplicateCol));
+            }
+            *ray.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val.clone();
+        }
+        Ok(ray)
+    }
+
+    /// Fast floating-point primal postsolve (available only on primal postsolve stacks).
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`] on wrong vector length or [`Error::NumericalFailure`]
+    /// if any recovered entry is non-finite.
+    pub(crate) fn postsolve_f64_primal(
+        &self,
+        red_primal: &IndexVec<LpCol, f64>,
+    ) -> Result<IndexVec<LpCol, f64>, Error> {
+        if red_primal.len() != self.map.red_var_count() {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut primal = IndexVec::try_constant(self.orig_var_count(), 0.0_f64)?;
+        for (red_c, &val) in red_primal.iter() {
+            let orig_c = self.map.orig_col(red_c).ok_or(Error::DimensionMismatch)?;
+            *primal.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val;
+        }
+        Self::apply_f64_primal_all(&self.ops, &mut primal)?;
+        Ok(primal)
+    }
+
+    pub(super) fn map_cert_vec<K: Key, S: CertScalar>(
+        src: &IndexVec<K, S>,
+    ) -> Result<IndexVec<K, CertValue>, Error> {
+        let mut out = IndexVec::with_capacity(src.len());
+        for (_, v) in src.iter() {
+            let _ = out.push(v.to_cert_value())?;
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn postsolve_terminal_solution(&self) -> Result<RawSolution, Error> {
+        value::escalate(
+            || Ok(Some(self.terminal_solution_with::<Value>())),
+            #[cfg(feature = "bigint")]
+            || self.terminal_solution_with::<Rational>(),
+        )
+    }
+
+    fn terminal_solution_with<S: CertScalar>(&self) -> Result<RawSolution, Error> {
+        let (p, d) = self.postsolve_primal_dual::<S>(&IndexVec::new(), &IndexVec::new())?;
+        Ok(RawSolution {
+            primal: Self::map_cert_vec(&p)?,
+            dual: Self::map_cert_vec(&d)?,
         })
-        .unzip();
-
-    for reduction in stack.steps().iter().rev() {
-        match decode(reduction)? {
-            Step::Fixed { col, value } => *primals.get_mut(col)? = value as f64,
-            Step::Substituted {
-                col,
-                coeff,
-                rhs,
-                terms,
-            } => {
-                if coeff == 0 {
-                    return None;
-                }
-                let mut acc = rhs as f64;
-                for &(other, a) in terms {
-                    acc -= primals.get(slot(other))? * (a.get() as f64);
-                }
-                *primals.get_mut(col)? = acc / (coeff as f64);
-                *statuses.get_mut(col)? = simplex_snapshot::Status::Basic;
-            }
-            Step::Split(split) => split_steering(split, &mut primals, &mut statuses)?,
-            Step::Row => {}
-        }
     }
 
-    Some(primals)
-}
-
-/// Original-order steering primals recovered from a reduced-model iterate.
-pub(super) fn uncrush_iterate(
-    stack: &simplex_presolve::PostsolveStack,
-    iterate: &simplex_solve::solution::Iterate<'_>,
-) -> Option<Vec<f64>> {
-    uncrush_primals(
-        stack,
-        simplex_snapshot::Status::Lower,
-        |col| iterate.value(col),
-        |col| iterate.status(col),
-    )
-}
-
-/// Original-order steering primals recovered from a reduced-model interior iterate.
-///
-/// Seeds mapped and unmapped columns as [`simplex_snapshot::Status::Basic`] so
-/// [`split_steering`] takes its feasible interior branch even when a merged column is later
-/// fixed. Returns `None` when `x` is empty, mismatched in length, or contains/produces any
-/// non-finite value.
-pub(super) fn uncrush_interior_primal(
-    stack: &simplex_presolve::PostsolveStack,
-    x: &[f64],
-) -> Option<Vec<f64>> {
-    let expected_red = stack.col_map().iter().flatten().count();
-    if x.is_empty()
-        || x.len() != expected_red
-        || !x.iter().all(|v| v.is_finite())
-        || stack
-            .col_map()
-            .iter()
-            .flatten()
-            .any(|&col| slot(col) >= x.len())
-    {
-        return None;
-    }
-    let primals = uncrush_primals(
-        stack,
-        simplex_snapshot::Status::Basic,
-        |col| x.get(slot(col)).copied(),
-        |_| Some(simplex_snapshot::Status::Basic),
-    )?;
-    primals.iter().all(|v| v.is_finite()).then_some(primals)
-}
-
-fn split_steering(
-    split: Split,
-    primals: &mut [f64],
-    statuses: &mut [simplex_snapshot::Status],
-) -> Option<()> {
-    let (part_lo, part_hi) = (
-        split.partner_bounds.lower() as f64,
-        split.partner_bounds.upper() as f64,
-    );
-    let (col_lo, col_hi) = (
-        split.col_bounds.lower() as f64,
-        split.col_bounds.upper() as f64,
-    );
-    let scale = split.scale.get() as f64;
-    let status = *statuses.get(split.partner)?;
-    let (x_partner, x_col) = match status {
-        simplex_snapshot::Status::Lower => {
-            *statuses.get_mut(split.col)? = status;
-            (part_lo, col_lo)
-        }
-        simplex_snapshot::Status::Upper => {
-            *statuses.get_mut(split.col)? = status;
-            (part_hi, col_hi)
-        }
-        simplex_snapshot::Status::Basic => {
-            let sum = *primals.get(split.partner)?;
-            let cand = sum - scale * col_lo;
-            if cand <= part_hi + 1e-9 {
-                *statuses.get_mut(split.col)? = simplex_snapshot::Status::Lower;
-                (cand.max(part_lo), col_lo)
-            } else {
-                *statuses.get_mut(split.partner)? = simplex_snapshot::Status::Upper;
-                *statuses.get_mut(split.col)? = simplex_snapshot::Status::Basic;
-                (part_hi, (sum - part_hi) / scale)
-            }
-        }
-    };
-    *primals.get_mut(split.partner)? = x_partner;
-    *primals.get_mut(split.col)? = x_col;
-    Some(())
-}
-
-pub(super) fn abs_rem_u64(val: &num_bigint::BigInt, divisor: NonZeroU64) -> u64 {
-    let divisor = divisor.get();
-    if divisor == 1 {
-        return 0;
-    }
-    let d = u128::from(divisor);
-    let mut rem = 0_u128;
-    for limb in val.magnitude().iter_u64_digits().rev() {
-        rem = ((rem << 64) | u128::from(limb)) % d;
-    }
-    u64::try_from(rem).unwrap_or(0)
-}
-
-pub(super) fn reduce_quotient(
-    num: num_bigint::BigInt,
-    den: NonZeroU64,
-) -> (num_bigint::BigInt, u64) {
-    let den_u64 = den.get();
-    let g = integer::gcd_u64(abs_rem_u64(&num, den), den_u64);
-    let num_red = if g > 1 { num / g } else { num };
-    (num_red, den_u64 / g)
-}
-
-/// Exact point `nums / den`, with the factor `growth` its denominator gained during replay.
-struct ExactPoint {
-    nums: Vec<num_bigint::BigInt>,
-    den: num_bigint::BigInt,
-    growth: num_bigint::BigInt,
-}
-
-impl ExactPoint {
-    fn scaled(&self, value: i64) -> num_bigint::BigInt {
-        if value == 0 {
-            num_bigint::BigInt::zero()
-        } else {
-            num_bigint::BigInt::from(value) * &self.den
-        }
+    pub(crate) fn postsolve_terminal_farkas(
+        &self,
+        orig_ray: &[(LpRow, NonZeroCoeff)],
+    ) -> Result<RawFarkas, Error> {
+        value::escalate(
+            || Ok(Some(self.terminal_farkas_with::<Value>(orig_ray))),
+            #[cfg(feature = "bigint")]
+            || self.terminal_farkas_with::<Rational>(orig_ray),
+        )
     }
 
-    /// Sets `col` to `num / (den * divisor)`, growing the shared denominator as needed.
-    fn set_quotient(
-        &mut self,
-        col: usize,
-        num: num_bigint::BigInt,
-        divisor: NonZeroU64,
-    ) -> Option<()> {
-        let (num, factor) = reduce_quotient(num, divisor);
-        if factor > 1 {
-            for other in &mut self.nums {
-                if !other.is_zero() {
-                    *other *= factor;
-                }
-            }
-            self.den *= factor;
-            self.growth *= factor;
+    fn terminal_farkas_with<S: CertScalar>(
+        &self,
+        orig_ray: &[(LpRow, NonZeroCoeff)],
+    ) -> Result<RawFarkas, Error> {
+        let mut dual = IndexVec::try_constant(self.orig_row_count(), S::zero())?;
+        for &(r, v) in orig_ray {
+            *dual.get_mut(r).ok_or(Error::DimensionMismatch)? = S::from_i64(v.get());
         }
-        *self.nums.get_mut(col)? = num;
-        Some(())
+        self.apply_farkas_ops(&mut dual)?;
+        Ok(RawFarkas {
+            dual_ray: dual
+                .iter()
+                .filter(|(_, v)| !v.is_zero())
+                .map(|(r, v)| (r, v.to_cert_value()))
+                .collect(),
+        })
     }
 
-    fn undo(&mut self, reduction: &simplex_presolve::Reduction) -> Option<()> {
-        match decode(reduction)? {
-            Step::Fixed { col, value } => *self.nums.get_mut(col)? = self.scaled(value),
-            Step::Substituted {
-                col,
-                coeff,
-                rhs,
-                terms,
-            } => {
-                let mut acc = self.scaled(rhs);
-                for &(other, a) in terms {
-                    let x_other = self.nums.get(slot(other))?;
-                    if !x_other.is_zero() {
-                        acc -= x_other * a.get();
-                    }
-                }
-                if coeff < 0 {
-                    acc = -acc;
-                }
-                self.set_quotient(col, acc, NonZeroU64::new(coeff.unsigned_abs())?)?;
-            }
-            Step::Split(split) => {
-                let sum = self.nums.get(split.partner)?.clone();
-                let col_lo = self.scaled(split.col_bounds.lower()) * split.scale.get();
-                let part_hi = self.scaled(split.partner_bounds.upper());
-                let x_partner = (&sum - col_lo).min(part_hi);
-                let rest = sum - &x_partner;
-                *self.nums.get_mut(split.partner)? = x_partner;
-                self.set_quotient(split.col, rest, split.scale)?;
-            }
-            Step::Row => {}
+    pub(crate) fn postsolve_terminal_unbounded(
+        &self,
+        orig_base: &IndexVec<LpCol, Coeff>,
+        col: LpCol,
+        dir: Sign,
+    ) -> Result<RawRay, Error> {
+        value::escalate(
+            || {
+                Ok(Some(
+                    self.terminal_unbounded_with::<Value>(orig_base, col, dir),
+                ))
+            },
+            #[cfg(feature = "bigint")]
+            || self.terminal_unbounded_with::<Rational>(orig_base, col, dir),
+        )
+    }
+
+    fn terminal_unbounded_with<S: CertScalar>(
+        &self,
+        orig_base: &IndexVec<LpCol, Coeff>,
+        col: LpCol,
+        dir: Sign,
+    ) -> Result<RawRay, Error> {
+        let mut base = IndexVec::with_capacity(orig_base.len());
+        for (_, &v) in orig_base.iter() {
+            let _ = base.push(S::from_i64(v.get()))?;
         }
-        Some(())
+        let mut ray = IndexVec::try_constant(self.orig_var_count(), S::zero())?;
+        *ray.get_mut(col).ok_or(Error::DimensionMismatch)? = S::from_i64(dir.as_i64());
+        self.apply_unbounded_ops(&mut base, &mut ray)?;
+        Ok(RawRay {
+            base_point: Self::map_cert_vec(&base)?,
+            ray: ray
+                .iter()
+                .filter(|(_, v)| !v.is_zero())
+                .map(|(c, v)| (c, v.to_cert_value()))
+                .collect(),
+        })
     }
 }
 
-/// Uncrushes reduced integer numerators through `stack` and verifies every original bound, row,
-/// and objective identity in exact `i128`/`BigInt` arithmetic.
-#[must_use]
-pub(super) fn postsolve_and_verify(
-    input: &super::PresolveInput<'_>,
-    stack: &simplex_presolve::PostsolveStack,
-    red_primal_nums: &[num_bigint::BigInt],
-    red_obj_num: &num_bigint::BigInt,
-    common_den: &num_bigint::BigInt,
-) -> Option<(number::Rational, Vec<number::Rational>)> {
-    let expected_red = stack.col_map().iter().flatten().count();
-    if !common_den.is_positive() || red_primal_nums.len() != expected_red {
-        return None;
+/// Dualized postsolve stack wrapping an inner dual-space [`PrimalPostsolve`] and the outermost
+/// [`DualizedModel`] uncrush transform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DualizedPostsolve {
+    inner: PrimalPostsolve,
+    dualized: DualizedModel,
+}
+
+impl DualizedPostsolve {
+    /// Creates a dualized postsolve stack from an inner dual-space stack and its dual model.
+    #[must_use]
+    pub(crate) const fn new(inner: PrimalPostsolve, dualized: DualizedModel) -> Self {
+        Self { inner, dualized }
     }
 
-    let mut point = ExactPoint {
-        nums: stack
-            .col_map()
-            .iter()
-            .map(|mapped| match mapped {
-                Some(col) => red_primal_nums.get(slot(*col)).cloned(),
-                None => Some(num_bigint::BigInt::zero()),
-            })
-            .collect::<Option<_>>()?,
-        den: common_den.clone(),
-        growth: num_bigint::BigInt::one(),
-    };
-    for reduction in stack.steps().iter().rev() {
-        point.undo(reduction)?;
-    }
-    let ExactPoint { nums, den, growth } = point;
-
-    if !verify::primal::verify_orig_primals(input.prime_bounds, input.rows, &nums, &den) {
-        return None;
+    /// Outermost dualization transform attached to this postsolve stack.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn dualized(&self) -> &DualizedModel {
+        &self.dualized
     }
 
-    let mut orig_obj_num = num_bigint::BigInt::zero();
-    for &(c_idx, cost) in &input.objective.terms {
-        let val = nums.get(c_idx)?;
-        if cost != 0 && !val.is_zero() {
-            orig_obj_num += val * cost;
+    /// Basis mapping in reduced-dual space.
+    #[must_use]
+    pub(crate) const fn basis_map(&self) -> &BasisMap {
+        self.inner.basis_map()
+    }
+
+    /// Postsolves exact [`CertValue`] primal/dual vectors through dual presolve and uncrushes back
+    /// to the original primal model.
+    pub(crate) fn postsolve_cert_primal_dual(
+        &self,
+        red_primal: &IndexVec<LpCol, CertValue>,
+        red_dual: &IndexVec<LpRow, CertValue>,
+    ) -> Result<PrimalDualPair<CertValue>, Error> {
+        let (dual_p, dual_d) = self
+            .inner
+            .postsolve_cert_primal_dual(red_primal, red_dual)?;
+        DualizedModel::uncrush_primal_dual_with(
+            self.dualized.orig_var_count(),
+            self.dualized.orig_row_count(),
+            &dual_p,
+            &dual_d,
+            |z| z.checked_neg().ok_or(Error::ExactOverflow),
+        )
+    }
+
+    /// Postsolves a reduced dual unboundedness proof and uncrushes it into a sparse Farkas dual
+    /// ray for the original primal model.
+    pub(crate) fn postsolve_cert_unbounded_to_farkas(
+        &self,
+        red_base: &IndexVec<LpCol, CertValue>,
+        red_ray: &[(LpCol, CertValue)],
+    ) -> Result<Vec<(LpRow, CertValue)>, Error> {
+        value::escalate(
+            || {
+                Ok(
+                    match (value::narrow_vec(red_base)?, value::narrow_pairs(red_ray)) {
+                        (Some(b), Some(r)) => {
+                            Some(self.uncrush_unbounded_to_farkas(&b, &r).map(|out| {
+                                out.into_iter()
+                                    .map(|(row, v)| (row, v.to_cert_value()))
+                                    .collect()
+                            }))
+                        }
+                        _ => None,
+                    },
+                )
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let out = self.uncrush_unbounded_to_farkas(
+                    &value::lift_vec(red_base)?,
+                    &value::lift_pairs(red_ray),
+                )?;
+                Ok(out
+                    .into_iter()
+                    .map(|(row, v)| (row, v.to_cert_value()))
+                    .collect())
+            },
+        )
+    }
+
+    pub(crate) fn uncrush_unbounded_to_farkas<S: CertScalar>(
+        &self,
+        red_base: &IndexVec<LpCol, S>,
+        red_ray: &[(LpCol, S)],
+    ) -> Result<Vec<(LpRow, S)>, Error> {
+        let (_dual_base, dual_ray) = self.inner.postsolve_unbounded_ray(red_base, red_ray)?;
+        self.dualized.uncrush_farkas(&dual_ray)
+    }
+}
+
+/// Complete typed postsolve bundle mapping a reduced LP solution or ray back to the original
+/// model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Postsolve {
+    /// Primal-oriented presolve undo stack.
+    Primal(PrimalPostsolve),
+    /// Dual-oriented presolve undo stack with outermost dualization uncrush.
+    Dualized(Box<DualizedPostsolve>),
+}
+
+impl Postsolve {
+    /// Orientation derived directly from the active postsolve variant.
+    #[must_use]
+    pub(crate) const fn orientation(&self) -> Orientation {
+        match self {
+            Self::Primal(_) => Orientation::Primal,
+            Self::Dualized(_) => Orientation::Dualized,
         }
     }
-    let expected = red_obj_num * growth * num_bigint::BigInt::from(stack.objective_gcd())
-        + num_bigint::BigInt::from(stack.objective_offset()) * &den;
-    if orig_obj_num != expected {
-        return None;
+
+    /// Original-to-reduced basis mapping (in dual space when dualized).
+    #[must_use]
+    pub(crate) const fn basis_map(&self) -> &BasisMap {
+        match self {
+            Self::Primal(p) => p.basis_map(),
+            Self::Dualized(d) => d.basis_map(),
+        }
     }
 
-    let mut fixed_gcd = rational::FixedDenomGcd::new(den.magnitude());
-    let mut to_rational =
-        |num| number::Rational::from_bigint_parts_with_fixed_denom(num, false, &mut fixed_gcd).ok();
-    let scaled_obj = to_rational(orig_obj_num)?;
-    let scaled_primals = nums
-        .into_iter()
-        .map(to_rational)
-        .collect::<Option<Vec<_>>>()?;
+    /// Postsolves exact [`CertValue`] primal and minimization-oriented dual vectors.
+    pub(crate) fn postsolve_cert_primal_dual(
+        &self,
+        red_primal: &IndexVec<LpCol, CertValue>,
+        red_dual: &IndexVec<LpRow, CertValue>,
+    ) -> Result<PrimalDualPair<CertValue>, Error> {
+        match self {
+            Self::Primal(p) => p.postsolve_cert_primal_dual(red_primal, red_dual),
+            Self::Dualized(d) => d.postsolve_cert_primal_dual(red_primal, red_dual),
+        }
+    }
 
-    Some((scaled_obj, scaled_primals))
+    /// Postsolves a sparse [`CertValue`] Farkas dual ray for primal stacks, returning `Ok(None)`
+    /// for dualized stacks.
+    pub(crate) fn postsolve_cert_farkas(
+        &self,
+        red_ray: &[(LpRow, CertValue)],
+    ) -> Result<Option<Vec<(LpRow, CertValue)>>, Error> {
+        match self {
+            Self::Primal(p) => p.postsolve_cert_farkas(red_ray).map(Some),
+            Self::Dualized(_) => Ok(None),
+        }
+    }
+
+    /// Postsolves an unbounded [`CertValue`] ray for primal stacks, returning `Ok(None)` for
+    /// dualized stacks.
+    pub(crate) fn postsolve_cert_unbounded_ray(
+        &self,
+        red_base: &IndexVec<LpCol, CertValue>,
+        red_ray: &[(LpCol, CertValue)],
+    ) -> Result<Option<UnboundedPair<CertValue>>, Error> {
+        match self {
+            Self::Primal(p) => p.postsolve_cert_unbounded_ray(red_base, red_ray).map(Some),
+            Self::Dualized(_) => Ok(None),
+        }
+    }
+
+    /// Postsolves a sparse [`CertValue`] dual-Farkas ray for primal stacks, returning `Ok(None)`
+    /// for dualized stacks so callers fall back cleanly to an unpresolved solve.
+    pub(crate) fn postsolve_cert_dual_farkas(
+        &self,
+        red_ray: &[(LpCol, CertValue)],
+    ) -> Result<Option<Vec<(LpCol, CertValue)>>, Error> {
+        match self {
+            Self::Primal(p) => p.postsolve_cert_dual_farkas(red_ray).map(Some),
+            Self::Dualized(_) => Ok(None),
+        }
+    }
+
+    /// Postsolves a reduced dual unboundedness proof into a primal Farkas ray for dualized stacks,
+    /// returning `Ok(None)` for primal stacks.
+    pub(crate) fn postsolve_cert_unbounded_to_farkas(
+        &self,
+        red_base: &IndexVec<LpCol, CertValue>,
+        red_ray: &[(LpCol, CertValue)],
+    ) -> Result<Option<Vec<(LpRow, CertValue)>>, Error> {
+        match self {
+            Self::Primal(_) => Ok(None),
+            Self::Dualized(d) => d
+                .postsolve_cert_unbounded_to_farkas(red_base, red_ray)
+                .map(Some),
+        }
+    }
 }

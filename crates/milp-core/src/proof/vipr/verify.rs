@@ -1,368 +1,354 @@
-//! Derivation, unsplit, and root claim entailment verification helpers for [`super::ProofDag`].
+//! Replay of a certificate.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::marker::PhantomData;
 
-use milp_exact::number;
+use milp_exact::Rational;
 
-use crate::problem::{self, column, objective};
+use super::{
+    Certificate, Derivation, Fact, FactId, Goal, Objective, ProofStep, Statement, Unverified,
+    Verified,
+};
+use crate::coord::OrigCol;
+use crate::domain::{BoundSide, ObjSense, RelSense};
+use crate::index::{IndexVec, Key};
+use crate::proof::Error;
 
-pub(super) fn verify_derivation(
-    problem: &problem::Problem,
-    steps: &[super::ProofStep],
-    open_assumptions: &[BTreeSet<super::ProofStepId>],
-    step: &super::ProofStep,
-    deriv: &super::Derivation,
-) -> Result<BTreeSet<super::ProofStepId>, super::ViprError> {
-    if deriv.multipliers().is_empty() {
-        return Err(super::ViprError::DerivationMismatch { step: step.id() });
+impl Objective {
+    /// States that the objective is at most `rhs`.
+    pub(super) fn at_most(&self, rhs: Rational) -> Statement {
+        Statement::new(self.terms.iter().cloned(), RelSense::Le, rhs)
     }
 
-    let mut combined_terms: BTreeMap<column::Id, number::Rational> = BTreeMap::new();
-    let mut combined_rhs = number::Rational::zero();
-    let mut active_sense: Option<super::ProofSense> = None;
-    let mut assumptions = BTreeSet::new();
-
-    for (parent_id, mult) in deriv.multipliers() {
-        if *parent_id >= step.id() {
-            return Err(super::ViprError::UnknownStep(*parent_id));
-        }
-        let Some(parent) = steps.get(parent_id.slot()) else {
-            return Err(super::ViprError::UnknownStep(*parent_id));
+    /// States that the objective is at least as good as `value`.
+    fn no_worse_than(&self, value: Rational) -> Statement {
+        let sense = match self.sense {
+            ObjSense::Minimize => RelSense::Le,
+            ObjSense::Maximize => RelSense::Ge,
         };
-        let Some(parent_open) = open_assumptions.get(parent_id.slot()) else {
-            return Err(super::ViprError::UnknownStep(*parent_id));
-        };
-        if mult.is_zero() {
-            return Err(super::ViprError::InvalidMultiplierSign {
-                step: step.id(),
-                parent: *parent_id,
-            });
-        }
-
-        let effective_sense = match parent.constraint().sense() {
-            super::ProofSense::Equal => super::ProofSense::Equal,
-            super::ProofSense::GreaterEqual if mult.is_positive() => {
-                super::ProofSense::GreaterEqual
-            }
-            super::ProofSense::GreaterEqual => super::ProofSense::LessEqual,
-            super::ProofSense::LessEqual if mult.is_positive() => super::ProofSense::LessEqual,
-            super::ProofSense::LessEqual => super::ProofSense::GreaterEqual,
-        };
-        active_sense = Some(match (active_sense, effective_sense) {
-            (None, s) => s,
-            (Some(super::ProofSense::Equal), s) | (Some(s), super::ProofSense::Equal) => s,
-            (Some(a), b) if a == b => a,
-            (Some(_), _) => {
-                return Err(super::ViprError::InvalidMultiplierSign {
-                    step: step.id(),
-                    parent: *parent_id,
-                });
-            }
-        });
-
-        for (col, coeff) in parent.constraint().terms() {
-            let entry = combined_terms
-                .entry(*col)
-                .or_insert_with(number::Rational::zero);
-            *entry += mult * coeff;
-        }
-        combined_rhs += mult * parent.constraint().rhs();
-        assumptions.extend(parent_open.iter().copied());
+        Statement::new(self.terms.iter().cloned(), sense, value)
     }
 
-    combined_terms.retain(|_, coeff| !coeff.is_zero());
-    let final_sense = active_sense.unwrap_or(super::ProofSense::Equal);
+    /// States that the objective is no better than `value`.
+    fn no_better_than(&self, value: Rational) -> Statement {
+        let sense = match self.sense {
+            ObjSense::Minimize => RelSense::Ge,
+            ObjSense::Maximize => RelSense::Le,
+        };
+        Statement::new(self.terms.iter().cloned(), sense, value)
+    }
+}
 
-    if deriv.round() {
-        for (&col_id, coeff) in &combined_terms {
-            let Some(col) = problem.columns().get(col_id) else {
-                return Err(super::ViprError::NonIntegralRounding { step: step.id() });
-            };
-            if col.integrality() != column::Integrality::Integer || !coeff.is_integer() {
-                return Err(super::ViprError::NonIntegralRounding { step: step.id() });
-            }
+impl Certificate<Unverified> {
+    /// Verifies that the goal follows from the axioms, promoting this draft to
+    /// [`Certificate<Verified>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the first solution or step at fault, or says why the goal is not
+    /// proved.
+    pub fn verify(self) -> Result<Certificate<Verified>, Error> {
+        self.check_columns()?;
+        let best = self.check_solutions()?;
+        let cutoff = best
+            .as_ref()
+            .map(|value| self.objective.no_worse_than(value.clone()));
+        let mut replay = Replay {
+            certificate: &self,
+            facts: IndexVec::with_capacity(self.axioms.len() + self.steps.len()),
+        };
+        for (_, axiom) in self.numbered_axioms()? {
+            replay
+                .facts
+                .push(Known {
+                    statement: &axiom.statement,
+                    assumptions: BTreeSet::new(),
+                    is_assumption: false,
+                })
+                .map_err(|_| Error::CapacityExceeded)?;
         }
-        combined_rhs = match final_sense {
-            super::ProofSense::GreaterEqual => number::Rational::from_big(
-                num_rational::BigRational::from_integer(combined_rhs.ceil_bigint()),
-            ),
-            super::ProofSense::LessEqual => number::Rational::from_big(
-                num_rational::BigRational::from_integer(combined_rhs.floor_bigint()),
-            ),
-            super::ProofSense::Equal => {
-                if !combined_rhs.is_integer() {
-                    return Err(super::ViprError::NonIntegralRounding { step: step.id() });
+        for derivation in &self.steps {
+            replay.advance(derivation, cutoff.as_ref())?;
+        }
+        self.check_goal(&replay, best.as_ref())?;
+        drop(replay);
+        Ok(Certificate {
+            vars: self.vars,
+            objective: self.objective,
+            axioms: self.axioms,
+            goal: self.goal,
+            solutions: self.solutions,
+            steps: self.steps,
+            state: PhantomData,
+        })
+    }
+}
+
+impl<State> Certificate<State> {
+    /// Numbers the axioms, after checking that every fact has an index.
+    pub(super) fn numbered_axioms(&self) -> Result<impl Iterator<Item = (FactId, &Fact)>, Error> {
+        let fact_count = self.axioms.len().saturating_add(self.steps.len());
+        u32::try_from(fact_count).map_err(|_| Error::CapacityExceeded)?;
+        Ok((0_u32..).map(FactId::from_index).zip(&self.axioms))
+    }
+
+    /// Checks that every column mentioned anywhere is declared.
+    fn check_columns(&self) -> Result<(), Error> {
+        let steps = self.steps.iter().map(|derivation| &derivation.fact);
+        let facts = self.axioms.iter().chain(steps);
+        let mut cols = facts
+            .flat_map(|fact| fact.statement.terms())
+            .chain(&self.objective.terms)
+            .map(|(col, _)| *col)
+            .chain(
+                self.solutions
+                    .iter()
+                    .flat_map(|solution| solution.values.keys().copied()),
+            );
+        match cols.find(|&col| self.vars.get(col).is_none()) {
+            Some(col) => Err(Error::UnknownCol { col }),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks every solution and returns the best objective value among them.
+    fn check_solutions(&self) -> Result<Option<Rational>, Error> {
+        let mut best: Option<Rational> = None;
+        for (index, solution) in self.solutions.iter().enumerate() {
+            for (&col, value) in &solution.values {
+                if !value.is_integer() && self.is_integral(col) {
+                    return Err(Error::FractionalSolution { index, col });
                 }
-                combined_rhs
             }
-        };
-    }
-
-    let step_constraint = step.constraint();
-    let terms_match = step_constraint.terms().len() == combined_terms.len()
-        && step_constraint
-            .terms()
-            .iter()
-            .zip(combined_terms.iter())
-            .all(|((sc, sv), (ec, ev))| sc == ec && sv == ev);
-    if step_constraint.sense() != final_sense
-        || *step_constraint.rhs() != combined_rhs
-        || !terms_match
-    {
-        return Err(super::ViprError::DerivationMismatch { step: step.id() });
-    }
-
-    Ok(assumptions)
-}
-
-pub(super) fn verify_unsplit(
-    problem: &problem::Problem,
-    steps: &[super::ProofStep],
-    open_assumptions: &[BTreeSet<super::ProofStepId>],
-    step: &super::ProofStep,
-    unsplit: &super::UnsplitRule,
-) -> Result<BTreeSet<super::ProofStepId>, super::ViprError> {
-    for dep in [
-        unsplit.left,
-        unsplit.left_assumption,
-        unsplit.right,
-        unsplit.right_assumption,
-    ] {
-        if dep >= step.id() || steps.get(dep.slot()).is_none() {
-            return Err(super::ViprError::UnknownStep(dep));
-        }
-    }
-
-    let Some(left_step) = steps.get(unsplit.left.slot()) else {
-        return Err(super::ViprError::UnknownStep(unsplit.left));
-    };
-    let Some(right_step) = steps.get(unsplit.right.slot()) else {
-        return Err(super::ViprError::UnknownStep(unsplit.right));
-    };
-    let Some(left_assump) = steps.get(unsplit.left_assumption.slot()) else {
-        return Err(super::ViprError::UnknownStep(unsplit.left_assumption));
-    };
-    let Some(right_assump) = steps.get(unsplit.right_assumption.slot()) else {
-        return Err(super::ViprError::UnknownStep(unsplit.right_assumption));
-    };
-
-    if !matches!(
-        left_assump.kind(),
-        super::ProofStepKind::Assumption(super::AssumptionKind::Branch)
-    ) || !matches!(
-        right_assump.kind(),
-        super::ProofStepKind::Assumption(super::AssumptionKind::Branch)
-    ) {
-        return Err(super::ViprError::InvalidSplit { step: step.id() });
-    }
-
-    if !are_complementary_integer_splits(
-        problem,
-        left_assump.constraint(),
-        right_assump.constraint(),
-    ) {
-        return Err(super::ViprError::InvalidSplit { step: step.id() });
-    }
-
-    if left_step.constraint() != step.constraint() || right_step.constraint() != step.constraint() {
-        return Err(super::ViprError::InvalidSplit { step: step.id() });
-    }
-
-    let mut remaining = BTreeSet::new();
-    if let Some(left_open) = open_assumptions.get(unsplit.left.slot()) {
-        for &id in left_open {
-            if id != unsplit.left_assumption {
-                remaining.insert(id);
+            for (fact, axiom) in self.numbered_axioms()? {
+                let statement = &axiom.statement;
+                if !statement.admits(&solution.dot(statement.terms())) {
+                    return Err(Error::InfeasibleSolution { index, fact });
+                }
             }
-        }
-    }
-    if let Some(right_open) = open_assumptions.get(unsplit.right.slot()) {
-        for &id in right_open {
-            if id != unsplit.right_assumption {
-                remaining.insert(id);
-            }
-        }
-    }
-
-    Ok(remaining)
-}
-
-fn are_complementary_integer_splits(
-    problem: &problem::Problem,
-    first: &super::ProofConstraint,
-    second: &super::ProofConstraint,
-) -> bool {
-    if first.terms() != second.terms() || first.terms().is_empty() {
-        return false;
-    }
-    for &(col_id, ref coeff) in first.terms() {
-        let Some(col) = problem.columns().get(col_id) else {
-            return false;
-        };
-        if col.integrality() != column::Integrality::Integer || !coeff.is_integer() {
-            return false;
-        }
-    }
-    let (le, ge) = match (first.sense(), second.sense()) {
-        (super::ProofSense::LessEqual, super::ProofSense::GreaterEqual) => (first, second),
-        (super::ProofSense::GreaterEqual, super::ProofSense::LessEqual) => (second, first),
-        _ => return false,
-    };
-
-    le.rhs().is_integer()
-        && ge.rhs().is_integer()
-        && le.rhs() + number::Rational::one() == *ge.rhs()
-}
-
-pub(super) fn verify_cutoff_assumption(
-    problem: &problem::Problem,
-    level: objective::LevelId,
-    constraint: &super::ProofConstraint,
-    expected_cutoff: &number::Rational,
-    step: super::ProofStepId,
-) -> Result<(), super::ViprError> {
-    let invalid = || super::ViprError::InvalidCutoff { step, level };
-    let lvl = problem.objectives().level(level).ok_or_else(invalid)?;
-    let obj = problem
-        .objectives()
-        .objective(lvl.objective())
-        .ok_or_else(invalid)?;
-    if constraint.sense() != super::ProofSense::LessEqual {
-        return Err(invalid());
-    }
-    if !matches_canonical_objective_terms(obj, constraint) {
-        return Err(invalid());
-    }
-    let cutoff_linear = expected_cutoff - number::Rational::from(lvl.offset());
-    if *constraint.rhs() < cutoff_linear {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-pub(super) fn check_claim_under_cutoff(
-    claim: &super::ProofClaim,
-    cutoff_level: objective::LevelId,
-    expected_cutoff: &number::Rational,
-) -> Result<(), super::ViprError> {
-    match claim {
-        super::ProofClaim::Infeasible { .. } => Ok(()),
-        super::ProofClaim::DualBound { level, bound, .. } => {
-            if *level == cutoff_level && bound <= expected_cutoff {
-                Ok(())
-            } else {
-                Err(super::ViprError::ClaimNotEntailed)
-            }
-        }
-        super::ProofClaim::Optimality {
-            level, objective, ..
-        } => {
-            let rat_obj = number::Rational::new(objective.numerator(), objective.denominator())
-                .map_err(|_| super::ViprError::ClaimNotEntailed)?;
-            if *level == cutoff_level && &rat_obj <= expected_cutoff {
-                Ok(())
-            } else {
-                Err(super::ViprError::ClaimNotEntailed)
-            }
-        }
-    }
-}
-
-pub(super) fn verify_claim_entailment(
-    problem: &problem::Problem,
-    root: &super::ProofConstraint,
-    claim: &super::ProofClaim,
-) -> Result<(), super::ViprError> {
-    match claim {
-        super::ProofClaim::Infeasible { .. } => {
-            if root.is_contradiction() {
-                Ok(())
-            } else {
-                Err(super::ViprError::ClaimNotEntailed)
-            }
-        }
-        super::ProofClaim::DualBound { level, bound, .. } => {
-            entails_level_lower_bound(problem, root, *level, bound)
-        }
-        super::ProofClaim::Optimality {
-            level, objective, ..
-        } => {
-            let rat_obj =
-                match number::Rational::new(objective.numerator(), objective.denominator()) {
-                    Ok(rat) => rat,
-                    Err(_) => return Err(super::ViprError::ClaimNotEntailed),
-                };
-            entails_level_lower_bound(problem, root, *level, &rat_obj)
-        }
-    }
-}
-
-fn entails_level_lower_bound(
-    problem: &problem::Problem,
-    root: &super::ProofConstraint,
-    level: objective::LevelId,
-    bound: &number::Rational,
-) -> Result<(), super::ViprError> {
-    if root.is_contradiction() {
-        return Ok(());
-    }
-    let Some(lvl) = problem.objectives().level(level) else {
-        return Err(super::ViprError::ClaimNotEntailed);
-    };
-    let Some(obj) = problem.objectives().objective(lvl.objective()) else {
-        return Err(super::ViprError::ClaimNotEntailed);
-    };
-    if !matches!(
-        root.sense(),
-        super::ProofSense::GreaterEqual | super::ProofSense::Equal
-    ) {
-        return Err(super::ViprError::ClaimNotEntailed);
-    }
-
-    if !matches_canonical_objective_terms(obj, root) {
-        return Err(super::ViprError::ClaimNotEntailed);
-    }
-
-    let min_linear = bound - number::Rational::from(lvl.offset());
-    if *root.rhs() >= min_linear {
-        Ok(())
-    } else {
-        Err(super::ViprError::ClaimNotEntailed)
-    }
-}
-
-fn matches_canonical_objective_terms(
-    obj: &objective::Objective,
-    constraint: &super::ProofConstraint,
-) -> bool {
-    let raw_obj = obj.terms();
-    let is_canonical = raw_obj.iter().all(|&(_, c)| c != 0)
-        && raw_obj
-            .windows(2)
-            .all(|pair| match (pair.first(), pair.get(1)) {
-                (Some(&(a, _)), Some(&(b, _))) => a < b,
-                _ => false,
+            let value = solution.dot(&self.objective.terms);
+            best = Some(match (best, self.objective.sense) {
+                (None, _) => value,
+                (Some(best), ObjSense::Minimize) => best.min(value),
+                (Some(best), ObjSense::Maximize) => best.max(value),
             });
-    if is_canonical {
-        constraint.terms().len() == raw_obj.len()
-            && constraint
-                .terms()
-                .iter()
-                .zip(raw_obj.iter())
-                .all(|((rc, rv), &(oc, ov))| *rc == oc && *rv == number::Rational::from(ov))
-    } else {
-        let mut obj_terms: BTreeMap<column::Id, i128> = BTreeMap::new();
-        for &(id, c) in raw_obj {
-            if c != 0 {
-                *obj_terms.entry(id).or_insert(0) += i128::from(c);
+        }
+        Ok(best)
+    }
+
+    fn check_goal(&self, replay: &Replay<'_, State>, best: Option<&Rational>) -> Result<(), Error> {
+        let interval = match &self.goal {
+            Goal::Infeasible => {
+                let contradiction = Statement::new([], RelSense::Ge, Rational::ONE);
+                return replay.prove(&contradiction);
+            }
+            Goal::Range(interval) => interval,
+        };
+        let dual_side = match self.objective.sense {
+            ObjSense::Minimize => BoundSide::Lower,
+            ObjSense::Maximize => BoundSide::Upper,
+        };
+        if let Some(bound) = interval.side(dual_side).as_finite() {
+            replay.prove(&self.objective.no_better_than(bound.clone()))?;
+        }
+        if let Some(bound) = interval.side(dual_side.other()).as_finite() {
+            let is_attained = best.is_some_and(|best| match self.objective.sense {
+                ObjSense::Minimize => best <= bound,
+                ObjSense::Maximize => best >= bound,
+            });
+            if !is_attained {
+                return Err(Error::UnattainedGoal);
             }
         }
-        obj_terms.retain(|_, c| *c != 0);
-        constraint.terms().len() == obj_terms.len()
-            && constraint
-                .terms()
-                .iter()
-                .zip(obj_terms.iter())
-                .all(|((rc, rv), (oc, &ov))| rc == oc && *rv == number::Rational::from(ov))
+        Ok(())
+    }
+
+    fn is_integral(&self, col: OrigCol) -> bool {
+        self.vars.get(col).is_some_and(|var| var.is_integral)
+    }
+
+    /// Returns `true` if a linear form takes integer values only.
+    fn is_integral_form(&self, terms: &[(OrigCol, Rational)]) -> bool {
+        terms
+            .iter()
+            .all(|(col, coefficient)| coefficient.is_integer() && self.is_integral(*col))
+    }
+}
+
+/// Fact that was already accepted.
+struct Known<'a> {
+    statement: &'a Statement,
+    /// Assumptions that the fact rests on.
+    assumptions: BTreeSet<FactId>,
+    is_assumption: bool,
+}
+
+/// Accepted facts of a certificate.
+struct Replay<'a, State> {
+    certificate: &'a Certificate<State>,
+    facts: IndexVec<FactId, Known<'a>>,
+}
+
+impl<'a, State> Replay<'a, State> {
+    /// Verifies the next step and adds its fact.
+    fn advance(
+        &mut self,
+        derivation: &'a Derivation,
+        cutoff: Option<&Statement>,
+    ) -> Result<(), Error> {
+        let step = u32::try_from(self.facts.len())
+            .map(FactId::new)
+            .map_err(|_| Error::CapacityExceeded)?;
+        let statement = &derivation.fact.statement;
+        let implied = |reason: &Statement| {
+            if reason.dominates(statement) {
+                Ok(())
+            } else {
+                Err(Error::NotImplied { step })
+            }
+        };
+        let assumptions = match &derivation.step {
+            ProofStep::Assumption => BTreeSet::from([step]),
+            ProofStep::Linear(multipliers) => {
+                implied(&self.combine(step, multipliers)?)?;
+                self.assumptions_of(multipliers)
+            }
+            ProofStep::Rounded(multipliers) => {
+                implied(&self.round(step, self.combine(step, multipliers)?)?)?;
+                self.assumptions_of(multipliers)
+            }
+            &ProofStep::Unsplit {
+                first,
+                first_case,
+                second,
+                second_case,
+            } => {
+                let cases = [
+                    self.known(step, first_case)?,
+                    self.known(step, second_case)?,
+                ];
+                let is_split = cases.iter().all(|case| case.is_assumption)
+                    && self.is_exhaustive(cases.map(|case| case.statement));
+                if !is_split {
+                    return Err(Error::InvalidSplit { step });
+                }
+                let mut open = BTreeSet::new();
+                for (fact, case) in [(first, first_case), (second, second_case)] {
+                    let known = self.known(step, fact)?;
+                    implied(known.statement)?;
+                    open.extend(known.assumptions.iter().filter(|&&id| id != case));
+                }
+                open
+            }
+            ProofStep::Solution => {
+                implied(cutoff.ok_or(Error::MissingSolution { step })?)?;
+                BTreeSet::new()
+            }
+        };
+        self.facts
+            .push(Known {
+                statement,
+                assumptions,
+                is_assumption: derivation.step == ProofStep::Assumption,
+            })
+            .map_err(|_| Error::CapacityExceeded)?;
+        Ok(())
+    }
+
+    /// Looks up a fact that `step` refers to; facts that do not precede it are not there yet.
+    fn known(&self, step: FactId, fact: FactId) -> Result<&Known<'a>, Error> {
+        self.facts
+            .get(fact)
+            .ok_or(Error::UnknownFact { step, fact })
+    }
+
+    /// Adds up facts times multipliers.
+    ///
+    /// An equality fits any direction. A zero multiplier contributes `0 = 0`, whatever the fact.
+    fn combine(
+        &self,
+        step: FactId,
+        multipliers: &[(FactId, Rational)],
+    ) -> Result<Statement, Error> {
+        let mut terms = Vec::new();
+        let mut rhs = Rational::ZERO;
+        let mut direction = RelSense::Eq;
+        for (fact, multiplier) in multipliers {
+            let statement = self.known(step, *fact)?.statement;
+            if multiplier.is_zero() {
+                continue;
+            }
+            let sense = if multiplier.is_negative() {
+                statement.sense.flipped()
+            } else {
+                statement.sense
+            };
+            if direction == RelSense::Eq {
+                direction = sense;
+            } else if sense != RelSense::Eq && sense != direction {
+                return Err(Error::MixedSenses { step, fact: *fact });
+            }
+            let scaled = statement.terms.iter();
+            terms.extend(scaled.map(|(col, value)| (*col, multiplier * value)));
+            rhs += multiplier * &statement.rhs;
+        }
+        Ok(Statement::new(terms, direction, rhs))
+    }
+
+    /// Rounds the side of a statement whose left-hand side is always an integer.
+    fn round(&self, step: FactId, statement: Statement) -> Result<Statement, Error> {
+        if !self.certificate.is_integral_form(&statement.terms) {
+            return Err(Error::UnroundableStep { step });
+        }
+        let rhs = match statement.sense {
+            RelSense::Le => Rational::from(statement.rhs.floor()),
+            RelSense::Ge => Rational::from(statement.rhs.ceil()),
+            RelSense::Eq if statement.rhs.is_integer() => statement.rhs,
+            RelSense::Eq => return Err(Error::UnroundableStep { step }),
+        };
+        Ok(Statement { rhs, ..statement })
+    }
+
+    /// Returns `true` if the cases are `a <= b` and `a >= b + 1` for an integer-valued form `a`.
+    fn is_exhaustive(&self, cases: [&Statement; 2]) -> bool {
+        let (below, above) = match cases {
+            [first, second] if first.sense == RelSense::Le => (first, second),
+            [first, second] => (second, first),
+        };
+        (below.sense, above.sense) == (RelSense::Le, RelSense::Ge)
+            && below.terms == above.terms
+            && below.rhs.is_integer()
+            && &below.rhs + Rational::ONE == above.rhs
+            && self.certificate.is_integral_form(&below.terms)
+    }
+
+    fn assumptions_of(&self, multipliers: &[(FactId, Rational)]) -> BTreeSet<FactId> {
+        multipliers
+            .iter()
+            .filter_map(|(fact, _)| self.facts.get(*fact))
+            .flat_map(|known| known.assumptions.iter().copied())
+            .collect()
+    }
+
+    /// Finds a fact without open assumptions that dominates `goal`, latest first.
+    fn prove(&self, goal: &Statement) -> Result<(), Error> {
+        if goal.is_tautology() {
+            return Ok(());
+        }
+        let mut closest = Error::UnprovedGoal;
+        for fact in self.facts.keys().collect::<Vec<_>>().into_iter().rev() {
+            let known = self.facts.get_checked(fact)?;
+            if !known.statement.dominates(goal) {
+                continue;
+            }
+            match known.assumptions.first() {
+                None => return Ok(()),
+                Some(&assumption) if closest == Error::UnprovedGoal => {
+                    closest = Error::OpenAssumption { fact, assumption };
+                }
+                Some(_) => {}
+            }
+        }
+        Err(closest)
     }
 }

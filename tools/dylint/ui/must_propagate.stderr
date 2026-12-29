@@ -1,0 +1,163 @@
+error: `.map_or()` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:92:5
+   |
+LL |     res.map_or(0, |v| v)
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+   = note: `#[deny(swallowed_must_propagate_error)]` on by default
+
+error: `.map_or_else()` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:96:5
+   |
+LL |     res.map_or_else(|_| 0, |v| v)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `_ = ...` swallows a must-propagate error in `std::result::Result<(), err::Fatal>`
+  --> $DIR/must_propagate.rs:100:5
+   |
+LL |     _ = res;
+   |     ^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.ok()` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:104:5
+   |
+LL |     res.ok()
+   |     ^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.unwrap_or()` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:108:5
+   |
+LL |     res.unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.unwrap_or_default()` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:112:5
+   |
+LL |     res.unwrap_or_default()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.unwrap_or_else()` swallows a must-propagate error in `std::result::Result<u32, std::boxed::Box<err::Fatal>>`
+  --> $DIR/must_propagate.rs:116:5
+   |
+LL |     res.unwrap_or_else(|_| 7)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `let _ = ...` swallows a must-propagate error in `std::result::Result<(), err::Fatal>`
+  --> $DIR/must_propagate.rs:120:5
+   |
+LL |     let _ = res;
+   |     ^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `let Ok(...)` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:124:8
+   |
+LL |     if let Ok(val) = res { val } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `let Ok(...)` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:128:16
+   |
+LL |     if flag && let Ok(val) = res { val } else { 0 }
+   |                ^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.ok()` swallows a must-propagate error in `std::result::Result<u32, SearchError>`
+  --> $DIR/must_propagate.rs:132:5
+   |
+LL |     res.ok()
+   |     ^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `let _ = ...` swallows a must-propagate error in `std::result::Result<(), SolveError>`
+  --> $DIR/must_propagate.rs:136:5
+   |
+LL |     let _ = res;
+   |     ^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.ok()` swallows a must-propagate error in `std::result::Result<u32, ChainWithFatal>`
+  --> $DIR/must_propagate.rs:140:5
+   |
+LL |     res.ok()
+   |     ^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.ok()` swallows a must-propagate error in `std::result::Result<u32, WrapperPair>`
+  --> $DIR/must_propagate.rs:144:5
+   |
+LL |     res.ok()
+   |     ^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.ok()` swallows a must-propagate error in `std::result::Result<u32, (Wrapper<OtherError>, Wrapper<err::Fatal>)>`
+  --> $DIR/must_propagate.rs:148:5
+   |
+LL |     res.ok()
+   |     ^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.ok()` swallows a must-propagate error in `std::result::Result<u32, [SearchError; 2]>`
+  --> $DIR/must_propagate.rs:152:5
+   |
+LL |     res.ok()
+   |     ^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.ok()` swallows a must-propagate error in `std::result::Result<u32, &[SearchError]>`
+  --> $DIR/must_propagate.rs:156:5
+   |
+LL |     res.ok()
+   |     ^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `Result::ok()` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:160:5
+   |
+LL |     Result::ok(res)
+   |     ^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `Result::unwrap_or()` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:164:5
+   |
+LL |     Result::unwrap_or(res, 0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: `.ok()` swallows a must-propagate error in `std::result::Result<u32, err::Fatal>`
+  --> $DIR/must_propagate.rs:178:5
+   |
+LL |     res.ok()
+   |     ^^^^^^^^
+   |
+   = help: propagate the error with `?` or handle it explicitly
+
+error: aborting due to 20 previous errors
+

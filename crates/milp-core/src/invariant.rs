@@ -1,81 +1,88 @@
 //! Internal invariant errors and subsystem fault attribution.
+//!
+//! [`Error`] is the single canonical internal-invariant error across the workspace.
+//! It is `Copy`, compact, carries an [`Origin`] subsystem tag and a static diagnostic
+//! message, and emits a structured `tracing::error!` event only when the opt-in
+//! `tracing` feature is enabled.
 
-/// Compact two-word internal invariant fault carrying its static detection site and [`Origin`].
+use std::fmt;
+
+/// Subsystem that detected an internal invariant violation.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("internal invariant broken at {at}")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Origin {
+    /// Exact arithmetic kernel or rational conversion.
+    Exact,
+    /// Shared core IR, index tables, or deterministic clock.
+    Core,
+    /// LP simplex basis, pivot, or pricing engine.
+    Simplex,
+    /// Problem or certificate format parsing and emission.
+    Format,
+    /// Compiled model validation or coordinate mapping.
+    Model,
+    /// Branch-and-bound search, presolve, cuts, or heuristics.
+    Search,
+    /// Proof certificate generation or independent verification.
+    Cert,
+}
+
+impl Origin {
+    /// Returns the stable lowercase label for this subsystem.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Origin::Exact => "exact",
+            Origin::Core => "core",
+            Origin::Simplex => "simplex",
+            Origin::Format => "format",
+            Origin::Model => "model",
+            Origin::Search => "search",
+            Origin::Cert => "cert",
+        }
+    }
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Compact, `Copy` internal invariant error carrying its [`Origin`] and static message.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("internal invariant broken ({origin}): {message}")]
 pub struct Error {
-    at: &'static &'static str,
     origin: Origin,
+    message: &'static str,
 }
 
 impl Error {
-    /// Logs and constructs a search-originated invariant error at static site `at`.
-    pub fn new(at: &'static &'static str) -> Error {
-        tracing::error!(at = *at, "internal invariant broken");
-        Error {
-            at,
-            origin: Origin::Search,
-        }
+    /// Constructs an internal invariant error attributed to `origin`.
+    ///
+    /// When the `tracing` feature is enabled, this emits a `tracing::error!` event
+    /// recording both `origin` and `message`.
+    #[must_use]
+    pub fn new(origin: Origin, message: &'static str) -> Error {
+        #[cfg(feature = "tracing")]
+        tracing::error!(
+            origin = origin.as_str(),
+            message,
+            "internal invariant broken"
+        );
+        Error { origin, message }
     }
 
-    /// Logs and constructs an LP-engine-originated invariant error at static site `at`.
-    pub fn engine(at: &'static &'static str) -> Error {
-        tracing::error!(at = *at, "engine internal invariant broken");
-        Error {
-            at,
-            origin: Origin::Engine,
-        }
-    }
-
-    /// Returns the static site label where the invariant failure was detected.
-    pub fn at(&self) -> &'static str {
-        self.at
-    }
-
-    /// Returns which subsystem originated this fault.
-    pub fn origin(&self) -> Origin {
+    /// Returns the subsystem that originated this fault.
+    #[must_use]
+    pub const fn origin(self) -> Origin {
         self.origin
     }
-}
 
-/// Which subsystem originated an [`Error`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Origin {
-    /// Fault in solver bookkeeping or misuse of an engine API.
-    Search,
-    /// Internal invariant fault inside the exact LP engine.
-    Engine,
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::invariant;
-
-    #[test]
-    fn an_error_is_two_words_and_its_results_no_wider() {
-        #[expect(dead_code, reason = "only its size is read")]
-        enum Beside {
-            Overflow,
-            Invariant(invariant::Error),
-        }
-        let words = 2 * size_of::<usize>();
-
-        assert_eq!(size_of::<invariant::Error>(), words);
-        assert_eq!(size_of::<Result<(), invariant::Error>>(), words);
-        assert_eq!(size_of::<Beside>(), words);
-        assert_eq!(size_of::<Result<(), Beside>>(), words);
-    }
-
-    #[test]
-    fn an_error_reads_back_where_it_broke() {
-        let error = invariant::Error::new(&"test::site");
-        assert_eq!(error.at(), "test::site");
-        assert_eq!(error.origin(), invariant::Origin::Search);
-        assert_eq!(error.to_string(), "internal invariant broken at test::site");
-
-        let engine_err = invariant::Error::engine(&"engine::site");
-        assert_eq!(engine_err.origin(), invariant::Origin::Engine);
+    /// Returns the static diagnostic message describing the broken invariant.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        self.message
     }
 }

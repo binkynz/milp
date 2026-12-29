@@ -1,465 +1,396 @@
-//! Derived level-reach and tree-region validity of cuts, fixings, and proofs.
+//! Where derived claims hold: the hold and split state machine and its sealed guards.
+//!
+//! A cut, fixing, or proof is only as general as the premises behind it. [`HoldValidity`] records
+//! which level holds are in force and which search nodes exist; a [`ValidityGuard`] records the
+//! deepest hold and the deepest node that one claim rests on. A guard can only be obtained from the
+//! state machine:
+//!
+//! 1. [`HoldValidity::mint`] issues the guard of a single [`Premise`] that is in force right now;
+//! 2. [`HoldValidity::join`] intersects the guards of several premises, all of them still valid.
+//!
+//! Its fields are private and no function takes a scope on trust:
+//!
+//! ```compile_fail,E0451
+//! use milp_core::coord::NodeId;
+//! use milp_core::space::validity::ValidityGuard;
+//!
+//! let forged = ValidityGuard { hold: None, node: NodeId::ROOT, is_symmetry_dependent: false };
+//! ```
+//!
+//! # Invariants
+//!
+//! - Holds form a stack ordered by level. Releasing one also releases every later one, so a guard
+//!   that rests on several holds is valid exactly when the latest of them is in force.
+//! - Expiry is permanent: hold and node identifiers are never reused, so once
+//!   [`HoldValidity::is_valid`] turns false for a guard it stays false.
+//! - Joining only narrows. No sequence of joins drops a hold, a node, or a symmetry dependence.
+//! - Tightening a hold keeps its guards, because whatever holds up to a limit also holds up to a
+//!   smaller one.
+//!
+//! The machine is a plain value without I/O. Each instance (including every [`Clone`]) carries a
+//! unique [`MachineId`], and guards issued by one instance are rejected by every other.
 
-use crate::problem::objective;
-use crate::space::node;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Scope over which a derived claim (cut, fixing, or proof) holds: across lexicographic levels
-/// ([`Reach`]) and within a search tree ([`Region`]).
-///
-/// Outside `milp-core`, validities are only obtained from input witnesses (problems, levels, nodes)
-/// and combined through exact joins so a local or cutoff-dependent claim cannot be widened.
+use milp_exact::Rational;
+
+use super::Error;
+use super::hold::{Hold, HoldId};
+use super::node::Ancestry;
+use crate::coord::NodeId;
+
+/// Unique identifier assigned to each [`HoldValidity`] instance (refreshed on [`Clone`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Validity {
-    reach: Reach,
-    region: Region,
-}
+#[repr(transparent)]
+pub struct MachineId(NonZeroU64);
 
-impl Validity {
-    pub(crate) fn new(reach: Reach) -> Validity {
-        Validity {
-            reach,
-            region: Region::Global,
-        }
-    }
-
-    /// Returns validity holding at and below `node` across all levels permitted by other inputs.
-    pub fn below(node: node::NodeId) -> Validity {
-        Validity {
-            reach: Reach::AllLevels,
-            region: Region::Below(node),
-        }
-    }
-
-    /// Returns the lexicographic level reach of this validity.
-    pub fn reach(&self) -> Reach {
-        self.reach
-    }
-
-    /// Returns the search-tree region of this validity.
-    pub fn region(&self) -> Region {
-        self.region
-    }
-
-    /// Computes the intersection of `self` and `other` without tree ancestry, returning `None` if
-    /// their reaches are disjoint or they depend on two distinct nodes.
-    pub fn join(self, other: Validity) -> Option<Validity> {
-        let reach = self.reach.join(other.reach)?;
-        let region = match (self.region, other.region) {
-            (Region::Global, region) | (region, Region::Global) => region,
-            (own, theirs) => (own == theirs).then_some(own)?,
-        };
-
-        Some(Validity { reach, region })
-    }
-
-    /// Computes the intersection of `self` and `other` along `lineage`, keeping the deeper node
-    /// when both are ancestors on `lineage`, or returning `None` if incomparable.
-    pub fn join_along(self, other: Validity, lineage: &node::Lineage) -> Option<Validity> {
-        let reach = self.reach.join(other.reach)?;
-        let region = match (self.region, other.region) {
-            (Region::Global, region) | (region, Region::Global) => region,
-            (Region::Below(own), Region::Below(theirs)) => {
-                match lineage.depth(own)? >= lineage.depth(theirs)? {
-                    true => Region::Below(own),
-                    false => Region::Below(theirs),
-                }
-            }
-        };
-
-        Some(Validity { reach, region })
-    }
-
-    /// Folds [`Validity::join`] over `first` and `rest`.
-    pub fn joined(first: Validity, rest: impl IntoIterator<Item = Validity>) -> Option<Validity> {
-        rest.into_iter().try_fold(first, Validity::join)
-    }
-
-    /// Folds [`Validity::join_along`] over `first` and `rest` along `lineage`.
-    pub fn joined_along(
-        first: Validity,
-        rest: impl IntoIterator<Item = Validity>,
-        lineage: &node::Lineage,
-    ) -> Option<Validity> {
-        rest.into_iter()
-            .try_fold(first, |sum, next| sum.join_along(next, lineage))
-    }
-
-    /// Returns `true` if this validity holds at the node terminating `lineage`.
-    pub fn holds_along(&self, lineage: &node::Lineage) -> bool {
-        match self.region {
-            Region::Global => true,
-            Region::Below(node) => lineage.holds(node),
-        }
-    }
-
-    /// Returns `true` iff `self` holds at every level and node where `other` holds, treating
-    /// distinct [`Region::Below`] nodes as unrelated.
-    pub fn covers(self, other: Validity) -> bool {
-        self.reach.covers(other.reach)
-            && (self.region == Region::Global || self.region == other.region)
+impl MachineId {
+    /// Returns the raw non-zero identifier.
+    #[must_use]
+    pub const fn get(self) -> NonZeroU64 {
+        self.0
     }
 }
 
-/// Sealed scope token carried by cuts and learned clauses: a [`Validity`] plus whether any premise
-/// came from a symmetry-breaking step.
-///
-/// Every operation narrows. The taint only ever turns on, and nothing widens the scope back, so a
-/// claim that depends on a node, a cutoff, or a symmetry step cannot be exported as global.
-///
-/// ```compile_fail,E0451
-/// use milp_core::space::validity;
-///
-/// let validity = validity::ValidityGuard::global().validity();
-/// let forged = validity::ValidityGuard { validity, sym_tainted: false };
-/// ```
-///
-/// Node-local scopes cannot be stripped back to [`Region::Global`]:
-///
-/// ```compile_fail,E0599
-/// use milp_core::space::{node, validity};
-///
-/// let widened = validity::Validity::below(node::NodeId::new(0, 1)).unscoped();
-/// ```
+impl fmt::Display for MachineId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "machine#{}", self.0)
+    }
+}
+
+fn next_machine_id() -> MachineId {
+    static NEXT_MACHINE_ID: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let raw = NEXT_MACHINE_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(id) = NonZeroU64::new(raw) {
+            return MachineId(id);
+        }
+    }
+}
+
+/// Single fact that a claim can rest on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Premise {
+    /// The input model alone.
+    Model,
+    /// A level hold, which implies all holds placed before it.
+    Hold(HoldId),
+    /// The branching decisions on the path from the root to a node.
+    Node(NodeId),
+    /// A symmetry argument, which keeps some optimal solution but not every one.
+    Symmetry,
+}
+
+/// Proof that a claim was derived from premises in force, and the scope in which it holds.
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "canonical guard name required at crate::space::validity"
+)]
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValidityGuard {
-    validity: Validity,
-    sym_tainted: bool,
+    machine: MachineId,
+    hold: Option<HoldId>,
+    node: NodeId,
+    is_symmetry_dependent: bool,
 }
 
 impl ValidityGuard {
-    /// Guard for claims derived from the original model alone.
+    /// Returns the identifier of the machine that issued this guard.
     #[must_use]
-    pub fn global() -> ValidityGuard {
-        ValidityGuard::from_authorized(Validity::new(Reach::AllLevels), false)
+    pub const fn machine(&self) -> MachineId {
+        self.machine
     }
 
-    /// Guards a `validity` obtained from its premises, tainted when any of them was.
+    /// Returns the latest hold the claim rests on.
     #[must_use]
-    pub const fn from_authorized(validity: Validity, sym_tainted: bool) -> ValidityGuard {
-        ValidityGuard {
-            validity,
-            sym_tainted,
+    pub const fn hold(&self) -> Option<HoldId> {
+        self.hold
+    }
+
+    /// Returns the node below which the claim holds; the root stands for the whole tree.
+    #[must_use]
+    pub const fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// Returns `true` if a premise was a symmetry argument.
+    #[must_use]
+    pub const fn is_symmetry_dependent(&self) -> bool {
+        self.is_symmetry_dependent
+    }
+
+    /// Returns `true` if the claim follows from the input model alone.
+    #[must_use]
+    pub fn is_global(&self) -> bool {
+        self.hold.is_none() && self.node == NodeId::ROOT && !self.is_symmetry_dependent
+    }
+}
+
+/// Hold in force together with its identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Placed {
+    id: HoldId,
+    hold: Hold,
+}
+
+/// State machine of level holds, node splits, and withdrawals.
+///
+/// Cloning creates an independent machine with a fresh [`MachineId`] so guards issued by the
+/// source cannot be presented to the clone. Equality and hashing compare logical state only.
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "canonical state machine name required at crate::space::validity"
+)]
+#[derive(Debug)]
+pub struct HoldValidity {
+    id: MachineId,
+    ancestry: Ancestry,
+    holds: Vec<Placed>,
+    /// Number of holds ever placed, which is the next free identifier.
+    next_hold: u32,
+}
+
+impl Clone for HoldValidity {
+    fn clone(&self) -> HoldValidity {
+        HoldValidity {
+            id: next_machine_id(),
+            ancestry: self.ancestry.clone(),
+            holds: self.holds.clone(),
+            next_hold: self.next_hold,
+        }
+    }
+}
+
+impl Default for HoldValidity {
+    fn default() -> HoldValidity {
+        HoldValidity::new()
+    }
+}
+
+impl PartialEq for HoldValidity {
+    fn eq(&self, other: &HoldValidity) -> bool {
+        self.ancestry == other.ancestry
+            && self.holds == other.holds
+            && self.next_hold == other.next_hold
+    }
+}
+
+impl Eq for HoldValidity {}
+
+impl Hash for HoldValidity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.ancestry.hash(state);
+        self.holds.hash(state);
+        self.next_hold.hash(state);
+    }
+}
+
+impl HoldValidity {
+    /// Starts with an unsplit root, no holds, and a unique [`MachineId`].
+    #[must_use]
+    pub fn new() -> HoldValidity {
+        HoldValidity {
+            id: next_machine_id(),
+            ancestry: Ancestry::new(),
+            holds: Vec::new(),
+            next_hold: 0,
         }
     }
 
-    /// Returns the guarded scope.
+    /// Returns this machine's unique identifier.
     #[must_use]
-    pub const fn validity(&self) -> Validity {
-        self.validity
+    pub const fn id(&self) -> MachineId {
+        self.id
     }
 
-    /// Returns `true` when a premise came from a symmetry-breaking step.
+    /// Returns the search tree.
     #[must_use]
-    pub const fn is_sym_tainted(&self) -> bool {
-        self.sym_tainted
+    pub const fn ancestry(&self) -> &Ancestry {
+        &self.ancestry
     }
 
-    /// Intersects both scopes (along `lineage` when given) and keeps either taint, or returns
-    /// `None` when the scopes share no level or node.
-    #[must_use]
-    pub fn join(
-        self,
-        other: ValidityGuard,
-        lineage: Option<&node::Lineage>,
-    ) -> Option<ValidityGuard> {
-        let validity = match lineage {
-            Some(lineage) => self.validity.join_along(other.validity, lineage)?,
-            None => self.validity.join(other.validity)?,
+    /// Iterates over the holds in force from the first placed to the last.
+    pub fn holds(&self) -> impl Iterator<Item = (HoldId, &Hold)> + '_ {
+        self.holds.iter().map(|placed| (placed.id, &placed.hold))
+    }
+
+    /// Places a hold on a level after all levels already held.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::LevelOrder`] unless the level comes after every held one, and
+    /// [`Error::CapacityExceeded`] when identifiers run out.
+    pub fn hold(&mut self, hold: Hold) -> Result<HoldId, Error> {
+        if let Some(last) = self.holds.last()
+            && hold.level <= last.hold.level
+        {
+            return Err(Error::LevelOrder {
+                level: hold.level,
+                held: last.hold.level,
+            });
+        }
+        let next = self
+            .next_hold
+            .checked_add(1)
+            .ok_or(Error::CapacityExceeded)?;
+        let id = HoldId::new(self.next_hold);
+        self.next_hold = next;
+        self.holds.push(Placed { id, hold });
+        Ok(id)
+    }
+
+    /// Lowers the limit of a hold in force; guards that rest on it stay valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::LoosenedHold`] when `limit` is above the present one, and
+    /// [`Error::UnknownHold`] or [`Error::ReleasedHold`] when the hold is not in force.
+    pub fn tighten(&mut self, id: HoldId, limit: Rational) -> Result<(), Error> {
+        let position = self.position(id)?;
+        if let Some(placed) = self.holds.get_mut(position) {
+            if limit > placed.hold.limit {
+                return Err(Error::LoosenedHold { hold: id });
+            }
+            placed.hold.limit = limit;
+        }
+        Ok(())
+    }
+
+    /// Releases a hold and every hold placed after it, expiring all guards that rest on them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownHold`] or [`Error::ReleasedHold`] when the hold is not in force.
+    pub fn release(&mut self, id: HoldId) -> Result<(), Error> {
+        let position = self.position(id)?;
+        self.holds.truncate(position);
+        Ok(())
+    }
+
+    /// Creates a search node below `parent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `parent` is unknown or withdrawn or `child` was used before.
+    pub fn split(&mut self, parent: NodeId, child: NodeId) -> Result<(), Error> {
+        self.ancestry.split(parent, child)
+    }
+
+    /// Withdraws a subtree, expiring all guards that rest on its nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RootNode`] for the root and [`Error::UnknownNode`] for an unknown node.
+    pub fn invalidate(&mut self, node: NodeId) -> Result<(), Error> {
+        self.ancestry.withdraw(node)
+    }
+
+    /// Issues the guard of one premise.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the premise names a hold or node that is not in force.
+    pub fn mint(&self, premise: Premise) -> Result<ValidityGuard, Error> {
+        let global = ValidityGuard {
+            machine: self.id,
+            hold: None,
+            node: NodeId::ROOT,
+            is_symmetry_dependent: false,
         };
+        match premise {
+            Premise::Model => Ok(global),
+            Premise::Hold(id) => {
+                self.position(id)?;
+                Ok(ValidityGuard {
+                    hold: Some(id),
+                    ..global
+                })
+            }
+            Premise::Node(node) => {
+                self.ancestry.check_live(node)?;
+                Ok(ValidityGuard { node, ..global })
+            }
+            Premise::Symmetry => Ok(ValidityGuard {
+                is_symmetry_dependent: true,
+                ..global
+            }),
+        }
+    }
 
-        Some(ValidityGuard {
-            validity,
-            sym_tainted: self.sym_tainted || other.sym_tainted,
+    /// Issues the guard of a claim derived from the claims behind two guards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ForeignGuard`] when either guard belongs to another machine, another
+    /// error when either guard has expired, and [`Error::UnrelatedNodes`] when no node lies in
+    /// both scopes.
+    pub fn join(
+        &self,
+        first: &ValidityGuard,
+        second: &ValidityGuard,
+    ) -> Result<ValidityGuard, Error> {
+        self.check(first)?;
+        self.check(second)?;
+        let node = self
+            .ancestry
+            .deeper(first.node, second.node)?
+            .ok_or(Error::UnrelatedNodes {
+                first: first.node,
+                second: second.node,
+            })?;
+        Ok(ValidityGuard {
+            machine: self.id,
+            // `None` sorts first, and of two holds in force the later one implies the earlier one.
+            hold: first.hold.max(second.hold),
+            node,
+            is_symmetry_dependent: first.is_symmetry_dependent || second.is_symmetry_dependent,
         })
     }
 
-    /// Marks the claim as resting on a symmetry-breaking step.
+    /// Checks that `guard` was issued by this machine and every premise behind it is in force.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ForeignGuard`] for guards from another machine, or an error naming the
+    /// hold or node that is no longer in force.
+    pub fn check(&self, guard: &ValidityGuard) -> Result<(), Error> {
+        if guard.machine != self.id {
+            return Err(Error::ForeignGuard {
+                guard: guard.machine,
+                machine: self.id,
+            });
+        }
+        if let Some(id) = guard.hold {
+            self.position(id)?;
+        }
+        self.ancestry.check_live(guard.node)
+    }
+
+    /// Returns `true` if every premise behind `guard` is still in force.
     #[must_use]
-    pub const fn mark_sym_tainted(self) -> ValidityGuard {
-        ValidityGuard {
-            sym_tainted: true,
-            ..self
-        }
+    pub fn is_valid(&self, guard: &ValidityGuard) -> bool {
+        self.check(guard).is_ok()
     }
 
-    /// Restricts the claim to `node` and its descendants, or returns `None` when it does not hold
-    /// there.
+    /// Returns `true` if the claim behind `guard` may be used at `node`.
     #[must_use]
-    pub fn mark_node_local(
-        self,
-        node: node::NodeId,
-        lineage: Option<&node::Lineage>,
-    ) -> Option<ValidityGuard> {
-        self.join(
-            ValidityGuard::from_authorized(Validity::below(node), false),
-            lineage,
-        )
+    pub fn is_valid_at(&self, guard: &ValidityGuard, node: NodeId) -> bool {
+        self.is_valid(guard)
+            && self.ancestry.check_live(node).is_ok()
+            && self.ancestry.is_ancestor(guard.node, node) == Ok(true)
     }
 
-    /// Returns `true` when the claim holds across the whole tree and may leave its node.
-    #[must_use]
-    pub fn can_emit_globally(&self) -> bool {
-        self.validity.region == Region::Global && !self.sym_tainted
-    }
-}
-
-/// Lexicographic levels at which a claim holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Reach {
-    /// Holds at every lexicographic level.
-    AllLevels,
-    /// Holds only at the specified level (used its objective cutoff).
-    Level(objective::LevelId),
-    /// Holds at every level strictly after the specified held level.
-    After(objective::LevelId),
-}
-
-impl Reach {
-    /// Returns whether this reach holds at `level`.
-    pub fn holds_at(self, level: objective::LevelId) -> bool {
-        match self {
-            Reach::AllLevels => true,
-            Reach::Level(own) => own == level,
-            Reach::After(held) => level > held,
+    /// Finds a hold in force in the stack, which is sorted by identifier.
+    fn position(&self, id: HoldId) -> Result<usize, Error> {
+        if id.get() >= self.next_hold {
+            return Err(Error::UnknownHold { hold: id });
         }
-    }
-
-    /// Computes the intersection of two reaches, or `None` when disjoint.
-    pub fn join(self, other: Reach) -> Option<Reach> {
-        match (self, other) {
-            (Reach::AllLevels, _) => Some(other),
-            (_, Reach::AllLevels) => Some(self),
-            (Reach::Level(own), Reach::Level(theirs)) => (own == theirs).then_some(self),
-            (Reach::After(own), Reach::After(theirs)) => Some(Reach::After(own.max(theirs))),
-            (Reach::After(held), Reach::Level(level))
-            | (Reach::Level(level), Reach::After(held)) => {
-                (level > held).then_some(Reach::Level(level))
-            }
-        }
-    }
-
-    /// Returns `true` iff `self` holds at every level where `other` holds.
-    pub fn covers(self, other: Reach) -> bool {
-        match (self, other) {
-            (Reach::AllLevels, _) => true,
-            (Reach::Level(_) | Reach::After(_), Reach::AllLevels) => false,
-            (Reach::Level(own), Reach::Level(theirs)) => own == theirs,
-            (Reach::Level(_), Reach::After(_)) => false,
-            (Reach::After(own), Reach::After(theirs)) => own <= theirs,
-            (Reach::After(held), Reach::Level(level)) => level > held,
-        }
-    }
-}
-
-/// Search-tree scope of a claim within a level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Region {
-    /// Holds everywhere in the search tree.
-    Global,
-    /// Holds only at the named node and its descendants.
-    Below(node::NodeId),
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::problem::{self, objective};
-    use crate::space::{node, validity};
-
-    fn at(slot: u32) -> validity::Validity {
-        objective::View::new(objective::LevelId::new(slot), objective::Position::Earlier)
-            .at_cutoff()
-    }
-
-    #[test]
-    fn the_join_keeps_one_level_and_refuses_two() {
-        let every = problem::Problem::default().validity();
-
-        assert_eq!(every.reach(), validity::Reach::AllLevels);
-        assert_eq!(every.join(every), Some(every));
-        assert_eq!(every.join(at(1)), Some(at(1)));
-        assert_eq!(at(1).join(every), Some(at(1)));
-        assert_eq!(at(1).join(at(1)), Some(at(1)));
-        assert_eq!(at(1).join(at(2)), None);
-        assert_eq!(at(2).join(at(1)), None);
-        assert_eq!(
-            at(1).reach(),
-            validity::Reach::Level(objective::LevelId::new(1))
-        );
-    }
-
-    #[test]
-    fn the_join_of_a_list_folds_its_pairs() {
-        let every = problem::Problem::default().validity();
-
-        assert_eq!(validity::Validity::joined(every, []), Some(every));
-        assert_eq!(validity::Validity::joined(at(2), []), Some(at(2)));
-        assert_eq!(validity::Validity::joined(every, [every]), Some(every));
-        assert_eq!(
-            validity::Validity::joined(every, [at(2), every, at(2)]),
-            Some(at(2))
-        );
-        assert_eq!(validity::Validity::joined(at(2), [every, at(3)]), None);
-    }
-
-    #[test]
-    fn a_reach_covers_only_what_it_holds_wherever() {
-        let every = problem::Problem::default().validity().reach();
-        let one = at(1).reach();
-
-        assert!(every.covers(every));
-        assert!(every.covers(one));
-        assert!(one.covers(one));
-        assert!(!one.covers(every));
-        assert!(!one.covers(at(2).reach()));
-        assert!(one.holds_at(objective::LevelId::new(1)));
-        assert!(!one.holds_at(objective::LevelId::new(2)));
-        assert!(every.holds_at(objective::LevelId::new(2)));
-    }
-
-    fn nid(sequence: u64) -> node::NodeId {
-        node::NodeId::new(
-            node::NodeId::epoch_of(objective::LevelId::new(0), 0),
-            sequence,
-        )
-    }
-
-    #[test]
-    fn the_join_keeps_one_node_and_refuses_two() {
-        let every = problem::Problem::default().validity();
-        let below = validity::Validity::below(nid(3));
-
-        assert_eq!(below.region(), validity::Region::Below(nid(3)));
-        assert_eq!(below.reach(), validity::Reach::AllLevels);
-        assert_eq!(every.join(below), Some(below));
-        assert_eq!(below.join(every), Some(below));
-        assert_eq!(below.join(below), Some(below));
-        assert_eq!(below.join(validity::Validity::below(nid(4))), None);
-        let both = at(1).join(below).unwrap();
-        assert_eq!(
-            both.reach(),
-            validity::Reach::Level(objective::LevelId::new(1))
-        );
-        assert_eq!(both.region(), validity::Region::Below(nid(3)));
-        assert_eq!(both.join(at(2)), None);
-    }
-
-    #[test]
-    fn the_join_along_a_lineage_takes_the_deeper_node() {
-        let every = problem::Problem::default().validity();
-        let lineage = node::Lineage::root(nid(0)).child(nid(2)).child(nid(5));
-        let (root, middle, last) = (
-            validity::Validity::below(nid(0)),
-            validity::Validity::below(nid(2)),
-            validity::Validity::below(nid(5)),
-        );
-        let off = validity::Validity::below(nid(1));
-
-        assert_eq!(root.join_along(last, &lineage), Some(last));
-        assert_eq!(last.join_along(root, &lineage), Some(last));
-        assert_eq!(middle.join_along(middle, &lineage), Some(middle));
-        assert_eq!(middle.join_along(off, &lineage), None);
-        assert_eq!(off.join_along(off, &lineage), None);
-        assert_eq!(every.join_along(off, &lineage), Some(off));
-        assert_eq!(
-            validity::Validity::joined_along(every, [root, at(1), last, middle], &lineage),
-            at(1).join(last)
-        );
-        assert!(middle.holds_along(&lineage));
-        assert!(!off.holds_along(&lineage));
-        assert!(every.holds_along(&node::Lineage::default()));
-        assert!(!root.holds_along(&node::Lineage::default()));
-        assert_eq!(lineage.node(), Some(nid(5)));
-        assert_eq!(lineage.depth(nid(2)), Some(1));
-    }
-
-    #[test]
-    fn a_scope_covers_only_equal_or_narrower_scopes() {
-        let every = validity::ValidityGuard::global().validity();
-        let below = validity::Validity::below(nid(3));
-        let both = at(1).join(below).unwrap();
-
-        assert!(every.covers(both));
-        assert!(below.covers(both));
-        assert!(at(1).covers(both));
-        assert!(both.covers(both));
-        assert!(!both.covers(below));
-        assert!(!both.covers(at(1)));
-        assert!(!below.covers(every));
-        assert!(!below.covers(validity::Validity::below(nid(4))));
-    }
-
-    #[test]
-    fn a_guard_never_loses_its_taint_or_its_scope() {
-        let lineage = node::Lineage::root(nid(0)).child(nid(2));
-        let clean = validity::ValidityGuard::global();
-        let tainted = clean.mark_sym_tainted();
-
-        assert_eq!(clean.validity(), problem::Problem::default().validity());
-        assert!(clean.can_emit_globally());
-        assert!(!tainted.can_emit_globally());
-        for joined in [clean.join(tainted, None), tainted.join(clean, None)] {
-            assert_eq!(joined, Some(tainted));
-        }
-
-        let local = tainted.mark_node_local(nid(2), Some(&lineage)).unwrap();
-        assert_eq!(local.validity(), validity::Validity::below(nid(2)));
-        assert!(local.is_sym_tainted());
-        assert_eq!(local.join(clean, Some(&lineage)), Some(local));
-        assert_eq!(local.mark_node_local(nid(0), Some(&lineage)), Some(local));
-
-        let untainted = clean.mark_node_local(nid(2), Some(&lineage)).unwrap();
-        assert!(!untainted.can_emit_globally());
-        assert_eq!(untainted.mark_node_local(nid(5), Some(&lineage)), None);
-        let level = validity::ValidityGuard::from_authorized(at(1), false);
-        let other = validity::ValidityGuard::from_authorized(at(2), false);
-        assert_eq!(level.join(other, None), None);
-    }
-
-    #[test]
-    fn epochs_of_levels_and_restarts_differ() {
-        let epochs = [
-            node::NodeId::epoch_of(objective::LevelId::new(0), 0),
-            node::NodeId::epoch_of(objective::LevelId::new(0), 1),
-            node::NodeId::epoch_of(objective::LevelId::new(1), 0),
-            node::NodeId::epoch_of(objective::LevelId::new(1), 1),
-        ];
-
-        for (at, epoch) in epochs.iter().enumerate() {
-            for other in epochs.iter().skip(at + 1) {
-                assert_ne!(epoch, other);
-                assert_ne!(node::NodeId::new(*epoch, 7), node::NodeId::new(*other, 7));
-            }
-        }
-    }
-
-    fn after(slot: u32) -> validity::Validity {
-        objective::View::new(objective::LevelId::new(slot), objective::Position::Earlier).after()
-    }
-
-    #[test]
-    fn a_run_of_later_levels_joins_and_covers_by_place() {
-        let every = problem::Problem::default().validity();
-        let past = after(1).reach();
-
-        assert_eq!(past, validity::Reach::After(objective::LevelId::new(1)));
-        assert!(!past.holds_at(objective::LevelId::new(0)));
-        assert!(!past.holds_at(objective::LevelId::new(1)));
-        assert!(past.holds_at(objective::LevelId::new(2)));
-        assert_eq!(every.join(after(1)), Some(after(1)));
-        assert_eq!(after(1).join(every), Some(after(1)));
-        assert_eq!(after(1).join(after(3)), Some(after(3)));
-        assert_eq!(after(3).join(after(1)), Some(after(3)));
-        assert_eq!(after(1).join(at(2)), Some(at(2)));
-        assert_eq!(at(2).join(after(1)), Some(at(2)));
-        assert_eq!(after(1).join(at(1)), None);
-        assert_eq!(at(0).join(after(1)), None);
-        assert!(every.reach().covers(past));
-        assert!(!past.covers(every.reach()));
-        assert!(past.covers(past));
-        assert!(past.covers(after(2).reach()));
-        assert!(!after(2).reach().covers(past));
-        assert!(past.covers(at(2).reach()));
-        assert!(!past.covers(at(1).reach()));
-        assert!(!at(2).reach().covers(past));
+        self.holds
+            .binary_search_by_key(&id, |placed| placed.id)
+            .map_err(|_| Error::ReleasedHold { hold: id })
     }
 }

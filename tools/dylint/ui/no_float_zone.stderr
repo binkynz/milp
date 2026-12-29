@@ -1,0 +1,171 @@
+error: raw floating-point literal is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:38:17
+   |
+LL |         let _ = 1.5;
+   |                 ^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+   = note: `#[deny(no_float_in_exact_zone)]` on by default
+
+error: function `bad_return_type` returns floating-point type `f64` outside exempt modules
+  --> $DIR/no_float_zone.rs:42:12
+   |
+LL |     pub fn bad_return_type() -> f64 {
+   |            ^^^^^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: raw floating-point literal is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:43:9
+   |
+LL |         1.5
+   |         ^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: floating-point arithmetic is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:47:17
+   |
+LL |         let _ = a + b;
+   |                 ^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: floating-point arithmetic is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:52:9
+   |
+LL |         a += b;
+   |         ^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: floating-point arithmetic is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:57:17
+   |
+LL |         let _ = -a;
+   |                 ^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: calling `to_float` returns floating-point type `f64` outside exempt modules
+  --> $DIR/no_float_zone.rs:61:17
+   |
+LL |         let _ = a.to_float();
+   |                 ^^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: calling `map` returns floating-point type `std::option::Option<f32>` outside exempt modules
+  --> $DIR/no_float_zone.rs:65:17
+   |
+LL |         let _ = bs.first().map(CodecB::as_f32);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: referencing `as_f32` with floating-point return type `f32` is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:65:32
+   |
+LL |         let _ = bs.first().map(CodecB::as_f32);
+   |                                ^^^^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: casting to floating-point type `f64` is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:69:17
+   |
+LL |         let _ = x as f64;
+   |                 ^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: referencing floating-point constant `INFINITY` of type `f64` is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:73:17
+   |
+LL |         let _ = f64::INFINITY;
+   |                 ^^^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: floating-point comparison is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:77:9
+   |
+LL |         a < b
+   |         ^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: closure returns floating-point type `f64` outside exempt modules
+  --> $DIR/no_float_zone.rs:81:18
+   |
+LL |         let _f = || x;
+   |                  ^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: indirect call returns floating-point type `f64` outside exempt modules
+  --> $DIR/no_float_zone.rs:85:17
+   |
+LL |         let _ = f();
+   |                 ^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: method `bad_opt_method` returns floating-point type `std::option::Option<f64>` outside exempt modules
+  --> $DIR/no_float_zone.rs:90:16
+   |
+LL |         pub fn bad_opt_method(&self) -> Option<f64> {
+   |                ^^^^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: trait method `bad_ref_method` returns floating-point type `&f64` outside exempt modules
+  --> $DIR/no_float_zone.rs:96:12
+   |
+LL |         fn bad_ref_method(&self) -> &f64;
+   |            ^^^^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: function `bad_nested_same_name` returns floating-point type `f64` outside exempt modules
+  --> $DIR/no_float_zone.rs:111:20
+   |
+LL |             pub fn bad_nested_same_name() -> f64 {
+   |                    ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: raw floating-point literal is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:112:17
+   |
+LL |                 1.0
+   |                 ^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: function `bad_sibling` returns floating-point type `f64` outside exempt modules
+  --> $DIR/no_float_zone.rs:133:16
+   |
+LL |         pub fn bad_sibling(x: f64) -> f64 {
+   |                ^^^^^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: floating-point arithmetic is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:134:13
+   |
+LL |             x + 1.0
+   |             ^^^^^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: raw floating-point literal is not allowed outside exempt modules
+  --> $DIR/no_float_zone.rs:134:17
+   |
+LL |             x + 1.0
+   |                 ^^^
+   |
+   = help: keep floating-point operations confined to exempt modules: codec_a, codec_b, codec::nested_ok
+
+error: aborting due to 21 previous errors
+
