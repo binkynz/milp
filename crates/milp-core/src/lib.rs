@@ -40,6 +40,7 @@ pub mod domain;
 pub mod exec;
 pub mod index;
 pub mod invariant;
+pub mod kernel;
 pub mod pacing;
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]

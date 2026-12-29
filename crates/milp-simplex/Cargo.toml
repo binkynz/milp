@@ -14,6 +14,7 @@ categories = ["mathematics", "algorithms", "science"]
 default = ["threads"]
 threads = ["milp-core/threads"]
 bigint = ["milp-exact/bigint", "milp-core/bigint"]
+simd = ["milp-core/simd"]
 tracing = ["dep:tracing"]
 
 [dependencies]

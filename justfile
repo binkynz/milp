@@ -115,6 +115,13 @@ wasm:
         fi
     done
 
+# Check wasm32 SIMD128 compilation with opt-in safe SIMD kernels enabled (no relaxed-simd).
+wasm-simd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    RUSTFLAGS="-C target-feature=+simd128" {{wasm_check_cmd}} -p milp-core --no-default-features --features simd
+    RUSTFLAGS="-C target-feature=+simd128" {{wasm_check_cmd}} -p milp-simplex --no-default-features --features simd
+
 # Check or build the examples/wasm crate targeting wasm32-unknown-unknown.
 wasm-demo:
     #!/usr/bin/env bash

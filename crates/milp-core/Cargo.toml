@@ -14,10 +14,12 @@ categories = ["mathematics", "algorithms", "science"]
 default = ["threads"]
 threads = []
 bigint = ["milp-exact/bigint"]
+simd = ["dep:pulp"]
 tracing = ["dep:tracing"]
 
 [dependencies]
 milp-exact = { workspace = true }
+pulp = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }
 

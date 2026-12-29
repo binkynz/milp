@@ -3,6 +3,7 @@
 //! `C = D_d^{-1} + A_d^T W = L_c D_c L_c^T` with `d[k]` stored alongside `d_inv[k]`.
 
 use milp_core::clock::RunControl;
+use milp_core::kernel;
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use super::super::standard::StandardForm;
@@ -155,7 +156,9 @@ impl DenseSmw {
                     .w_cols
                     .get_mut(start..start.saturating_add(dim))
                     .ok_or(Error::DimensionMismatch)?;
-                scatter_batch_lane(&work.batch_tmp, perm, lane, w_col)?;
+                if !kernel::scatter_batch_lane(&work.batch_tmp, perm, lane, w_col) {
+                    return Err(Error::DimensionMismatch);
+                }
             }
             charge_factor_flops(solve_flops.saturating_mul(usize_to_u64(active)), control)?;
             a0 = a0.saturating_add(active);
@@ -220,7 +223,7 @@ impl DenseSmw {
             let row_j_start = j * kd;
             let diag_raw = self.l_dense[row_j_start + j];
             let sum = diag_raw
-                - dot_weighted_u8(
+                - kernel::dot_weighted_det(
                     &self.l_dense[row_j_start..row_j_start + j],
                     &self.l_dense[row_j_start..row_j_start + j],
                     &self.d[..j],
@@ -252,7 +255,7 @@ impl DenseSmw {
             let row_j = &upper[row_j_start..row_j_start + j];
             let d_prefix = &self.d[..j];
             for row_i in lower.chunks_exact_mut(kd) {
-                let acc = row_i[j] - dot_weighted_u8(&row_i[..j], row_j, d_prefix);
+                let acc = row_i[j] - kernel::dot_weighted_det(&row_i[..j], row_j, d_prefix);
                 let l_ij = acc * inv_dj;
                 if !l_ij.is_finite() {
                     return Ok(FactorStatus::Singular);
@@ -308,7 +311,7 @@ impl DenseSmw {
         }
         for i in 0..kd {
             let row_i = &self.l_dense[i * kd..i * kd + i];
-            work.smw_u[i] = work.smw_t[i] - dot_u8(row_i, &work.smw_u[..i]);
+            work.smw_u[i] = work.smw_t[i] - kernel::dot_det(row_i, &work.smw_u[..i]);
         }
         for (u, &inv_d) in work.smw_u.iter_mut().zip(&self.d_inv) {
             *u *= inv_d;
@@ -325,101 +328,8 @@ impl DenseSmw {
             if ua.total_cmp(&0.0).is_eq() {
                 continue;
             }
-            sub_rank1_u8(out, &self.w_cols[a * dim..(a + 1) * dim], ua);
+            kernel::axpy_sub(out, &self.w_cols[a * dim..(a + 1) * dim], ua);
         }
         Ok(())
-    }
-}
-
-#[expect(
-    clippy::indexing_slicing,
-    reason = "perm values validated against w_col.len()"
-)]
-fn scatter_batch_lane(
-    batch: &[[f64; RHS_BATCH]],
-    perm: &[usize],
-    lane: usize,
-    w_col: &mut [f64],
-) -> Result<(), Error> {
-    if batch.len() != perm.len() || perm.len() != w_col.len() || lane >= RHS_BATCH {
-        return Err(Error::DimensionMismatch);
-    }
-    for (arr, &old_i) in batch.iter().zip(perm) {
-        *w_col.get_mut(old_i).ok_or(Error::DimensionMismatch)? = arr[lane];
-    }
-    Ok(())
-}
-
-#[expect(
-    clippy::indexing_slicing,
-    reason = "loop bound is min length across all three slices"
-)]
-#[inline]
-fn dot_weighted_u8(lhs: &[f64], rhs: &[f64], diag: &[f64]) -> f64 {
-    let len = lhs.len().min(rhs.len()).min(diag.len());
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
-    let mut idx = 0_usize;
-    while idx + 8 <= len {
-        s0 += (lhs[idx] * rhs[idx]) * diag[idx] + (lhs[idx + 4] * rhs[idx + 4]) * diag[idx + 4];
-        s1 += (lhs[idx + 1] * rhs[idx + 1]) * diag[idx + 1]
-            + (lhs[idx + 5] * rhs[idx + 5]) * diag[idx + 5];
-        s2 += (lhs[idx + 2] * rhs[idx + 2]) * diag[idx + 2]
-            + (lhs[idx + 6] * rhs[idx + 6]) * diag[idx + 6];
-        s3 += (lhs[idx + 3] * rhs[idx + 3]) * diag[idx + 3]
-            + (lhs[idx + 7] * rhs[idx + 7]) * diag[idx + 7];
-        idx += 8;
-    }
-    while idx < len {
-        s0 += (lhs[idx] * rhs[idx]) * diag[idx];
-        idx += 1;
-    }
-    (s0 + s1) + (s2 + s3)
-}
-
-#[expect(
-    clippy::indexing_slicing,
-    reason = "loop bound is min(a.len(), b.len())"
-)]
-#[inline]
-fn dot_u8(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len().min(b.len());
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
-    let mut i = 0_usize;
-    while i + 8 <= n {
-        s0 += a[i] * b[i] + a[i + 4] * b[i + 4];
-        s1 += a[i + 1] * b[i + 1] + a[i + 5] * b[i + 5];
-        s2 += a[i + 2] * b[i + 2] + a[i + 6] * b[i + 6];
-        s3 += a[i + 3] * b[i + 3] + a[i + 7] * b[i + 7];
-        i += 8;
-    }
-    while i < n {
-        s0 += a[i] * b[i];
-        i += 1;
-    }
-    (s0 + s1) + (s2 + s3)
-}
-
-#[expect(
-    clippy::indexing_slicing,
-    reason = "loop bound is min(dst.len(), src.len())"
-)]
-#[inline]
-fn sub_rank1_u8(dst: &mut [f64], src: &[f64], alpha: f64) {
-    let n = dst.len().min(src.len());
-    let mut i = 0_usize;
-    while i + 8 <= n {
-        dst[i] -= src[i] * alpha;
-        dst[i + 1] -= src[i + 1] * alpha;
-        dst[i + 2] -= src[i + 2] * alpha;
-        dst[i + 3] -= src[i + 3] * alpha;
-        dst[i + 4] -= src[i + 4] * alpha;
-        dst[i + 5] -= src[i + 5] * alpha;
-        dst[i + 6] -= src[i + 6] * alpha;
-        dst[i + 7] -= src[i + 7] * alpha;
-        i += 8;
-    }
-    while i < n {
-        dst[i] -= src[i] * alpha;
-        i += 1;
     }
 }

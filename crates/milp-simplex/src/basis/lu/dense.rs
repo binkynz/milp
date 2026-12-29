@@ -6,6 +6,7 @@
 use milp_core::clock::RunControl;
 use milp_core::coord::LpRow;
 use milp_core::index::{CapacityError, IndexVec, TableKind};
+use milp_core::kernel;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
 use super::super::peer::ABSENT;
@@ -16,28 +17,6 @@ use crate::lp::Position;
 const DENSE_TINY_FLOOR: usize = 8;
 const DENSE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const DENSE_THRESHOLD: f64 = 0.20;
-
-/// Clean 8-way unrolled vectorizable row update `dst[j] -= mult * piv[j]`.
-fn axpy_sub_row(target: &mut [f64], piv_tail: &[f64], mult: f64) {
-    let n = target.len().min(piv_tail.len());
-    let (Some(dst), Some(src)) = (target.get_mut(..n), piv_tail.get(..n)) else {
-        return;
-    };
-    let mut dst_chunks = dst.chunks_exact_mut(8);
-    let mut src_chunks = src.chunks_exact(8);
-    for (dc, sc) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
-        for (d, &p) in dc.iter_mut().zip(sc) {
-            *d -= mult * p;
-        }
-    }
-    for (d, &p) in dst_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(src_chunks.remainder())
-    {
-        *d -= mult * p;
-    }
-}
 
 /// Validates finiteness and growth cap for an updated dense row, returning the row maximum.
 fn validate_updated_row(target: &[f64], growth_abs_cap: f64) -> Result<f64, Error> {
@@ -388,7 +367,7 @@ impl DenseTrailingLu {
             let target = row_slice
                 .get_mut(next_row..)
                 .ok_or(Error::DimensionMismatch)?;
-            axpy_sub_row(target, piv_tail, mult);
+            kernel::axpy_sub(target, piv_tail, mult);
             *pending_flops =
                 pending_flops.saturating_add(usize_to_u64(target.len().saturating_mul(2)));
             let row_max = validate_updated_row(target, growth_abs_cap)?;

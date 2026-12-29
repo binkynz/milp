@@ -41,6 +41,7 @@ layers = [
     { rank = 0, module = "rng" },
     { rank = 0, module = "index" },
     { rank = 1, module = "util" },
+    { rank = 1, module = "kernel" },
     { rank = 2, module = "coord" },
     { rank = 2, module = "domain" },
     { rank = 2, module = "sparse" },

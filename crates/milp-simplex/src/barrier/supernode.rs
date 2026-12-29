@@ -1,6 +1,7 @@
 //! Fundamental supernode detection (Ng & Peyton 1993) and blocked left-looking panel `LDL^T`
 //! kernels in pure safe Rust.
 
+use milp_core::kernel;
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use crate::error::Error;
@@ -282,7 +283,7 @@ pub(super) fn apply_supernode_update(
             let dst_col = &mut dst_panel[lc * dst_ld..(lc + 1) * dst_ld];
             let src_tail = &src_col[t..m_rows];
             if is_contig {
-                sub_scaled_slice(
+                kernel::axpy_sub(
                     &mut dst_col[base_row + t..base_row + m_rows],
                     src_tail,
                     alpha,
@@ -357,10 +358,7 @@ fn accumulate_rank_k(
         let c1 = &l_src[(p + 1) * src_ld + row_lo..(p + 1) * src_ld + row_hi];
         let c2 = &l_src[(p + 2) * src_ld + row_lo..(p + 2) * src_ld + row_hi];
         let c3 = &l_src[(p + 3) * src_ld + row_lo..(p + 3) * src_ld + row_hi];
-        for (dst, (((&v0, &v1), &v2), &v3)) in acc.iter_mut().zip(c0.iter().zip(c1).zip(c2).zip(c3))
-        {
-            *dst += v0 * s0 + v1 * s1 + v2 * s2 + v3 * s3;
-        }
+        kernel::rank4_panel_add(acc, [c0, c1, c2, c3], [s0, s1, s2, s3]);
         p += 4;
     }
     while p < src_w {
@@ -370,27 +368,6 @@ fn accumulate_rank_k(
             *dst += vp * sp;
         }
         p += 1;
-    }
-}
-
-#[expect(
-    clippy::indexing_slicing,
-    reason = "loop bound is min(dst.len(), src.len())"
-)]
-#[inline]
-fn sub_scaled_slice(dst: &mut [f64], src: &[f64], alpha: f64) {
-    let mut i = 0_usize;
-    let len = dst.len().min(src.len());
-    while i + 4 <= len {
-        dst[i] -= alpha * src[i];
-        dst[i + 1] -= alpha * src[i + 1];
-        dst[i + 2] -= alpha * src[i + 2];
-        dst[i + 3] -= alpha * src[i + 3];
-        i += 4;
-    }
-    while i < len {
-        dst[i] -= alpha * src[i];
-        i += 1;
     }
 }
 
@@ -482,15 +459,11 @@ fn update_panel_col(col_k: &mut [f64], left: &[f64], scaled: &[f64], ld: usize, 
         let c1 = &left[(p + 1) * ld + r0..(p + 1) * ld + ld];
         let c2 = &left[(p + 2) * ld + r0..(p + 2) * ld + ld];
         let c3 = &left[(p + 3) * ld + r0..(p + 3) * ld + ld];
-        for (dst, (((&v0, &v1), &v2), &v3)) in
-            col_k.iter_mut().zip(c0.iter().zip(c1).zip(c2).zip(c3))
-        {
-            *dst -= v0 * s0 + v1 * s1 + v2 * s2 + v3 * s3;
-        }
+        kernel::rank4_panel_sub(col_k, [c0, c1, c2, c3], [s0, s1, s2, s3]);
         p += 4;
     }
     while p < k {
-        sub_scaled_slice(col_k, &left[p * ld + r0..p * ld + ld], scaled[p]);
+        kernel::axpy_sub(col_k, &left[p * ld + r0..p * ld + ld], scaled[p]);
         p += 1;
     }
 }
