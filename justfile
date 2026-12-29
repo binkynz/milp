@@ -203,10 +203,7 @@ check-hygiene:
 
     warn_limit = 500
     hard_limit = 800
-    allowlist = {
-        "crates/milp-simplex/src/engine/presolve/reduce.rs",
-        "crates/milp-simplex/src/engine/barrier/cholesky.rs",
-    }
+    allowlist = set()
 
     def count_braces(text: str, state: dict) -> tuple[int, int]:
         """Count non-comment, non-string `{` and `}` characters in one line."""

@@ -1,135 +1,283 @@
-//! Exact certificate scalar supporting inline 384-bit [`Value`] and optional
-//! arbitrary-precision [`milp_exact::Rational`].
+//! Opaque canonical [`CertValue`] scalar with automatic 384-bit [`Value`] to [`Rational`]
+//! widening under `feature = "bigint"`, plus slice/vector narrowing and lifting helpers.
 
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use milp_core::index::{IndexVec, Key};
 #[cfg(feature = "bigint")]
 use milp_exact::Rational;
 use milp_exact::value::Value;
-#[cfg(feature = "bigint")]
-use milp_exact::wide::Wide;
 
-/// Exact rational scalar stored in a certificate.
+use crate::types::Error;
+
+/// Canonical exact certificate scalar backed by 384-bit [`Value`], widening to
+/// [`milp_exact::Rational`] when `feature = "bigint"` is enabled.
 ///
-/// Coordinates fitting in 384 bits live inline in [`CertValue::Small`]; coordinates that
-/// exceed 384 bits live in [`CertValue::Big`] when the `bigint` feature is enabled, so
-/// default and WebAssembly builds never link `num-bigint`.
+/// The internal representation is private and always normalized to `Small` whenever the reduced
+/// fraction fits in 384-bit [`Value`], so [`Eq`], [`Ord`], and [`Hash`] are strictly consistent.
 #[derive(Clone, Debug)]
-pub enum CertValue {
-    /// Inline exact 384-bit rational.
+pub struct CertValue(Repr);
+
+#[derive(Clone, Debug)]
+enum Repr {
     Small(Value),
-    /// Exact arbitrary-precision rational used when values exceed 384 bits.
     #[cfg(feature = "bigint")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
     Big(Rational),
 }
 
 impl CertValue {
-    /// Canonical zero.
-    pub const ZERO: CertValue = CertValue::Small(Value::ZERO);
+    /// Additive identity (`0`).
+    pub const ZERO: Self = Self(Repr::Small(Value::ZERO));
+    /// Multiplicative identity (`1`).
+    pub const ONE: Self = Self(Repr::Small(Value::ONE));
 
-    /// Canonical one.
-    pub const ONE: CertValue = CertValue::Small(Value::ONE);
-
-    /// Wraps an exact 384-bit [`Value`].
+    /// Wraps an `i64` exactly.
     #[must_use]
-    pub const fn from_value(value: Value) -> CertValue {
-        CertValue::Small(value)
+    pub fn from_i64(value: i64) -> Self {
+        Self(Repr::Small(Value::from_i64(value)))
     }
 
-    /// Converts an `i64` into an inline [`CertValue`].
+    /// Wraps a 384-bit [`Value`].
     #[must_use]
-    pub fn from_i64(value: i64) -> CertValue {
-        CertValue::Small(Value::from_i64(value))
+    pub const fn from_value(value: Value) -> Self {
+        Self(Repr::Small(value))
     }
 
-    /// Converts an exact [`Rational`] into its canonical [`CertValue`], narrowing to
-    /// [`CertValue::Small`] whenever both reduced parts fit in [`Wide`].
+    /// Wraps a [`Rational`], normalizing into the inline 384-bit representation when it fits.
     #[cfg(feature = "bigint")]
     #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
     #[must_use]
-    pub fn from_rational(value: Rational) -> CertValue {
-        if let (Some(num), Some(den)) = (
-            Wide::from_bigint(&value.numerator()),
-            Wide::from_bigint(&value.denominator()),
-        ) && let Some(small) = Value::new(num, den)
-        {
-            return CertValue::Small(small);
+    pub fn from_rational(value: Rational) -> Self {
+        match Value::from_rational(&value) {
+            Some(small) => Self(Repr::Small(small)),
+            None => Self(Repr::Big(value)),
         }
-        CertValue::Big(value)
     }
 
-    /// Returns this scalar as a 384-bit [`Value`] if it fits.
+    /// Converts back to [`Value`], returning `None` if outside 384-bit range.
     #[must_use]
-    pub fn as_value(&self) -> Option<Value> {
-        match self {
-            CertValue::Small(value) => Some(*value),
+    pub const fn to_value(&self) -> Option<Value> {
+        match self.0 {
+            Repr::Small(v) => Some(v),
             #[cfg(feature = "bigint")]
-            CertValue::Big(value) => {
-                let num = Wide::from_bigint(&value.numerator())?;
-                let den = Wide::from_bigint(&value.denominator())?;
-                Value::new(num, den)
-            }
+            Repr::Big(_) => None,
         }
     }
 
-    /// Converts this scalar losslessly into an arbitrary-precision [`Rational`].
+    /// Converts losslessly to arbitrary-precision [`Rational`].
     #[cfg(feature = "bigint")]
     #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
     #[must_use]
     pub fn to_rational(&self) -> Rational {
-        match self {
-            CertValue::Small(value) => value.to_rational(),
-            CertValue::Big(value) => value.clone(),
+        match &self.0 {
+            Repr::Small(v) => v.to_rational(),
+            Repr::Big(r) => r.clone(),
         }
     }
 
-    /// Returns `true` when this scalar equals exact zero.
+    /// Returns `true` when `self == 0`.
     #[must_use]
     pub fn is_zero(&self) -> bool {
-        match self {
-            CertValue::Small(value) => value.is_zero(),
+        match &self.0 {
+            Repr::Small(v) => v.is_zero(),
             #[cfg(feature = "bigint")]
-            CertValue::Big(value) => value.is_zero(),
+            Repr::Big(r) => r.is_zero(),
         }
     }
 
-    /// Returns `true` when this scalar is strictly negative.
+    /// Returns `true` when `self < 0`.
     #[must_use]
     pub fn is_negative(&self) -> bool {
-        match self {
-            CertValue::Small(value) => value.is_negative(),
+        match &self.0 {
+            Repr::Small(v) => v.is_negative(),
             #[cfg(feature = "bigint")]
-            CertValue::Big(value) => value.is_negative(),
+            Repr::Big(r) => r.is_negative(),
         }
     }
 
-    /// Returns `true` when this scalar is strictly positive.
+    /// Returns `true` when `self > 0`.
     #[must_use]
     pub fn is_positive(&self) -> bool {
-        !self.is_zero() && !self.is_negative()
+        match &self.0 {
+            Repr::Small(v) => v.is_positive(),
+            #[cfg(feature = "bigint")]
+            Repr::Big(r) => r.is_positive(),
+        }
+    }
+
+    /// Returns `-self`, or `None` on 384-bit overflow without `bigint`.
+    #[must_use]
+    pub fn checked_neg(&self) -> Option<Self> {
+        match &self.0 {
+            Repr::Small(v) => {
+                if let Some(res) = v.checked_neg() {
+                    return Some(Self(Repr::Small(res)));
+                }
+                #[cfg(feature = "bigint")]
+                return Some(Self::from_rational(-v.to_rational()));
+                #[cfg(not(feature = "bigint"))]
+                None
+            }
+            #[cfg(feature = "bigint")]
+            Repr::Big(r) => Some(Self::from_rational(-r)),
+        }
+    }
+
+    /// Returns `|self|`, or `None` on 384-bit overflow without `bigint`.
+    #[must_use]
+    pub fn checked_abs(&self) -> Option<Self> {
+        if self.is_negative() {
+            self.checked_neg()
+        } else {
+            Some(self.clone())
+        }
+    }
+
+    /// Returns `self + other`, escalating to [`Rational`] under `feature = "bigint"`.
+    #[must_use]
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        self.binary_op(
+            other,
+            Value::checked_add,
+            #[cfg(feature = "bigint")]
+            |a, b| Some(a + b),
+        )
+    }
+
+    /// Returns `self - other`, escalating to [`Rational`] under `feature = "bigint"`.
+    #[must_use]
+    pub fn checked_sub(&self, other: &Self) -> Option<Self> {
+        self.binary_op(
+            other,
+            Value::checked_sub,
+            #[cfg(feature = "bigint")]
+            |a, b| Some(a - b),
+        )
+    }
+
+    /// Returns `self * other`, escalating to [`Rational`] under `feature = "bigint"`.
+    #[must_use]
+    pub fn checked_mul(&self, other: &Self) -> Option<Self> {
+        self.binary_op(
+            other,
+            Value::checked_mul,
+            #[cfg(feature = "bigint")]
+            |a, b| Some(a * b),
+        )
+    }
+
+    /// Returns `self / other`, returning `None` on division by zero or overflow without `bigint`.
+    #[must_use]
+    pub fn checked_div(&self, other: &Self) -> Option<Self> {
+        self.binary_op(
+            other,
+            Value::checked_div,
+            #[cfg(feature = "bigint")]
+            |a, b| (a / b).ok(),
+        )
+    }
+
+    fn binary_op(
+        &self,
+        other: &Self,
+        small_op: impl FnOnce(&Value, &Value) -> Option<Value>,
+        #[cfg(feature = "bigint")] big_op: impl FnOnce(&Rational, &Rational) -> Option<Rational>,
+    ) -> Option<Self> {
+        if let (Repr::Small(a), Repr::Small(b)) = (&self.0, &other.0)
+            && let Some(res) = small_op(a, b)
+        {
+            return Some(Self(Repr::Small(res)));
+        }
+        #[cfg(feature = "bigint")]
+        {
+            big_op(&self.to_rational(), &other.to_rational()).map(Self::from_rational)
+        }
+        #[cfg(not(feature = "bigint"))]
+        {
+            None
+        }
     }
 }
 
-/// Lifts a dense vector of 384-bit [`Value`] scalars into [`CertValue::Small`].
-pub(super) fn lift_vec<K: milp_core::index::Key>(
-    values: &milp_core::index::IndexVec<K, Value>,
-) -> Result<milp_core::index::IndexVec<K, CertValue>, crate::error::Error> {
-    Ok(milp_core::index::IndexVec::try_from_iter(
-        values.as_slice().iter().copied().map(CertValue::Small),
-    )?)
+impl Default for CertValue {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+impl PartialEq for CertValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for CertValue {}
+impl PartialOrd for CertValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for CertValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (&self.0, &other.0) {
+            (Repr::Small(a), Repr::Small(b)) => a.cmp(b),
+            #[cfg(feature = "bigint")]
+            _ => self.to_rational().cmp(&other.to_rational()),
+        }
+    }
+}
+impl Hash for CertValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            Repr::Small(v) => {
+                0_u8.hash(state);
+                v.hash(state);
+            }
+            #[cfg(feature = "bigint")]
+            Repr::Big(r) => {
+                1_u8.hash(state);
+                r.hash(state);
+            }
+        }
+    }
+}
+impl fmt::Display for CertValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Repr::Small(v) => fmt::Display::fmt(v, f),
+            #[cfg(feature = "bigint")]
+            Repr::Big(r) => fmt::Display::fmt(r, f),
+        }
+    }
+}
+impl From<i64> for CertValue {
+    fn from(value: i64) -> Self {
+        Self::from_i64(value)
+    }
+}
+impl From<Value> for CertValue {
+    fn from(value: Value) -> Self {
+        Self::from_value(value)
+    }
+}
+#[cfg(feature = "bigint")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
+impl From<Rational> for CertValue {
+    fn from(value: Rational) -> Self {
+        Self::from_rational(value)
+    }
 }
 
-/// Narrows a dense vector of [`CertValue`] scalars to 384-bit [`Value`], returning `None`
-/// if any entry exceeds 384 bits.
-pub(super) fn narrow_vec<K: milp_core::index::Key>(
-    values: &milp_core::index::IndexVec<K, CertValue>,
-) -> Result<Option<milp_core::index::IndexVec<K, Value>>, crate::error::Error> {
-    let mut out = milp_core::index::IndexVec::with_capacity(values.len());
+pub(super) fn narrow_slice(values: &[CertValue]) -> Option<Vec<Value>> {
+    values.iter().map(CertValue::to_value).collect()
+}
+
+pub(super) fn narrow_vec<K: Key>(
+    values: &IndexVec<K, CertValue>,
+) -> Result<Option<IndexVec<K, Value>>, Error> {
+    let mut out = IndexVec::with_capacity(values.len());
     for (_, val) in values.iter() {
-        let Some(small) = val.as_value() else {
+        let Some(small) = val.to_value() else {
             return Ok(None);
         };
         let _ = out.push(small)?;
@@ -137,111 +285,28 @@ pub(super) fn narrow_vec<K: milp_core::index::Key>(
     Ok(Some(out))
 }
 
-/// Lifts sparse `(key, Value)` pairs into `(key, CertValue::Small)`.
-pub(super) fn lift_pairs<K: Copy>(pairs: &[(K, Value)]) -> Vec<(K, CertValue)> {
+pub(super) fn narrow_pairs<K: Copy>(pairs: &[(K, CertValue)]) -> Option<Vec<(K, Value)>> {
     pairs
         .iter()
-        .map(|&(k, v)| (k, CertValue::Small(v)))
+        .map(|&(k, ref v)| v.to_value().map(|s| (k, s)))
         .collect()
 }
 
-/// Narrows sparse `(key, CertValue)` pairs to `(key, Value)`, returning `None` if any
-/// entry exceeds 384 bits.
-pub(super) fn narrow_pairs<K: Copy>(pairs: &[(K, CertValue)]) -> Option<Vec<(K, Value)>> {
-    let mut out = Vec::with_capacity(pairs.len());
-    for &(k, ref v) in pairs {
-        out.push((k, v.as_value()?));
+#[cfg(feature = "bigint")]
+pub(super) fn lift_vec_big<K: Key>(
+    values: &IndexVec<K, CertValue>,
+) -> Result<IndexVec<K, Rational>, Error> {
+    let mut out = IndexVec::with_capacity(values.len());
+    for (_, val) in values.iter() {
+        let _ = out.push(val.to_rational())?;
     }
-    Some(out)
-}
-
-impl Default for CertValue {
-    fn default() -> CertValue {
-        CertValue::ZERO
-    }
-}
-
-impl From<Value> for CertValue {
-    fn from(value: Value) -> CertValue {
-        CertValue::Small(value)
-    }
+    Ok(out)
 }
 
 #[cfg(feature = "bigint")]
-impl From<Rational> for CertValue {
-    fn from(value: Rational) -> CertValue {
-        CertValue::from_rational(value)
-    }
-}
-
-impl PartialEq for CertValue {
-    fn eq(&self, other: &CertValue) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for CertValue {}
-
-impl PartialOrd for CertValue {
-    fn partial_cmp(&self, other: &CertValue) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for CertValue {
-    fn cmp(&self, other: &CertValue) -> Ordering {
-        match (self, other) {
-            (CertValue::Small(a), CertValue::Small(b)) => a.cmp(b),
-            #[cfg(feature = "bigint")]
-            (left, right) => left.to_rational().cmp(&right.to_rational()),
-        }
-    }
-}
-
-impl PartialEq<Value> for CertValue {
-    fn eq(&self, other: &Value) -> bool {
-        self.cmp(&CertValue::Small(*other)).is_eq()
-    }
-}
-
-impl PartialEq<CertValue> for Value {
-    fn eq(&self, other: &CertValue) -> bool {
-        CertValue::Small(*self).cmp(other).is_eq()
-    }
-}
-
-impl PartialOrd<Value> for CertValue {
-    fn partial_cmp(&self, other: &Value) -> Option<Ordering> {
-        Some(self.cmp(&CertValue::Small(*other)))
-    }
-}
-
-impl PartialOrd<CertValue> for Value {
-    fn partial_cmp(&self, other: &CertValue) -> Option<Ordering> {
-        Some(CertValue::Small(*self).cmp(other))
-    }
-}
-
-impl Hash for CertValue {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        #[cfg(feature = "bigint")]
-        {
-            self.to_rational().hash(state);
-        }
-        #[cfg(not(feature = "bigint"))]
-        {
-            let CertValue::Small(value) = self;
-            value.hash(state);
-        }
-    }
-}
-
-impl fmt::Display for CertValue {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CertValue::Small(value) => fmt::Display::fmt(value, formatter),
-            #[cfg(feature = "bigint")]
-            CertValue::Big(value) => fmt::Display::fmt(value, formatter),
-        }
-    }
+pub(super) fn lift_pairs_big<K: Copy>(pairs: &[(K, CertValue)]) -> Vec<(K, Rational)> {
+    pairs
+        .iter()
+        .map(|&(k, ref v)| (k, v.to_rational()))
+        .collect()
 }

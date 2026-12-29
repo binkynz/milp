@@ -1,402 +1,427 @@
-//! Exact 384-bit verification helpers backing [`super::ExactResiduals`],
-//! [`super::OptimalityCertificate`], [`super::FarkasCertificate`], and
-//! [`super::UnboundedRayCertificate`].
+//! Generic exact LP residual, optimality, Farkas, and unbounded-ray verifiers over [`CertScalar`].
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
-use milp_exact::value::Value;
 
 #[cfg(feature = "bigint")]
-use super::bigint;
-use super::value::{CertValue, lift_pairs, narrow_pairs, narrow_vec};
-use super::{ExactResiduals, exact_objective, exact_primal_activity, exact_reduced_cost};
-use crate::engine::bound::WorkingView;
-use crate::error::{CertFailure, Error};
-use crate::slot::{LpCol, LpRow};
+use super::value::{lift_pairs_big, lift_vec_big};
+use super::value::{narrow_pairs, narrow_vec};
+use super::{CertScalar, CertValue, ExactResiduals};
+use crate::lp::WorkingView;
+use crate::types::{Coeff, Error, LpCol, LpRow};
 
-/// Exact 384-bit verification context bound to an active [`WorkingView`].
-#[derive(Clone, Copy)]
-pub(super) struct ExactView<'a>(pub(super) WorkingView<'a>);
-
-impl ExactView<'_> {
-    pub(super) fn residuals_exact(
-        self,
-        primal: &IndexVec<LpCol, CertValue>,
-        dual: &IndexVec<LpRow, CertValue>,
-    ) -> Result<ExactResiduals, Error> {
-        if let (Some(p_small), Some(d_small)) = (narrow_vec(primal)?, narrow_vec(dual)?) {
-            match self.residuals_value(&p_small, &d_small) {
-                Ok(res) => return Ok(res),
-                Err(Error::ExactOverflow) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        #[cfg(feature = "bigint")]
-        {
-            bigint::exact_residuals_view(self.0, primal, dual)
-        }
-        #[cfg(not(feature = "bigint"))]
-        {
-            Err(Error::ExactOverflow)
+/// Attempts a fast 384-bit [`milp_exact::value::Value`] computation, escalating to
+/// [`milp_exact::Rational`] strictly on `None` input or `Error::ExactOverflow`.
+fn escalate<T>(
+    small_attempt: impl FnOnce() -> Result<Option<Result<T, Error>>, Error>,
+    #[cfg(feature = "bigint")] big_attempt: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    if let Some(res) = small_attempt()? {
+        match res {
+            Ok(val) => return Ok(val),
+            Err(Error::ExactOverflow) => {}
+            Err(err) => return Err(err),
         }
     }
-
-    pub(super) fn objective_exact(
-        self,
-        primal: &IndexVec<LpCol, CertValue>,
-    ) -> Result<CertValue, Error> {
-        let model = self.0.model();
-        if let Some(p_small) = narrow_vec(primal)? {
-            match exact_objective(model, &p_small) {
-                Ok(obj) => return Ok(CertValue::Small(obj)),
-                Err(Error::ExactOverflow) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        #[cfg(feature = "bigint")]
-        {
-            bigint::exact_objective(model, primal).map(CertValue::from_rational)
-        }
-        #[cfg(not(feature = "bigint"))]
-        {
-            Err(Error::ExactOverflow)
-        }
+    #[cfg(feature = "bigint")]
+    {
+        big_attempt()
     }
+    #[cfg(not(feature = "bigint"))]
+    {
+        Err(Error::ExactOverflow)
+    }
+}
 
-    pub(super) fn residuals_value(
-        self,
-        primal: &IndexVec<LpCol, Value>,
-        dual: &IndexVec<LpRow, Value>,
-    ) -> Result<ExactResiduals, Error> {
-        let model = self.0.model();
-        if primal.len() != model.var_count() || dual.len() != model.row_count() {
-            return Err(Error::DimensionMismatch);
+fn exact_primal_activity<S: CertScalar>(
+    view: WorkingView<'_>,
+    primal: &IndexVec<LpCol, S>,
+    row: LpRow,
+) -> Result<S, Error> {
+    let (cols, coeffs) = view.row_entries(row).ok_or(Error::DimensionMismatch)?;
+    let mut acc = S::zero();
+    for (&col, &coeff) in cols.iter().zip(coeffs) {
+        if coeff.is_zero() {
+            continue;
         }
-
-        let mut max_primal_violation = Value::ZERO;
-        for (col, x) in primal.iter() {
-            let interval = self.0.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            let violation = Self::interval_violation(x, &interval)?;
-            if violation > max_primal_violation {
-                max_primal_violation = violation;
-            }
-        }
-        for row in model.row_bounds().keys() {
-            let interval = self.0.row_bounds(row).ok_or(Error::DimensionMismatch)?;
-            let activity = exact_primal_activity(model, primal, row)?;
-            let violation = Self::interval_violation(&activity, &interval)?;
-            if violation > max_primal_violation {
-                max_primal_violation = violation;
-            }
-        }
-
-        let mut max_dual_violation = Value::ZERO;
-        let offset_min = model.min_obj_offset().ok_or(Error::InvalidCoefficient)?;
-        let mut dual_obj_min = Value::from_i64(offset_min);
-
-        for (row, y) in dual.iter() {
-            let interval = self.0.row_bounds(row).ok_or(Error::DimensionMismatch)?;
-            if let Some(term) = Self::dual_interval_term(y, &interval)? {
-                dual_obj_min = dual_obj_min
-                    .checked_add(&term)
-                    .ok_or(Error::ExactOverflow)?;
-            } else {
-                let viol = y.checked_abs().ok_or(Error::ExactOverflow)?;
-                if viol > max_dual_violation {
-                    max_dual_violation = viol;
-                }
-            }
-        }
-
-        for col in model.bounds().keys() {
-            let interval = self.0.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            let rc = exact_reduced_cost(model, dual, col)?;
-            if let Some(term) = Self::dual_interval_term(&rc, &interval)? {
-                dual_obj_min = dual_obj_min
-                    .checked_add(&term)
-                    .ok_or(Error::ExactOverflow)?;
-            } else {
-                let viol = rc.checked_abs().ok_or(Error::ExactOverflow)?;
-                if viol > max_dual_violation {
-                    max_dual_violation = viol;
-                }
-            }
-        }
-
-        let primal_obj = exact_objective(model, primal)?;
-        let primal_obj_min = match model.sense() {
-            ObjSense::Minimize => primal_obj,
-            ObjSense::Maximize => primal_obj.checked_neg().ok_or(Error::ExactOverflow)?,
-        };
-        let duality_gap = primal_obj_min
-            .checked_sub(&dual_obj_min)
+        let term = S::from_i64(coeff.get())
+            .checked_mul(primal.get(col).ok_or(Error::DimensionMismatch)?)
             .ok_or(Error::ExactOverflow)?;
-
-        Ok(ExactResiduals {
-            max_primal_violation: CertValue::Small(max_primal_violation),
-            max_dual_violation: CertValue::Small(max_dual_violation),
-            duality_gap: CertValue::Small(duality_gap),
-        })
+        acc = acc.checked_add(&term).ok_or(Error::ExactOverflow)?;
     }
+    Ok(acc)
+}
 
-    pub(super) fn check_farkas_exact(
-        self,
-        multipliers: &[(LpRow, CertValue)],
-    ) -> Result<(Vec<(LpRow, CertValue)>, CertValue), Error> {
-        if let Some(small) = narrow_pairs(multipliers) {
-            match self.check_farkas_value(&small) {
-                Ok((canon, margin)) => {
-                    return Ok((lift_pairs(&canon), CertValue::Small(margin)));
-                }
-                Err(Error::ExactOverflow) => {}
-                Err(err) => return Err(err),
-            }
+fn exact_reduced_cost<S: CertScalar>(
+    view: WorkingView<'_>,
+    dual: &IndexVec<LpRow, S>,
+    col: LpCol,
+) -> Result<S, Error> {
+    let mut acc = S::from_i64(view.min_var_obj(col).ok_or(Error::DimensionMismatch)?.get());
+    let (rows, coeffs) = view.col_entries(col).ok_or(Error::DimensionMismatch)?;
+    for (&row, &coeff) in rows.iter().zip(coeffs) {
+        if coeff.is_zero() {
+            continue;
         }
+        let term = S::from_i64(coeff.get())
+            .checked_mul(dual.get(row).ok_or(Error::DimensionMismatch)?)
+            .ok_or(Error::ExactOverflow)?;
+        acc = acc.checked_sub(&term).ok_or(Error::ExactOverflow)?;
+    }
+    Ok(acc)
+}
+
+fn interval_violation<S: CertScalar>(value: &S, interval: &Interval<Coeff>) -> Result<S, Error> {
+    if let Endpoint::Finite(lo) = *interval.lower() {
+        let lo_s = S::from_i64(lo.get());
+        if *value < lo_s {
+            return lo_s.checked_sub(value).ok_or(Error::ExactOverflow);
+        }
+    }
+    if let Endpoint::Finite(hi) = *interval.upper() {
+        let hi_s = S::from_i64(hi.get());
+        if *value > hi_s {
+            return value.checked_sub(&hi_s).ok_or(Error::ExactOverflow);
+        }
+    }
+    Ok(S::zero())
+}
+
+fn dual_interval_term<S: CertScalar>(
+    mult: &S,
+    interval: &Interval<Coeff>,
+) -> Result<Option<S>, Error> {
+    if mult.is_zero() {
+        return Ok(Some(S::zero()));
+    }
+    let bound = if mult.is_positive() {
+        interval.lower().as_finite()
+    } else {
+        interval.upper().as_finite()
+    };
+    let Some(&finite) = bound else {
+        return Ok(None);
+    };
+    mult.checked_mul(&S::from_i64(finite.get()))
+        .map(Some)
+        .ok_or(Error::ExactOverflow)
+}
+
+fn exact_min_objective_with<S: CertScalar>(
+    view: WorkingView<'_>,
+    primal: &IndexVec<LpCol, S>,
+) -> Result<S, Error> {
+    if primal.len() != view.model().var_count() {
+        return Err(Error::DimensionMismatch);
+    }
+    let mut acc = S::from_i64(view.min_obj_offset().get());
+    for (col, x) in primal.iter() {
+        let coeff = view.min_var_obj(col).ok_or(Error::DimensionMismatch)?;
+        if coeff.is_zero() || x.is_zero() {
+            continue;
+        }
+        let term = S::from_i64(coeff.get())
+            .checked_mul(x)
+            .ok_or(Error::ExactOverflow)?;
+        acc = acc.checked_add(&term).ok_or(Error::ExactOverflow)?;
+    }
+    Ok(acc)
+}
+
+fn orient_sense<S: CertScalar>(sense: ObjSense, min_value: &S) -> Result<S, Error> {
+    match sense {
+        ObjSense::Minimize => Ok(min_value.clone()),
+        ObjSense::Maximize => min_value.checked_neg().ok_or(Error::ExactOverflow),
+    }
+}
+
+fn exact_objective_with<S: CertScalar>(
+    view: WorkingView<'_>,
+    primal: &IndexVec<LpCol, S>,
+) -> Result<CertValue, Error> {
+    let min_obj = exact_min_objective_with(view, primal)?;
+    Ok(orient_sense(view.sense(), &min_obj)?.to_cert_value())
+}
+
+/// Evaluates the exact objective value in the model's original sense.
+/// # Errors
+/// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or [`Error::ExactOverflow`].
+pub fn exact_objective(
+    view: WorkingView<'_>,
+    primal: &IndexVec<LpCol, CertValue>,
+) -> Result<CertValue, Error> {
+    escalate(
+        || Ok(narrow_vec(primal)?.map(|p| exact_objective_with(view, &p))),
         #[cfg(feature = "bigint")]
-        {
-            bigint::check_farkas_view(self.0, multipliers)
-        }
-        #[cfg(not(feature = "bigint"))]
-        {
-            Err(Error::ExactOverflow)
+        || exact_objective_with(view, &lift_vec_big(primal)?),
+    )
+}
+
+fn verify_optimality_with<S: CertScalar>(
+    view: WorkingView<'_>,
+    primal: &IndexVec<LpCol, S>,
+    dual: &IndexVec<LpRow, S>,
+) -> Result<ExactResiduals, Error> {
+    let model = view.model();
+    if primal.len() != model.var_count() || dual.len() != model.row_count() {
+        return Err(Error::DimensionMismatch);
+    }
+    let mut max_primal = S::zero();
+    for (col, x) in primal.iter() {
+        let viol = interval_violation(x, &view.var_bounds(col).ok_or(Error::DimensionMismatch)?)?;
+        if viol > max_primal {
+            max_primal = viol;
         }
     }
-
-    fn check_farkas_value(
-        self,
-        multipliers: &[(LpRow, Value)],
-    ) -> Result<(Vec<(LpRow, Value)>, Value), Error> {
-        let model = self.0.model();
-        let mut row_map: BTreeMap<LpRow, Value> = BTreeMap::new();
-        for &(row, value) in multipliers {
-            if row.index() >= model.row_count() {
-                return Err(Error::DimensionMismatch);
-            }
-            if row_map.insert(row, value).is_some() {
-                return Err(Error::DuplicateEntry);
-            }
+    for row in model.all_row_bounds().keys() {
+        let activity = exact_primal_activity(view, primal, row)?;
+        let viol = interval_violation(
+            &activity,
+            &view.row_bounds(row).ok_or(Error::DimensionMismatch)?,
+        )?;
+        if viol > max_primal {
+            max_primal = viol;
         }
-
-        let mut margin = Value::ZERO;
-        let mut canonical: Vec<(LpRow, Value)> = Vec::new();
-        let mut neg_at_y: BTreeMap<LpCol, Value> = BTreeMap::new();
-
-        for (row, y) in row_map {
-            if y.is_zero() {
-                continue;
-            }
-            let interval = self.0.row_bounds(row).ok_or(Error::DimensionMismatch)?;
-            let term =
-                Self::dual_interval_term(&y, &interval)?.ok_or(Error::InvalidCertificate {
-                    reason: CertFailure::FarkasRowSign,
-                })?;
-            margin = margin.checked_add(&term).ok_or(Error::ExactOverflow)?;
-            canonical.push((row, y));
-
-            let (cols, coeffs) = model.row(row).ok_or(Error::DimensionMismatch)?;
-            for (&col, &coeff) in cols.iter().zip(coeffs) {
-                if coeff == 0 {
-                    continue;
-                }
-                let contrib = Value::from_i64(coeff)
-                    .checked_mul(&y)
-                    .ok_or(Error::ExactOverflow)?
-                    .checked_neg()
-                    .ok_or(Error::ExactOverflow)?;
-                let entry = neg_at_y.entry(col).or_insert(Value::ZERO);
-                *entry = entry.checked_add(&contrib).ok_or(Error::ExactOverflow)?;
-            }
-        }
-
-        for (col, r_j) in neg_at_y {
-            if r_j.is_zero() {
-                continue;
-            }
-            let interval = self.0.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            let term =
-                Self::dual_interval_term(&r_j, &interval)?.ok_or(Error::InvalidCertificate {
-                    reason: CertFailure::FarkasVarSign,
-                })?;
-            margin = margin.checked_add(&term).ok_or(Error::ExactOverflow)?;
-        }
-
-        if margin <= Value::ZERO {
-            return Err(Error::InvalidCertificate {
-                reason: CertFailure::FarkasNonpositiveMargin,
-            });
-        }
-        Ok((canonical, margin))
     }
+    let mut max_dual = S::zero();
+    let mut dual_obj_min = S::from_i64(view.min_obj_offset().get());
+    for (row, y) in dual.iter() {
+        accumulate_dual_term(
+            y,
+            &view.row_bounds(row).ok_or(Error::DimensionMismatch)?,
+            &mut dual_obj_min,
+            &mut max_dual,
+        )?;
+    }
+    for col in model.all_var_bounds().keys() {
+        let rc = exact_reduced_cost(view, dual, col)?;
+        accumulate_dual_term(
+            &rc,
+            &view.var_bounds(col).ok_or(Error::DimensionMismatch)?,
+            &mut dual_obj_min,
+            &mut max_dual,
+        )?;
+    }
+    let duality_gap = exact_min_objective_with(view, primal)?
+        .checked_sub(&dual_obj_min)
+        .ok_or(Error::ExactOverflow)?;
+    Ok(ExactResiduals {
+        max_primal_violation: max_primal.to_cert_value(),
+        max_dual_violation: max_dual.to_cert_value(),
+        duality_gap: duality_gap.to_cert_value(),
+    })
+}
 
-    pub(super) fn check_unbounded_exact(
-        self,
-        base_primal: &IndexVec<LpCol, CertValue>,
-        direction: &[(LpCol, CertValue)],
-    ) -> Result<(Vec<(LpCol, CertValue)>, CertValue), Error> {
-        if let (Some(base_small), Some(dir_small)) =
-            (narrow_vec(base_primal)?, narrow_pairs(direction))
-        {
-            match self.check_unbounded_value(&base_small, &dir_small) {
-                Ok((canon, rate)) => return Ok((lift_pairs(&canon), CertValue::Small(rate))),
-                Err(Error::ExactOverflow) => {}
-                Err(err) => return Err(err),
-            }
+fn accumulate_dual_term<S: CertScalar>(
+    mult: &S,
+    iv: &Interval<Coeff>,
+    dual_obj_min: &mut S,
+    max_dual: &mut S,
+) -> Result<(), Error> {
+    if let Some(term) = dual_interval_term(mult, iv)? {
+        *dual_obj_min = dual_obj_min
+            .checked_add(&term)
+            .ok_or(Error::ExactOverflow)?;
+    } else {
+        let viol = mult.checked_abs().ok_or(Error::ExactOverflow)?;
+        if viol > *max_dual {
+            *max_dual = viol;
         }
+    }
+    Ok(())
+}
+
+/// Computes exact residuals against `view`, attempting 384-bit [`milp_exact::value::Value`] first
+/// and escalating to [`milp_exact::Rational`] strictly on overflow under `feature = "bigint"`.
+/// # Errors
+/// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or [`Error::ExactOverflow`].
+pub fn exact_residuals(
+    view: WorkingView<'_>,
+    primal: &IndexVec<LpCol, CertValue>,
+    dual: &IndexVec<LpRow, CertValue>,
+) -> Result<ExactResiduals, Error> {
+    escalate(
+        || {
+            Ok(match (narrow_vec(primal)?, narrow_vec(dual)?) {
+                (Some(p), Some(d)) => Some(verify_optimality_with(view, &p, &d)),
+                _ => None,
+            })
+        },
         #[cfg(feature = "bigint")]
-        {
-            bigint::check_unbounded_view(self.0, base_primal, direction)
-        }
-        #[cfg(not(feature = "bigint"))]
-        {
-            Err(Error::ExactOverflow)
-        }
-    }
+        || verify_optimality_with(view, &lift_vec_big(primal)?, &lift_vec_big(dual)?),
+    )
+}
 
-    fn check_unbounded_value(
-        self,
-        base_primal: &IndexVec<LpCol, Value>,
-        direction: &[(LpCol, Value)],
-    ) -> Result<(Vec<(LpCol, Value)>, Value), Error> {
-        let model = self.0.model();
-        if base_primal.len() != model.var_count() {
+fn verify_farkas_with<S: CertScalar>(
+    view: WorkingView<'_>,
+    dual_ray: &[(LpRow, S)],
+) -> Result<CertValue, Error> {
+    let model = view.model();
+    let mut margin = S::zero();
+    let mut seen = BTreeSet::new();
+    let mut neg_aty: BTreeMap<LpCol, S> = BTreeMap::new();
+    for (row, y) in dual_ray {
+        if row.index() >= model.row_count() {
             return Err(Error::DimensionMismatch);
         }
-        for (col, x) in base_primal.iter() {
-            let interval = self.0.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            if !Self::interval_violation(x, &interval)?.is_zero() {
-                return Err(Error::InvalidCertificate {
-                    reason: CertFailure::RayBaseVarInfeasible,
-                });
-            }
+        if !seen.insert(*row) {
+            return Err(Error::InvalidCertificate("duplicate row in farkas ray"));
         }
-        for row in model.row_bounds().keys() {
-            let interval = self.0.row_bounds(row).ok_or(Error::DimensionMismatch)?;
-            let activity = exact_primal_activity(model, base_primal, row)?;
-            if !Self::interval_violation(&activity, &interval)?.is_zero() {
-                return Err(Error::InvalidCertificate {
-                    reason: CertFailure::RayBaseRowInfeasible,
-                });
-            }
+        if y.is_zero() {
+            continue;
         }
-
-        let mut dir_map: BTreeMap<LpCol, Value> = BTreeMap::new();
-        for &(col, value) in direction {
-            if col.index() >= model.var_count() {
-                return Err(Error::DimensionMismatch);
-            }
-            if dir_map.insert(col, value).is_some() {
-                return Err(Error::DuplicateEntry);
-            }
-        }
-
-        let mut canonical: Vec<(LpCol, Value)> = Vec::new();
-        let mut row_dirs: BTreeMap<LpRow, Value> = BTreeMap::new();
-        let mut obj_rate = Value::ZERO;
-
-        for (col, d) in dir_map {
-            if d.is_zero() {
+        let term = dual_interval_term(y, &view.row_bounds(*row).ok_or(Error::DimensionMismatch)?)?
+            .ok_or(Error::InvalidCertificate(
+                "farkas ray lacks finite row bound",
+            ))?;
+        margin = margin.checked_add(&term).ok_or(Error::ExactOverflow)?;
+        let (cols, coeffs) = view.row_entries(*row).ok_or(Error::DimensionMismatch)?;
+        for (&col, &coeff) in cols.iter().zip(coeffs) {
+            if coeff.is_zero() {
                 continue;
             }
-            let interval = self.0.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            Self::check_recession_side(&d, &interval)?;
-            canonical.push((col, d));
-
-            let raw_c = model.obj_coeff(col).ok_or(Error::DimensionMismatch)?;
-            let term = Value::from_i64(raw_c)
-                .checked_mul(&d)
+            let delta = S::from_i64(coeff.get())
+                .checked_mul(y)
                 .ok_or(Error::ExactOverflow)?;
-            obj_rate = obj_rate.checked_add(&term).ok_or(Error::ExactOverflow)?;
-
-            let (rows, coeffs) = model.col(col).ok_or(Error::DimensionMismatch)?;
-            for (&row, &coeff) in rows.iter().zip(coeffs) {
-                if coeff == 0 {
-                    continue;
-                }
-                let contrib = Value::from_i64(coeff)
-                    .checked_mul(&d)
-                    .ok_or(Error::ExactOverflow)?;
-                let entry = row_dirs.entry(row).or_insert(Value::ZERO);
-                *entry = entry.checked_add(&contrib).ok_or(Error::ExactOverflow)?;
-            }
+            let entry = neg_aty.entry(col).or_insert_with(S::zero);
+            *entry = entry.checked_sub(&delta).ok_or(Error::ExactOverflow)?;
         }
-
-        if canonical.is_empty() {
-            return Err(Error::InvalidCertificate {
-                reason: CertFailure::RayZeroDirection,
-            });
+    }
+    for (col, r) in &neg_aty {
+        if r.is_zero() {
+            continue;
         }
+        let term = dual_interval_term(r, &view.var_bounds(*col).ok_or(Error::DimensionMismatch)?)?
+            .ok_or(Error::InvalidCertificate(
+                "farkas reduced ray lacks finite column bound",
+            ))?;
+        margin = margin.checked_add(&term).ok_or(Error::ExactOverflow)?;
+    }
+    if !margin.is_positive() {
+        return Err(Error::InvalidCertificate(
+            "farkas margin is not strictly positive",
+        ));
+    }
+    Ok(margin.to_cert_value())
+}
 
-        for (row, ad) in row_dirs {
-            if ad.is_zero() {
+pub(super) fn verify_farkas(
+    view: WorkingView<'_>,
+    dual_ray: &[(LpRow, CertValue)],
+) -> Result<CertValue, Error> {
+    escalate(
+        || Ok(narrow_pairs(dual_ray).map(|s| verify_farkas_with(view, &s))),
+        #[cfg(feature = "bigint")]
+        || verify_farkas_with(view, &lift_pairs_big(dual_ray)),
+    )
+}
+
+fn violates_ray_bound<S: CertScalar>(dir: &S, iv: &Interval<Coeff>) -> bool {
+    (dir.is_positive() && iv.upper().is_finite()) || (dir.is_negative() && iv.lower().is_finite())
+}
+
+fn verify_unbounded_with<S: CertScalar>(
+    view: WorkingView<'_>,
+    base_point: &IndexVec<LpCol, S>,
+    ray: &[(LpCol, S)],
+) -> Result<CertValue, Error> {
+    let model = view.model();
+    if base_point.len() != model.var_count() {
+        return Err(Error::DimensionMismatch);
+    }
+    for (col, x) in base_point.iter() {
+        if !interval_violation(x, &view.var_bounds(col).ok_or(Error::DimensionMismatch)?)?.is_zero()
+        {
+            return Err(Error::InvalidCertificate(
+                "base point violates variable bound",
+            ));
+        }
+    }
+    for row in model.all_row_bounds().keys() {
+        let activity = exact_primal_activity(view, base_point, row)?;
+        if !interval_violation(
+            &activity,
+            &view.row_bounds(row).ok_or(Error::DimensionMismatch)?,
+        )?
+        .is_zero()
+        {
+            return Err(Error::InvalidCertificate("base point violates row bound"));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut row_dirs: BTreeMap<LpRow, S> = BTreeMap::new();
+    let mut min_rate = S::zero();
+    let mut has_nonzero = false;
+    for (col, d) in ray {
+        if col.index() >= model.var_count() {
+            return Err(Error::DimensionMismatch);
+        }
+        if !seen.insert(*col) {
+            return Err(Error::InvalidCertificate(
+                "duplicate column in recession ray",
+            ));
+        }
+        if d.is_zero() {
+            continue;
+        }
+        has_nonzero = true;
+        if violates_ray_bound(d, &view.var_bounds(*col).ok_or(Error::DimensionMismatch)?) {
+            return Err(Error::InvalidCertificate(
+                "ray violates finite column bound",
+            ));
+        }
+        let c_min = view.min_var_obj(*col).ok_or(Error::DimensionMismatch)?;
+        if !c_min.is_zero() {
+            let term = S::from_i64(c_min.get())
+                .checked_mul(d)
+                .ok_or(Error::ExactOverflow)?;
+            min_rate = min_rate.checked_add(&term).ok_or(Error::ExactOverflow)?;
+        }
+        let (rows, coeffs) = view.col_entries(*col).ok_or(Error::DimensionMismatch)?;
+        for (&row, &coeff) in rows.iter().zip(coeffs) {
+            if coeff.is_zero() {
                 continue;
             }
-            let interval = self.0.row_bounds(row).ok_or(Error::DimensionMismatch)?;
-            Self::check_recession_side(&ad, &interval)?;
-        }
-
-        let is_improving = match model.sense() {
-            ObjSense::Minimize => obj_rate < Value::ZERO,
-            ObjSense::Maximize => obj_rate > Value::ZERO,
-        };
-        if !is_improving {
-            return Err(Error::InvalidCertificate {
-                reason: CertFailure::RayNotImproving,
-            });
-        }
-
-        Ok((canonical, obj_rate))
-    }
-
-    fn check_recession_side(dir: &Value, interval: &Interval<i64>) -> Result<(), Error> {
-        if dir > &Value::ZERO && interval.upper().is_finite() {
-            return Err(Error::InvalidCertificate {
-                reason: CertFailure::RayBlockedUpper,
-            });
-        }
-        if dir < &Value::ZERO && interval.lower().is_finite() {
-            return Err(Error::InvalidCertificate {
-                reason: CertFailure::RayBlockedLower,
-            });
-        }
-        Ok(())
-    }
-
-    fn interval_violation(value: &Value, interval: &Interval<i64>) -> Result<Value, Error> {
-        if let Endpoint::Finite(lo) = *interval.lower() {
-            let lo_val = Value::from_i64(lo);
-            if value < &lo_val {
-                return lo_val.checked_sub(value).ok_or(Error::ExactOverflow);
-            }
-        }
-        if let Endpoint::Finite(hi) = *interval.upper() {
-            let hi_val = Value::from_i64(hi);
-            if value > &hi_val {
-                return value.checked_sub(&hi_val).ok_or(Error::ExactOverflow);
-            }
-        }
-        Ok(Value::ZERO)
-    }
-
-    fn dual_interval_term(coef: &Value, interval: &Interval<i64>) -> Result<Option<Value>, Error> {
-        match coef.cmp(&Value::ZERO) {
-            Ordering::Equal => Ok(Some(Value::ZERO)),
-            Ordering::Greater => match *interval.lower() {
-                Endpoint::Finite(lo) => Ok(Some(
-                    coef.checked_mul(&Value::from_i64(lo))
-                        .ok_or(Error::ExactOverflow)?,
-                )),
-                Endpoint::Unbounded => Ok(None),
-            },
-            Ordering::Less => match *interval.upper() {
-                Endpoint::Finite(hi) => Ok(Some(
-                    coef.checked_mul(&Value::from_i64(hi))
-                        .ok_or(Error::ExactOverflow)?,
-                )),
-                Endpoint::Unbounded => Ok(None),
-            },
+            let delta = S::from_i64(coeff.get())
+                .checked_mul(d)
+                .ok_or(Error::ExactOverflow)?;
+            let entry = row_dirs.entry(row).or_insert_with(S::zero);
+            *entry = entry.checked_add(&delta).ok_or(Error::ExactOverflow)?;
         }
     }
+    if !has_nonzero {
+        return Err(Error::InvalidCertificate("recession ray is zero"));
+    }
+    for (row, dir) in &row_dirs {
+        if !dir.is_zero()
+            && violates_ray_bound(dir, &view.row_bounds(*row).ok_or(Error::DimensionMismatch)?)
+        {
+            return Err(Error::InvalidCertificate("ray violates finite row bound"));
+        }
+    }
+    if !min_rate.is_negative() {
+        return Err(Error::InvalidCertificate(
+            "ray objective rate does not improve",
+        ));
+    }
+    Ok(orient_sense(view.sense(), &min_rate)?.to_cert_value())
+}
+
+pub(super) fn verify_unbounded(
+    view: WorkingView<'_>,
+    base_point: &IndexVec<LpCol, CertValue>,
+    ray: &[(LpCol, CertValue)],
+) -> Result<CertValue, Error> {
+    escalate(
+        || {
+            Ok(match (narrow_vec(base_point)?, narrow_pairs(ray)) {
+                (Some(b), Some(r)) => Some(verify_unbounded_with(view, &b, &r)),
+                _ => None,
+            })
+        },
+        #[cfg(feature = "bigint")]
+        || verify_unbounded_with(view, &lift_vec_big(base_point)?, &lift_pairs_big(ray)),
+    )
 }

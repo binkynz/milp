@@ -84,30 +84,16 @@ layers = [
 ]
 
 [layer_dag.crates.milp_simplex]
-prefix = "engine"
-allow_same_rank = true
-root_layers = [
-    { rank = 0, module = "error" },
-    { rank = 0, module = "counter" },
-    { rank = 0, module = "slot" },
-    { rank = 0, module = "policy" },
-    { rank = 1, module = "model" },
-    { rank = 2, module = "cert" },
-    { rank = 4, module = "outcome" },
-    { rank = 4, module = "solve" },
-    { rank = 4, module = "session" },
-]
+allow_same_rank = false
 layers = [
-    { rank = 1, module = "scale" },
-    { rank = 1, module = "bound" },
-    { rank = 2, module = "factor" },
-    { rank = 2, module = "state" },
-    { rank = 2, module = "kernel" },
-    { rank = 2, module = "phase" },
+    { rank = 0, module = "types" },
+    { rank = 1, module = "lp" },
+    # planned:
+    { rank = 2, module = "basis" },
     { rank = 3, module = "presolve" },
-    { rank = 3, module = "primal" },
-    { rank = 3, module = "dual" },
+    { rank = 3, module = "simplex" },
     { rank = 3, module = "barrier" },
-    { rank = 3, module = "crossover" },
-    { rank = 3, module = "sifting" },
+    { rank = 4, module = "cert" },
+    # planned:
+    { rank = 5, module = "session" },
 ]
