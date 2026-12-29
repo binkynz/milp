@@ -93,6 +93,30 @@ impl BoundFlip {
     }
 }
 
+/// Active phase of primal simplex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimalPhase {
+    /// Minimizing the piecewise-linear sum of bound infeasibilities.
+    PhaseOne,
+    /// Optimizing the real objective over a primal-feasible basis.
+    PhaseTwo,
+}
+
+impl PrimalPhase {
+    /// Returns `true` during Phase I.
+    #[must_use]
+    pub(crate) const fn is_phase_one(self) -> bool {
+        matches!(self, Self::PhaseOne)
+    }
+}
+
+/// Active anti-cycling pricing mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PricingRule {
+    Weighted,
+    Bland,
+}
+
 /// Dirty-index threshold numerator (`3 * changed >= row_count` triggers a full rescan).
 const DIRTY_RESCAN_NUMERATOR: usize = 3;
 

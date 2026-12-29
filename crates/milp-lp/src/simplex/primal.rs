@@ -11,10 +11,9 @@ use milp_core::clock::RunControl;
 use milp_core::domain::BoundSide;
 use milp_core::units::PositiveFiniteF64;
 
-pub(super) use self::pricing::PrimalPhase;
 use self::pricing::{EnteringCol, PrimalStepChoice};
 use super::perturb::BoundPerturb;
-use super::pricing::Tolerances;
+use super::pricing::{PrimalPhase, Tolerances};
 use super::ratio::PrimalBreakpoint;
 use super::schedule::{LoopSchedule, OptimalAction, PivotAction, PivotObs, SingularAction};
 use super::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};

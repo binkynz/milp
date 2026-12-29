@@ -1,19 +1,16 @@
-//! Public session outcome, probe scratch, executed-engine tag, and read-only tableau facade types.
+//! Public session outcome, probe scratch, stats, and read-only tableau facade types.
 
 use milp_core::clock::{RunControl, StopKind, Work};
 use milp_core::coord::{CutId, LpCol, LpRow};
 use milp_core::domain::ObjSense;
 use milp_core::index::IndexVec;
 use milp_core::units::FiniteF64;
-use milp_core::util::{canonical_zero, i64_to_f64, total_eq_slice};
+use milp_core::util::{canonical_zero, i64_to_f64};
 use milp_exact::dyadic::mul_pow2;
 
-use super::warm::WarmSnapshot;
 use crate::basis::Status;
-use crate::cert::{
-    BasisMatrix, CertValue, DualFarkasCertificate, FarkasCertificate, OptimalityCertificate,
-    UnboundedRayCertificate,
-};
+use crate::cert::{BasisMatrix, CertValue};
+use crate::engine::{ExecutedEngine, WarmSnapshot};
 use crate::error::{Error, Stage};
 use crate::lp::{Col, ColumnKind, Position, ScaledLp, SharedLpCore, WorkingView};
 use crate::simplex::{EngineState, SimplexWorkspace};
@@ -25,17 +22,6 @@ pub enum LpRowSource {
     Base(LpRow),
     /// Dynamically appended cut row identified by its monotonic [`CutId`].
     Cut(CutId),
-}
-
-/// Concrete algorithmic engine that produced the most recent [`super::Session::solve`] outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ExecutedEngine {
-    /// Primal revised simplex method.
-    Primal,
-    /// Dual revised simplex method.
-    Dual,
-    /// Interior-point barrier method.
-    Barrier,
 }
 
 /// Deterministic summary statistics from the most recent [`super::Session::solve`] call.
@@ -76,119 +62,6 @@ impl ProbeScratch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-}
-
-/// Terminal or cooperatively stopped outcome returned by [`super::Session::solve`] and [`super::solve`].
-#[derive(Clone, Debug)]
-pub enum LpOutcome {
-    /// Exact certified optimal solution.
-    Optimal(OptimalityCertificate),
-    /// Exact certified Farkas proof of primal infeasibility.
-    Infeasible(FarkasCertificate),
-    /// Exact certified proof of primal unboundedness.
-    Unbounded(UnboundedRayCertificate),
-    /// Exact certified improving recession ray proving dual infeasibility without requiring a
-    /// feasible base point.
-    DualInfeasible(DualFarkasCertificate),
-    /// Execution halted cooperatively before reaching a terminal proof.
-    Stopped {
-        /// Reason execution stopped.
-        kind: StopKind,
-        /// Exact verified dual bound when an unperturbed dual-feasible iterate exists.
-        dual_bound: Option<CertValue>,
-        /// Unscaled primal values when all structural entries are finite.
-        primal: Option<IndexVec<LpCol, f64>>,
-    },
-}
-
-impl LpOutcome {
-    /// Constructs a validated [`Self::Stopped`] outcome, dropping `primal` if any entry is
-    /// non-finite so callers enforce primal finiteness in one place.
-    #[must_use]
-    pub fn stopped(
-        kind: StopKind,
-        dual_bound: Option<CertValue>,
-        primal: Option<IndexVec<LpCol, f64>>,
-    ) -> Self {
-        let primal = primal.filter(|vec| vec.as_slice().iter().all(|v| v.is_finite()));
-        Self::Stopped {
-            kind,
-            dual_bound,
-            primal,
-        }
-    }
-
-    /// Returns `true` when `self` carries an exact terminal proof certificate.
-    #[must_use]
-    pub const fn is_certified_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Optimal(_) | Self::Infeasible(_) | Self::Unbounded(_) | Self::DualInfeasible(_)
-        )
-    }
-
-    /// Optimal exact objective value when `self` is [`Self::Optimal`].
-    #[must_use]
-    pub const fn objective(&self) -> Option<&CertValue> {
-        match self {
-            Self::Optimal(cert) => Some(cert.objective()),
-            Self::Infeasible(_)
-            | Self::Unbounded(_)
-            | Self::DualInfeasible(_)
-            | Self::Stopped { .. } => None,
-        }
-    }
-
-    /// Cooperative stop reason when `self` is [`Self::Stopped`].
-    #[must_use]
-    pub const fn stop_kind(&self) -> Option<StopKind> {
-        match self {
-            Self::Stopped { kind, .. } => Some(*kind),
-            Self::Optimal(_)
-            | Self::Infeasible(_)
-            | Self::Unbounded(_)
-            | Self::DualInfeasible(_) => None,
-        }
-    }
-}
-
-fn eq_opt_primal(a: Option<&IndexVec<LpCol, f64>>, b: Option<&IndexVec<LpCol, f64>>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(va), Some(vb)) => total_eq_slice(va.as_slice(), vb.as_slice()),
-        (Some(_), None) | (None, Some(_)) => false,
-    }
-}
-
-impl PartialEq for LpOutcome {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Optimal(a), Self::Optimal(b)) => a == b,
-            (Self::Infeasible(a), Self::Infeasible(b)) => a == b,
-            (Self::Unbounded(a), Self::Unbounded(b)) => a == b,
-            (Self::DualInfeasible(a), Self::DualInfeasible(b)) => a == b,
-            (
-                Self::Stopped {
-                    kind: ka,
-                    dual_bound: da,
-                    primal: pa,
-                },
-                Self::Stopped {
-                    kind: kb,
-                    dual_bound: db,
-                    primal: pb,
-                },
-            ) => ka == kb && da == db && eq_opt_primal(pa.as_ref(), pb.as_ref()),
-            (
-                Self::Optimal(_)
-                | Self::Infeasible(_)
-                | Self::Unbounded(_)
-                | Self::DualInfeasible(_)
-                | Self::Stopped { .. },
-                _,
-            ) => false,
-        }
     }
 }
 
@@ -328,24 +201,29 @@ impl TableauView<'_> {
     }
 }
 
-pub(super) fn sense_oriented_dual_bound(
-    lp: &ScaledLp,
-    state: &EngineState,
-    view: WorkingView<'_>,
-    cost_exp: i8,
-) -> Result<FiniteF64, Error> {
-    let mut obj = 0.0_f64;
-    for (col, &x) in state.iterate.primal().iter() {
-        if let Some(c) = lp.min_cost(col) {
-            obj += c * x;
+impl ProbeBound {
+    pub(super) fn from_solved(
+        lp: &ScaledLp,
+        state: &EngineState,
+        view: WorkingView<'_>,
+        cost_exp: i8,
+    ) -> Result<Self, Error> {
+        let mut obj = 0.0_f64;
+        for (col, &x) in state.iterate.primal().iter() {
+            if let Some(c) = lp.min_cost(col) {
+                obj += c * x;
+            }
         }
+        let unscaled =
+            mul_pow2(obj, -i32::from(cost_exp)) + i64_to_f64(view.min_obj_offset().get());
+        let oriented = match view.sense() {
+            ObjSense::Minimize => unscaled,
+            ObjSense::Maximize => -unscaled,
+        };
+        let bound =
+            FiniteF64::new(canonical_zero(oriented)).map_err(|_| Error::NumericalFailure {
+                stage: Stage::Solve,
+            })?;
+        Ok(Self::DualBound(bound))
     }
-    let unscaled = mul_pow2(obj, -i32::from(cost_exp)) + i64_to_f64(view.min_obj_offset().get());
-    let oriented = match view.sense() {
-        ObjSense::Minimize => unscaled,
-        ObjSense::Maximize => -unscaled,
-    };
-    FiniteF64::new(canonical_zero(oriented)).map_err(|_| Error::NumericalFailure {
-        stage: Stage::Solve,
-    })
 }

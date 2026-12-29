@@ -1,14 +1,14 @@
-//! Exact basis-solve certification fallbacks and weak-duality stopped bound verification.
+//! Exact basis-solve certification fallbacks, rational/dyadic reconstruction helpers, and
+//! weak-duality stopped bound verification.
 
 use milp_core::clock::{RunControl, StopKind};
 use milp_core::coord::{LpCol, LpRow};
-use milp_core::domain::{Endpoint, Sign};
+use milp_core::domain::{Coeff, Endpoint, Sign};
 use milp_core::index::IndexVec;
 use milp_core::units::FiniteF64;
 use milp_core::util::i64_to_f64;
 use milp_exact::dyadic::mul_pow2;
 
-use super::{nonbasic_exact_value, reconstruct_vec};
 use crate::basis::{NonbasicStatus, Partition, Status};
 use crate::cert::{
     BasisMatrix, CertValue, DualFarkasCertificate, FarkasCertificate, OptimalityCertificate,
@@ -16,10 +16,20 @@ use crate::cert::{
 };
 use crate::error::Error;
 use crate::lp::{Col, ColumnKind, Position, Scaling, WorkingView};
-use crate::simplex::EngineState;
 
 const MAX_FARKAS_BASIS_CANDIDATES: usize = 8;
 const MAX_UNBOUNDED_BASIS_CANDIDATES: usize = 4;
+
+/// Borrowed simplex partition and scaled iterate vectors consumed by exact certification.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CertInput<'a> {
+    /// Active basis partition.
+    pub(crate) partition: &'a Partition,
+    /// Scaled primal iterate indexed by extended [`Col`].
+    pub(crate) primal: &'a IndexVec<Col, f64>,
+    /// Scaled minimization-oriented dual multipliers indexed by [`LpRow`].
+    pub(crate) dual: &'a IndexVec<LpRow, f64>,
+}
 
 pub(crate) struct BasisRhs {
     primal_rhs: IndexVec<LpRow, CertValue>,
@@ -40,7 +50,7 @@ impl BasisRhs {
                 .classify(var_count, row_count)
                 .ok_or(Error::DimensionMismatch)?;
             let bounds = view.col_bounds(col).ok_or(Error::DimensionMismatch)?;
-            let x = nonbasic_exact_value(bounds, nb)?;
+            let x = CertValue::from_i64(nb.resting_endpoint(bounds, Coeff::ZERO)?.get());
             if x.is_zero() {
                 continue;
             }
@@ -103,14 +113,14 @@ impl BasisRhs {
     pub(super) fn solve_farkas(
         view: WorkingView<'_>,
         scaling: &Scaling,
-        state: &EngineState,
+        input: CertInput<'_>,
         control: &mut RunControl<'_>,
     ) -> Result<Option<FarkasCertificate>, Error> {
         let (var_count, row_count) = (view.model().var_count(), view.model().row_count());
-        let partition = state.basis.partition();
+        let partition = input.partition;
         let mut cands = Vec::new();
         for (pos, &col) in partition.basic_cols().iter() {
-            let Some(scaled_x) = state.iterate.primal_val(col) else {
+            let Some(&scaled_x) = input.primal.get(col) else {
                 continue;
             };
             let x = match col.classify(var_count, row_count) {
@@ -363,14 +373,14 @@ impl BasisRhs {
     pub(crate) fn try_exact_dual_bound(
         view: WorkingView<'_>,
         scaling: &Scaling,
-        state: &EngineState,
+        input: CertInput<'_>,
         control: &mut RunControl<'_>,
     ) -> Result<Option<CertValue>, Error> {
         if view.model().row_count() == 0 {
             return Ok(None);
         }
-        if let Some(d_f64) = scaling.unscale_dual_vec(state.iterate.dual())
-            && let Some(dual) = reconstruct_vec(&d_f64, ReconMode::Rational)
+        if let Some(d_f64) = scaling.unscale_dual_vec(input.dual)
+            && let Some(dual) = ReconMode::Rational.reconstruct_vec(&d_f64)
             && let Some(bound) = Verifier::new(view).dual_bound(&dual)?
         {
             return Ok(Some(bound));
@@ -382,13 +392,13 @@ impl BasisRhs {
         ) {
             return Ok(None);
         }
-        let rhs = match Self::assemble(view, state.basis.partition()) {
+        let rhs = match Self::assemble(view, input.partition) {
             Ok(rhs) => rhs,
             Err(Error::ExactOverflow | Error::InvalidBound(_)) => return Ok(None),
             Err(err) => return Err(err),
         };
         let sparse_y = control.with_unbounded_iters(|sub_ctrl| {
-            BasisMatrix::extract(view, state.basis.partition().basic_cols().as_slice())?
+            BasisMatrix::extract(view, input.partition.basic_cols().as_slice())?
                 .solve_farkas(&rhs.dual_rhs, sub_ctrl)
         });
         let sparse_y = match sparse_y {

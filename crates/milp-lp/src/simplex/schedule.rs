@@ -6,7 +6,7 @@ use milp_core::units::FiniteF64;
 use milp_core::util::usize_to_u64;
 
 use super::EngineState;
-use super::ratio::BoundFlip;
+use super::pricing::{BoundFlip, PricingRule};
 use crate::basis::RefactorReason;
 use crate::lp::Col;
 
@@ -65,13 +65,6 @@ struct LoopLimits {
     max_clean_ups: u32,
     max_singular_retries: u32,
     max_logical_resets: u32,
-}
-
-/// Active anti-cycling pricing mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PricingRule {
-    Weighted,
-    Bland,
 }
 
 /// Pure sans-IO scheduler guaranteeing bounded recovery and livelock-free termination.

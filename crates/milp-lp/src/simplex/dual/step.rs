@@ -14,9 +14,8 @@ use crate::basis::{
 };
 use crate::error::{Error, Stage};
 use crate::lp::{ColumnKind, Position};
-use crate::simplex::pricing::Tolerances;
+use crate::simplex::pricing::{PricingRule, Tolerances};
 use crate::simplex::ratio::DualCandidate;
-use crate::simplex::schedule::PricingRule;
 use crate::simplex::weights::{WeightOutcome, WeightPivot, WeightState};
 use crate::simplex::{
     BfrtFlips, EngineState, PivotOutcome, PivotRequest, SimplexWorkspace, SolveContext,

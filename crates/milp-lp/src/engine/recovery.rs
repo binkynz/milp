@@ -2,17 +2,17 @@
 //! and numerical breakdowns using [`ProblemFrame`] and [`RecoveryRunner`].
 
 use milp_core::clock::{CounterFamily, Ops, RunControl};
-use milp_core::coord::{LpCol, LpRow};
+use milp_core::coord::LpCol;
 use milp_core::units::{OpenUnitF64, Peak, open_unit_f64};
 use milp_core::util::{f64_max, i64_to_f64, usize_to_u64};
 
-use super::LpOutcome;
-use super::certify::{CertResolution, Certifier};
-use super::concurrent::SimplexEngine;
+use super::dispatch::{SimplexEngine, SolveOutcome};
 use super::warm::WarmEngine;
 use crate::basis::{Basis, FactorPrecision, Partition};
+use crate::cert::LpOutcome;
+use crate::certify::{CertResolution, Certifier};
 use crate::error::{Error, Stage};
-use crate::lp::{Col, ScaledLp, Scaling, WorkingView};
+use crate::lp::{Col, ScaledLp, Scaling};
 use crate::policy::Policy;
 use crate::simplex::{ScaleDir, SimplexWorkspace, SolveContext};
 
@@ -124,7 +124,7 @@ impl RecoveryTracker {
         }
     }
 
-    pub(super) const fn finalize(self) -> Result<LpOutcome, Error> {
+    pub(super) const fn finalize(self) -> Result<SolveOutcome, Error> {
         let stage = match (self.saw_breakdown, self.last_outcome) {
             (Some(stage), _) | (None, FallbackOutcome::Breakdown(stage)) => stage,
             (None, FallbackOutcome::CertFailed | FallbackOutcome::DualInfeasible) => {
@@ -178,17 +178,18 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
         }
     }
 
-    /// Executes the declarative recovery ladder for `start`, updating `self.warm` in place.
+    /// Executes the declarative recovery ladder for `start`, updating `self.warm` in place and
+    /// returning the [`super::ExecutedEngine`] tag of the winning rung.
     ///
     /// For [`RecoveryTrigger::OptimalCertFailed`] under non-identity scaling, performs one
     /// `O(nnz)` scaled-vs-unscaled residual check; when the scaled iterate is tight while the
     /// unscaled residual is large, jumps straight to [`RecoveryRung::UnscaledWarmPolish`] before
     /// paying for expensive precision rungs.
-    pub(super) fn run(&mut self, start: RecoveryStart) -> Result<LpOutcome, Error> {
+    pub(super) fn run(&mut self, start: RecoveryStart) -> Result<SolveOutcome, Error> {
         let mut tracker = RecoveryTracker::new(start.trigger);
         let mut active_engine = start.engine;
         let mut active_policy = *self.frame.ctx.policy;
-        let mut skip_polish = false;
+        let mut skip_polish = self.frame.scaling.limit() == 0;
 
         if matches!(start.trigger, RecoveryTrigger::OptimalCertFailed)
             && self.frame.scaling.limit() > 0
@@ -200,7 +201,9 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
                 Ok(true) => {
                     skip_polish = true;
                     match self.run_unscaled_polish(active_engine, &active_policy)? {
-                        CertResolution::Done(lp_outcome) => return Ok(lp_outcome),
+                        CertResolution::Done(lp_outcome) => {
+                            return Ok(SolveOutcome::new(lp_outcome, active_engine.executed_tag()));
+                        }
                         CertResolution::ExactOverflow => return Err(Error::ExactOverflow),
                         CertResolution::OptimalCertFailed => {
                             tracker.note(FallbackOutcome::CertFailed);
@@ -215,12 +218,15 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
                 }
                 Ok(false) => {}
                 Err(Error::LimitReached(stop)) => {
-                    return Ok(LpOutcome::stopped(
-                        stop,
-                        None,
-                        self.frame
-                            .scaling
-                            .unscale_primal_vec(self.warm.engine().iterate.primal()),
+                    return Ok(SolveOutcome::new(
+                        LpOutcome::stopped(
+                            stop,
+                            None,
+                            self.frame
+                                .scaling
+                                .unscale_primal_vec(self.warm.engine().iterate.primal()),
+                        ),
+                        active_engine.executed_tag(),
                     ));
                 }
                 Err(err) => return Err(err),
@@ -232,44 +238,63 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
                 continue;
             }
             if let Some(stop) = self.control.check_stop() {
-                return Ok(LpOutcome::stopped(
-                    stop,
-                    None,
-                    self.frame
-                        .scaling
-                        .unscale_primal_vec(self.warm.engine().iterate.primal()),
+                return Ok(SolveOutcome::new(
+                    LpOutcome::stopped(
+                        stop,
+                        None,
+                        self.frame
+                            .scaling
+                            .unscale_primal_vec(self.warm.engine().iterate.primal()),
+                    ),
+                    active_engine.executed_tag(),
                 ));
             }
-            let outcome = match rung {
+            let (rung_engine, outcome) = match rung {
                 RecoveryRung::TightenDualTol(tol) => {
                     if tol.get().total_cmp(&active_policy.dual_tol()).is_lt() {
                         active_policy = active_policy.with_dual_tol_checked(tol);
                     }
-                    self.run_certified(active_engine, &active_policy)?
+                    (
+                        active_engine,
+                        self.run_certified(active_engine, &active_policy)?,
+                    )
                 }
                 RecoveryRung::EscalateMarkowitz(tol) => {
                     if tol.get().total_cmp(&active_policy.markowitz_tol()).is_gt() {
                         active_policy = active_policy.with_markowitz_tol_checked(tol);
                     }
-                    self.run_escalated_markowitz(active_engine, &active_policy)?
+                    (
+                        active_engine,
+                        self.run_escalated_markowitz(active_engine, &active_policy)?,
+                    )
                 }
                 RecoveryRung::EscalatePrecisionDd => {
                     self.warm.set_precision(FactorPrecision::Dd);
-                    self.run_certified(active_engine, &active_policy)?
+                    (
+                        active_engine,
+                        self.run_certified(active_engine, &active_policy)?,
+                    )
                 }
-                RecoveryRung::UnscaledWarmPolish => {
-                    self.run_unscaled_polish(active_engine, &active_policy)?
-                }
+                RecoveryRung::UnscaledWarmPolish => (
+                    active_engine,
+                    self.run_unscaled_polish(active_engine, &active_policy)?,
+                ),
                 RecoveryRung::AlternateSimplex => {
                     active_engine = active_engine.alternate();
-                    self.run_certified(active_engine, &active_policy)?
+                    (
+                        active_engine,
+                        self.run_certified(active_engine, &active_policy)?,
+                    )
                 }
                 RecoveryRung::ColdAlternateSimplex => {
-                    self.run_cold_alternate(start.engine.alternate())?
+                    let alt = start.engine.alternate();
+                    (alt, self.run_cold_alternate(alt)?)
                 }
             };
             match outcome {
-                CertResolution::Done(lp_outcome) => return Ok(lp_outcome),
+                CertResolution::Done(lp_outcome) => {
+                    return Ok(SolveOutcome::new(lp_outcome, rung_engine.executed_tag()));
+                }
                 CertResolution::ExactOverflow => return Err(Error::ExactOverflow),
                 CertResolution::OptimalCertFailed => tracker.note(FallbackOutcome::CertFailed),
                 CertResolution::DualInfeasibleUncertified => {
@@ -289,7 +314,7 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
         engine: SimplexEngine,
         policy: &Policy,
     ) -> Result<CertResolution, Error> {
-        self.warm.reset_factor_with_policy(policy);
+        self.warm.reset_factor();
         self.run_certified(engine, policy)
     }
 
@@ -300,8 +325,12 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
     ) -> Result<CertResolution, Error> {
         let next_ctx = self.frame.with_policy(policy);
         let phase = self.warm.run(engine, next_ctx, self.ws, self.control)?;
-        Certifier::new(self.frame.ctx.view, self.frame.scaling, self.warm.engine())
-            .certify(phase, self.control)
+        Certifier::new(
+            self.frame.ctx.view,
+            self.frame.scaling,
+            self.warm.cert_input(),
+        )
+        .certify(phase, self.control)
     }
 
     /// Restarts from a fresh logical basis in [`FactorPrecision::F64`] as a clean last-resort run.
@@ -311,8 +340,12 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
     ) -> Result<CertResolution, Error> {
         let mut cold_warm = WarmEngine::logical(self.frame.ctx.view, self.frame.ctx.policy)?;
         let phase = cold_warm.run(engine, self.frame.ctx, self.ws, self.control)?;
-        let res = Certifier::new(self.frame.ctx.view, self.frame.scaling, cold_warm.engine())
-            .certify(phase, self.control)?;
+        let res = Certifier::new(
+            self.frame.ctx.view,
+            self.frame.scaling,
+            cold_warm.cert_input(),
+        )
+        .certify(phase, self.control)?;
         if matches!(&res, CertResolution::Done(_)) {
             self.warm.replace_with(cold_warm);
         }
@@ -333,7 +366,7 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
         polish_basis.set_precision(self.warm.basis().precision());
         let mut polish_warm = if self.frame.scaling.limit() == 0 {
             let mut cloned = self.warm.clone();
-            cloned.reset_factor_with_policy(policy);
+            cloned.reset_factor();
             cloned
         } else {
             WarmEngine::from_basis(polish_basis, policy)?
@@ -347,7 +380,7 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
         )?;
         let polish_ctx = SolveContext::new(&id_lp, self.frame.ctx.view, policy);
         let phase = polish_warm.run(engine, polish_ctx, self.ws, self.control)?;
-        let res = Certifier::new(self.frame.ctx.view, &id_scaling, polish_warm.engine())
+        let res = Certifier::new(self.frame.ctx.view, &id_scaling, polish_warm.cert_input())
             .certify(phase, self.control)?;
         if matches!(&res, CertResolution::Done(_)) {
             let next_ctx = self.frame.with_policy(policy);
@@ -371,22 +404,20 @@ impl ProblemFrame<'_> {
         warm: &WarmEngine,
         control: &mut RunControl<'_>,
     ) -> Result<bool, Error> {
-        let frame = self;
-        let scan_ops = frame
+        let scan_ops = self
             .ctx
             .lp
             .by_col()
             .nnz()
-            .saturating_add(frame.ctx.lp.row_count())
-            .saturating_add(frame.ctx.lp.var_count())
+            .saturating_add(self.ctx.lp.row_count())
+            .saturating_add(self.ctx.lp.var_count())
             .saturating_mul(2)
             .max(1);
         control.charge_ops_or_stop(CounterFamily::Scan, Ops::new(usize_to_u64(scan_ops)))?;
-        let Some(scaled_res) = scaled_max_rel_residual(frame.ctx.lp, warm)? else {
+        let Some(scaled_res) = self.scaled_max_rel_residual(warm)? else {
             return Ok(true);
         };
-        let Some(unscaled_res) = unscaled_max_rel_residual(frame.ctx.view, frame.scaling, warm)
-        else {
+        let Some(unscaled_res) = self.unscaled_max_rel_residual(warm) else {
             return Ok(true);
         };
         Ok(scaled_res.total_cmp(&1e-6).is_le()
@@ -395,110 +426,97 @@ impl ProblemFrame<'_> {
                 .total_cmp(&(100.0 * f64_max(scaled_res, 1e-12)))
                 .is_gt())
     }
-}
 
-fn scaled_max_rel_residual(lp: &ScaledLp, warm: &WarmEngine) -> Result<Option<f64>, Error> {
-    let var_count = lp.var_count();
-    let row_count = lp.row_count();
-    let it = warm.iterate();
-    let mut p_peak = Peak::ZERO;
-    let mut d_peak = Peak::ZERO;
-    let mut c_peak = Peak::ZERO;
-    for r in 0..row_count {
-        let Ok(row_u32) = u32::try_from(r) else {
-            return Ok(None);
+    fn scaled_max_rel_residual(self, warm: &WarmEngine) -> Result<Option<f64>, Error> {
+        let lp = self.ctx.lp;
+        let var_count = lp.var_count();
+        let it = warm.iterate();
+        let p_peak = match it.max_primal_residual(lp) {
+            Ok(v) => v.get(),
+            Err(Error::NumericalFailure { .. }) => return Ok(None),
+            Err(err) => return Err(err),
         };
-        let row = LpRow::new(row_u32);
-        let log_col = Col::logical(var_count, row)?;
-        let (Some(&slack), Some((cols, vals))) = (it.primal().get(log_col), lp.row(row)) else {
-            return Ok(None);
-        };
-        let mut act = -slack;
-        for (&lp_col, &a) in cols.iter().zip(vals) {
-            let Some(&xv) = it.primal().get(Col::new(lp_col.get())) else {
+        let mut d_peak = Peak::ZERO;
+        let mut c_peak = Peak::ZERO;
+        for c in 0..var_count {
+            let Ok(col_u32) = u32::try_from(c) else {
                 return Ok(None);
             };
-            act += a * xv;
-        }
-        p_peak.raise(act.abs());
-    }
-    for c in 0..var_count {
-        let Ok(col_u32) = u32::try_from(c) else {
-            return Ok(None);
-        };
-        let lp_col = LpCol::new(col_u32);
-        let col = Col::new(lp_col.get());
-        let (Some(cost), Some((rows, vals)), Some(&rc_cur)) = (
-            lp.min_cost(col),
-            lp.col(lp_col),
-            it.reduced_costs().get(col),
-        ) else {
-            return Ok(None);
-        };
-        c_peak.raise(cost.abs());
-        let mut rc = cost;
-        for (&row, &a) in rows.iter().zip(vals) {
-            let Some(&yv) = it.dual().get(row) else {
+            let lp_col = LpCol::new(col_u32);
+            let col = Col::new(lp_col.get());
+            let (Some(cost), Some((rows, vals)), Some(&rc_cur)) = (
+                lp.min_cost(col),
+                lp.col(lp_col),
+                it.reduced_costs().get(col),
+            ) else {
                 return Ok(None);
             };
-            rc -= a * yv;
+            c_peak.raise(cost.abs());
+            let mut rc = cost;
+            for (&row, &a) in rows.iter().zip(vals) {
+                let Some(&yv) = it.dual().get(row) else {
+                    return Ok(None);
+                };
+                rc -= a * yv;
+            }
+            d_peak.raise((rc - rc_cur).abs());
         }
-        d_peak.raise((rc - rc_cur).abs());
+        let res = f64_max(p_peak, d_peak.get() / (1.0 + c_peak.get()));
+        Ok(res.is_finite().then_some(res))
     }
-    let res = f64_max(p_peak.get(), d_peak.get() / (1.0 + c_peak.get()));
-    Ok(res.is_finite().then_some(res))
-}
 
-fn unscaled_max_rel_residual(
-    view: WorkingView<'_>,
-    scaling: &Scaling,
-    warm: &WarmEngine,
-) -> Option<f64> {
-    let model = view.model();
-    let primal = scaling.unscale_primal_vec(warm.engine().iterate.primal())?;
-    let dual = scaling.unscale_dual_vec(warm.engine().iterate.dual())?;
-    let mut p_peak = Peak::ZERO;
-    let mut b_peak = Peak::ZERO;
-    let mut d_peak = Peak::ZERO;
-    let mut c_peak = Peak::ZERO;
-    for row in model.all_row_bounds().keys() {
-        let (cols, coeffs) = model.row(row)?;
-        let mut act = 0.0_f64;
-        for (&col, &a) in cols.iter().zip(coeffs) {
-            act += i64_to_f64(a.get()) * (*primal.get(col)?);
+    fn unscaled_max_rel_residual(self, warm: &WarmEngine) -> Option<f64> {
+        let view = self.ctx.view;
+        let model = view.model();
+        let primal = self
+            .scaling
+            .unscale_primal_vec(warm.engine().iterate.primal())?;
+        let dual = self
+            .scaling
+            .unscale_dual_vec(warm.engine().iterate.dual())?;
+        let mut p_peak = Peak::ZERO;
+        let mut b_peak = Peak::ZERO;
+        let mut d_peak = Peak::ZERO;
+        let mut c_peak = Peak::ZERO;
+        for row in model.all_row_bounds().keys() {
+            let (cols, coeffs) = model.row(row)?;
+            let mut act = 0.0_f64;
+            for (&col, &a) in cols.iter().zip(coeffs) {
+                act += i64_to_f64(a.get()) * (*primal.get(col)?);
+            }
+            let iv = view.row_bounds(row)?;
+            if let Some(lo) = iv.lower().as_finite() {
+                let lv = i64_to_f64(lo.get());
+                b_peak.raise(lv.abs());
+                p_peak.raise(f64_max(lv - act, 0.0));
+            }
+            if let Some(hi) = iv.upper().as_finite() {
+                let hv = i64_to_f64(hi.get());
+                b_peak.raise(hv.abs());
+                p_peak.raise(f64_max(act - hv, 0.0));
+            }
         }
-        let iv = view.row_bounds(row)?;
-        if let Some(lo) = iv.lower().as_finite() {
-            let lv = i64_to_f64(lo.get());
-            b_peak.raise(lv.abs());
-            p_peak.raise(f64_max(lv - act, 0.0));
+        for col in model.all_var_bounds().keys() {
+            let cost = i64_to_f64(view.min_var_obj(col)?.get());
+            c_peak.raise(cost.abs());
+            let mut rc = cost;
+            let (rows, coeffs) = model.col(col)?;
+            for (&row, &a) in rows.iter().zip(coeffs) {
+                rc -= i64_to_f64(a.get()) * (*dual.get(row)?);
+            }
+            let iv = view.var_bounds(col)?;
+            if iv.lower().as_finite().is_some() && iv.upper().as_finite().is_none() {
+                d_peak.raise(f64_max(-rc, 0.0));
+            } else if iv.upper().as_finite().is_some() && iv.lower().as_finite().is_none() {
+                d_peak.raise(f64_max(rc, 0.0));
+            } else if iv.lower().as_finite().is_none() && iv.upper().as_finite().is_none() {
+                d_peak.raise(rc.abs());
+            }
         }
-        if let Some(hi) = iv.upper().as_finite() {
-            let hv = i64_to_f64(hi.get());
-            b_peak.raise(hv.abs());
-            p_peak.raise(f64_max(act - hv, 0.0));
-        }
+        let res = f64_max(
+            p_peak.get() / (1.0 + b_peak.get()),
+            d_peak.get() / (1.0 + c_peak.get()),
+        );
+        res.is_finite().then_some(res)
     }
-    for col in model.all_var_bounds().keys() {
-        let cost = i64_to_f64(view.min_var_obj(col)?.get());
-        c_peak.raise(cost.abs());
-        let mut rc = cost;
-        let (rows, coeffs) = model.col(col)?;
-        for (&row, &a) in rows.iter().zip(coeffs) {
-            rc -= i64_to_f64(a.get()) * (*dual.get(row)?);
-        }
-        let iv = view.var_bounds(col)?;
-        if iv.lower().as_finite().is_some() && iv.upper().as_finite().is_none() {
-            d_peak.raise(f64_max(-rc, 0.0));
-        } else if iv.upper().as_finite().is_some() && iv.lower().as_finite().is_none() {
-            d_peak.raise(f64_max(rc, 0.0));
-        } else if iv.lower().as_finite().is_none() && iv.upper().as_finite().is_none() {
-            d_peak.raise(rc.abs());
-        }
-    }
-    let res = f64_max(
-        p_peak.get() / (1.0 + b_peak.get()),
-        d_peak.get() / (1.0 + c_peak.get()),
-    );
-    res.is_finite().then_some(res)
 }

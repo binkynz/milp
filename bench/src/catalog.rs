@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::digest::Digest;
-use crate::reference::{KochOptimum, MiplibBound};
+use crate::reference::{MiplibBound, NetlibRef};
 
 crate::define_tag_enum! {
     /// Intrinsic sub-suite group in `manifests/netlib.tsv`.
@@ -18,6 +18,8 @@ crate::define_tag_enum! {
         Netlib => "netlib",
         /// Kennington LP collection.
         Kennington => "kennington",
+        /// Netlib infeasible LP collection.
+        Infeas => "infeas",
     }
 }
 
@@ -67,12 +69,17 @@ impl Selector {
         }
     }
 
-    /// Returns `true` when `item` matches this selector by name or [`NetlibGroup`].
+    /// Returns `true` when `item` matches this selector by name, [`NetlibGroup`], or status tag.
     #[must_use]
     pub fn matches_netlib(&self, item: &NetlibItem) -> bool {
-        self.tokens
-            .as_ref()
-            .is_none_or(|set| set.contains(&item.name) || set.contains(item.group.as_str()))
+        self.tokens.as_ref().is_none_or(|set| {
+            set.contains(&item.name)
+                || set.contains(item.group.as_str())
+                || item
+                    .reference
+                    .as_ref()
+                    .is_some_and(|r| set.contains(r.status_tag()))
+        })
     }
 
     /// Returns `true` when `item` matches this selector by name, [`MiplibClass`], or status tag.
@@ -141,8 +148,8 @@ pub struct NetlibItem {
     pub fetched_digest: Digest,
     /// Expected digest of the expanded plain-text MPS file.
     pub mps_digest: Digest,
-    /// Validated published optimum, if available.
-    pub optimum: Option<KochOptimum>,
+    /// Validated published reference (optimal value or infeasibility), if available.
+    pub reference: Option<NetlibRef>,
 }
 
 /// Validated catalog of Netlib LP + Kennington instances.
@@ -196,7 +203,7 @@ impl Netlib {
                 url: (*url).to_owned(),
                 fetched_digest: Digest::parse(sha_f),
                 mps_digest: Digest::parse(sha_m),
-                optimum: (*val != "-").then(|| KochOptimum::parse(val)),
+                reference: (*val != "-").then(|| NetlibRef::parse(val)),
             }
         });
         Self { items }

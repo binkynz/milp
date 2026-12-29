@@ -11,6 +11,7 @@ use flate2::write::GzEncoder;
 
 use crate::catalog::{MiplibItem, NetlibItem};
 use crate::emps::Emps;
+use crate::netlib_gen::NetlibGen;
 
 /// Outcome of fetching a single catalog item into the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +128,7 @@ impl Cache {
         let raw_path = [
             dir.join(&item.name),
             dir.join("lp-data").join(&item.name),
+            dir.join("infeas").join(&item.name),
             dir.join(format!("{}.gz", item.name)),
             dir.join("kennington").join(format!("{}.gz", item.name)),
         ]
@@ -136,12 +138,7 @@ impl Cache {
         if !item.fetched_digest.matches(&bytes) {
             return None;
         }
-        let compressed = if Self::is_gz(&raw_path) {
-            Self::try_gunzip(&bytes)?
-        } else {
-            String::from_utf8(bytes).ok()?
-        };
-        let expanded = Emps::expand(&compressed);
+        let expanded = Self::try_expand_netlib_raw(item, &bytes, Self::is_gz(&raw_path))?;
         item.mps_digest
             .matches(expanded.as_bytes())
             .then_some(expanded)
@@ -192,14 +189,7 @@ impl Cache {
         let tmp_raw = dir.join(format!(".{}.raw.tmp", item.name));
         let raw_bytes = Self::download(&item.url, &tmp_raw);
         item.fetched_digest.verify(&item.name, &raw_bytes);
-        let compressed = if Self::is_gz(Path::new(&item.url)) {
-            Self::try_gunzip(&raw_bytes)
-                .unwrap_or_else(|| panic!("failed to decompress `{}`", item.url))
-        } else {
-            String::from_utf8(raw_bytes)
-                .unwrap_or_else(|err| panic!("invalid UTF-8 in `{}`: {err}", item.url))
-        };
-        let mps_text = Emps::expand(&compressed);
+        let mps_text = Self::expand_netlib_raw(item, &raw_bytes, Self::is_gz(Path::new(&item.url)));
         item.mps_digest.verify(&item.name, mps_text.as_bytes());
         let tmp_gz = dir.join(format!(".{}.mps.gz.tmp", item.name));
         let final_gz = dir.join(format!("{}.mps.gz", item.name));
@@ -288,6 +278,38 @@ impl Cache {
             fs::read(tmp).unwrap_or_else(|err| panic!("failed to read `{}`: {err}", tmp.display()));
         Self::remove_temp(tmp);
         bytes
+    }
+
+    fn try_expand_netlib_raw(item: &NetlibItem, raw_bytes: &[u8], is_gz: bool) -> Option<String> {
+        let text = if is_gz {
+            Self::try_gunzip(raw_bytes)?
+        } else {
+            String::from_utf8(raw_bytes.to_vec()).ok()?
+        };
+        Some(Self::expand_netlib_text(&item.url, &text))
+    }
+
+    fn expand_netlib_raw(item: &NetlibItem, raw_bytes: &[u8], is_gz: bool) -> String {
+        let text = if is_gz {
+            Self::try_gunzip(raw_bytes)
+                .unwrap_or_else(|| panic!("failed to decompress `{}`", item.url))
+        } else {
+            String::from_utf8(raw_bytes.to_vec())
+                .unwrap_or_else(|err| panic!("invalid UTF-8 in `{}`: {err}", item.url))
+        };
+        Self::expand_netlib_text(&item.url, &text)
+    }
+
+    fn expand_netlib_text(url: &str, text: &str) -> String {
+        if url.ends_with("/stocfor3") {
+            NetlibGen::expand_stocfor3(text)
+        } else if url.ends_with("/truss") {
+            NetlibGen::expand_truss(text)
+        } else if url.contains("/generators/qap/data.") {
+            NetlibGen::expand_qap(text)
+        } else {
+            Emps::expand(text)
+        }
     }
 
     fn is_gz(path: &Path) -> bool {

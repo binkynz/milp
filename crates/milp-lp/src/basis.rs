@@ -10,6 +10,7 @@ mod pivot;
 mod solve;
 #[cfg(test)]
 mod tests;
+mod types;
 
 use milp_core::clock::{CounterFamily, Ops, RunControl};
 use milp_core::coord::LpRow;
@@ -21,80 +22,26 @@ use milp_core::units::PositiveFiniteF64;
 use milp_core::util::usize_to_u64;
 
 pub(crate) use self::crash::{CrashMode, build_crash_basis_metered};
+use self::dd::{DdBasis, DdSystem};
 pub(crate) use self::lu::LuWork;
-use self::lu::{FactorPrecisionState, FactorResult, Factorization, MarkowitzTier};
+use self::lu::{FactorResult, Factorization, MarkowitzTier};
 pub(crate) use self::partition::{BasisProjector, Partition};
 pub use self::partition::{BasisSnapshot, NonbasicStatus, Status};
-use self::pivot::RepairCtx;
+use self::pivot::{FactorSlot, RepairCtx};
 pub(crate) use self::pivot::{
-    FactorPrecision, FloorPivot, PivotFtranIo, PivotOutcome, PivotSpec, RefactorReason, RepairMode,
-    RepairReport, RepairedSlot, SpikeSource,
+    FloorPivot, PivotFtranIo, PivotOutcome, PivotSpec, RepairReport, RepairedSlot,
 };
 pub(crate) use self::solve::SolveScratch;
+use self::types::FactorGen;
+pub(crate) use self::types::{FactorPrecision, RefactorReason, RepairMode, SpikeSource};
 use crate::error::{Error, PolicyError, Stage};
-use crate::lp::{Col, ColumnKind, Position, ScaledLp, WorkingView, charge_factor_flops};
+use crate::lp::{
+    Col, ColumnKind, Position, ScaledLp, ScaledRange, WorkingView, charge_factor_flops,
+};
 use crate::policy::Policy;
 
 const MAX_REPAIR_ROUNDS: usize = 4;
 const CLEAN_REFACTOR_DECAY: u32 = 8;
-
-/// Monotonic generation tag distinguishing loaded factorizations and eta updates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) struct FactorGen(u64);
-
-impl FactorGen {
-    #[must_use]
-    pub(super) const fn next(self) -> Self {
-        Self(self.0.wrapping_add(1))
-    }
-}
-
-/// Sparsity classification of a post-`L`/eta spike vector produced by `ftran_lower_and_etas`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SpikeSparsity {
-    Sparse,
-    Dense,
-}
-
-/// Coupled factorization state making "unfactored without reason" unrepresentable.
-#[derive(Clone, Debug)]
-enum FactorSlot {
-    Unfactored(RefactorReason),
-    Factored {
-        factor: Box<Factorization>,
-        stale: Option<RefactorReason>,
-    },
-}
-
-impl FactorSlot {
-    const fn factor(&self) -> Option<&Factorization> {
-        match self {
-            Self::Unfactored(_) => None,
-            Self::Factored { factor, .. } => Some(factor),
-        }
-    }
-
-    fn factor_mut(&mut self) -> Option<&mut Factorization> {
-        match self {
-            Self::Unfactored(_) => None,
-            Self::Factored { factor, .. } => Some(factor),
-        }
-    }
-
-    const fn refactor_reason(&self) -> Option<RefactorReason> {
-        match self {
-            Self::Unfactored(reason) => Some(*reason),
-            Self::Factored { stale, .. } => *stale,
-        }
-    }
-
-    fn mark_stale(&mut self, reason: RefactorReason) {
-        match self {
-            Self::Unfactored(cur) => *cur = reason,
-            Self::Factored { stale, .. } => *stale = Some(reason),
-        }
-    }
-}
 
 /// Single-owner basis pairing a [`Partition`] with its sparse LU factor, Forrest-Tomlin etas,
 /// and refactor diagnostics. Heavy refactorization scratch lives in [`LuWork`].
@@ -184,12 +131,76 @@ impl Basis {
         self.partition.set_nonbasic_status(col, status)
     }
 
+    /// Clamps a single nonbasic column's status to one valid for `range` in `O(1)` without
+    /// invalidating cached LU factors.
+    /// # Errors
+    /// Propagates errors from [`Partition::sanitize_col_status`].
+    pub(crate) fn sanitize_col_status(
+        &mut self,
+        col: Col,
+        range: ScaledRange,
+    ) -> Result<(), Error> {
+        self.partition.sanitize_col_status(col, range)
+    }
+
     /// Clamps every nonbasic status in the partition to a valid status for `lp` without
     /// invalidating cached LU factors.
     /// # Errors
     /// Propagates capacity or partition errors.
     pub(crate) fn sanitize_nonbasic_statuses(&mut self, lp: &ScaledLp) -> Result<(), Error> {
         self.partition.sanitize_nonbasic_statuses(lp)
+    }
+
+    /// Returns `true` when `pos` was flagged singular or repaired on the latest refactor.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_singular_slot(&self, pos: Position) -> bool {
+        self.singular_slots.contains(pos)
+    }
+
+    /// Returns `true` when a full refactorization is recommended or required.
+    #[must_use]
+    pub(crate) const fn need_refactor(&self) -> bool {
+        self.factor_slot.refactor_reason().is_some()
+    }
+
+    /// Active [`RefactorReason`], if any.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn refactor_reason(&self) -> Option<RefactorReason> {
+        self.factor_slot.refactor_reason()
+    }
+
+    /// Number of Forrest-Tomlin row etas applied since the last refactorization.
+    #[must_use]
+    pub(crate) fn eta_count(&self) -> usize {
+        self.factor_slot
+            .factor()
+            .map_or(0, Factorization::eta_count)
+    }
+
+    /// Active Markowitz threshold used by the current factorization, if loaded.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn factor_markowitz_tol(&self) -> Option<f64> {
+        self.factor_slot.factor().map(|f| f.active_markowitz_tol)
+    }
+
+    /// Configured factorization precision tier.
+    #[must_use]
+    pub(crate) const fn precision(&self) -> FactorPrecision {
+        self.precision
+    }
+
+    /// Configures the factorization precision tier. Switching to [`FactorPrecision::Dd`] clears
+    /// any cached factor that lacks a basis-column snapshot while preserving the active partition.
+    pub(crate) fn set_precision(&mut self, precision: FactorPrecision) {
+        self.precision = precision;
+        if precision == FactorPrecision::Dd
+            && self.factor_slot.parts().is_some_and(|(_, dd)| dd.is_none())
+        {
+            self.clear_factor(RefactorReason::BasisReset);
+        }
     }
 
     /// Returns `true` when an active LU factorization is loaded.
@@ -257,8 +268,8 @@ impl Basis {
     ) -> Result<(), Error> {
         let dim_u32 = lp.row_count_u32();
         match self.run_factor_attempt(lp, policy, lu_work, control)? {
-            FactorResult::Factored(factor) => self.install_factor(factor, false),
-            FactorResult::Singular(info) => {
+            (FactorResult::Factored(factor), dd) => self.install_factor(factor, dd, false),
+            (FactorResult::Singular(info), _) => {
                 self.singular_slots.resize(dim_u32);
                 self.singular_slots.clear();
                 for &slot in &info.singular_cols {
@@ -296,18 +307,23 @@ impl Basis {
 
         for _ in 0..MAX_REPAIR_ROUNDS {
             match self.run_factor_attempt(lp, policy, lu_work, control)? {
-                FactorResult::Factored(factor) => {
-                    self.install_factor(factor, !repaired_slots.is_empty())?;
+                (FactorResult::Factored(factor), dd) => {
+                    self.install_factor(factor, dd, !repaired_slots.is_empty())?;
                     return Ok(RepairReport { repaired_slots });
                 }
-                FactorResult::Singular(info) => {
+                (FactorResult::Singular(info), _) => {
                     self.clear_factor(RefactorReason::Repair);
                     let ctx = RepairCtx {
                         var_count,
                         view,
                         mode,
                     };
-                    self.repair_singular_slots(&info, ctx, &mut repaired_slots)?;
+                    ctx.repair_singular_slots(
+                        &mut self.partition,
+                        &mut self.singular_slots,
+                        &info,
+                        &mut repaired_slots,
+                    )?;
                 }
             }
         }
@@ -327,10 +343,69 @@ impl Basis {
         scratch: &mut SolveScratch,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let factor = self.require_factor()?;
+        let (factor, dd) = self.require_factor_parts()?;
         factor.ftran_sparse(rhs, out, policy.zero_tol(), scratch)?;
-        if factor.is_dd() {
-            factor.refine_ftran(rhs, out, policy.zero_tol(), scratch, control)?;
+        let sys = dd.map(|dd| DdSystem { factor, dd });
+        DdBasis::refine_ftran_opt(sys, rhs, out, policy.zero_tol(), scratch, control)?;
+        Self::charge_solve(control, out.touched_count())
+    }
+
+    /// Solves `B x = rhs` for dual steepest-edge `tau` using its dedicated `reach_ema` tracker.
+    pub(crate) fn ftran_tau(
+        &self,
+        rhs: &Scattered<LpRow, f64>,
+        out: &mut Scattered<Position, f64>,
+        policy: &Policy,
+        scratch: &mut SolveScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        let (factor, dd) = self.require_factor_parts()?;
+        factor.ftran_tau_sparse(rhs, out, policy.zero_tol(), scratch)?;
+        let sys = dd.map(|dd| DdSystem { factor, dd });
+        DdBasis::refine_ftran_opt(sys, rhs, out, policy.zero_tol(), scratch, control)?;
+        Self::charge_solve(control, out.touched_count())
+    }
+
+    /// Extracts `entering` and solves `B x = a_entering`, caching the post-`L`/eta spike vector
+    /// in `io.scratch` so a subsequent `pivot_with_floor` skips duplicate extraction and solves.
+    pub(crate) fn ftran_for_pivot(
+        &self,
+        lp: &ScaledLp,
+        entering: Col,
+        policy: &Policy,
+        io: PivotFtranIo<'_>,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        let PivotFtranIo { out, scratch } = io;
+        let (factor, dd) = self.require_factor_parts()?;
+        scratch.cached_spike.invalidate();
+        let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
+        let res = Self::extract_col_scaled(lp, entering, &mut spike).and_then(|()| {
+            if let Some(dd) = dd {
+                factor.ftran_sparse(&spike, out, policy.zero_tol(), scratch)?;
+                DdBasis::refine_ftran(
+                    DdSystem { factor, dd },
+                    &spike,
+                    out,
+                    policy.zero_tol(),
+                    scratch,
+                    control,
+                )
+            } else {
+                factor.ftran_for_pivot_sparse(
+                    &spike,
+                    out,
+                    policy.zero_tol(),
+                    (entering, self.factor_gen),
+                    scratch,
+                )
+            }
+        });
+        spike.clear();
+        scratch.marks_row = spike;
+        if let Err(err) = res {
+            scratch.cached_spike.invalidate();
+            return Err(err);
         }
         Self::charge_solve(control, out.touched_count())
     }
@@ -347,11 +422,10 @@ impl Basis {
         scratch: &mut SolveScratch,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let factor = self.require_factor()?;
+        let (factor, dd) = self.require_factor_parts()?;
         factor.btran_sparse(rhs, out, policy.zero_tol(), scratch)?;
-        if factor.is_dd() {
-            factor.refine_btran(rhs, out, policy.zero_tol(), scratch, control)?;
-        }
+        let sys = dd.map(|dd| DdSystem { factor, dd });
+        DdBasis::refine_btran_opt(sys, rhs, out, policy.zero_tol(), scratch, control)?;
         Self::charge_solve(control, out.touched_count())
     }
 
@@ -372,20 +446,153 @@ impl Basis {
         scratch: &mut SolveScratch,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let factor = self.require_factor()?;
-        factor.extract_tableau_row(
-            self::solve::TableauRowCtx {
-                lp,
-                partition: &self.partition,
-                precision: self.precision,
-                zero_tol: policy.zero_tol(),
-            },
-            pos,
-            out,
-            scratch,
-            control,
-        )?;
+        let (factor, dd) = self.require_factor_parts()?;
+        let dim = factor.dim();
+        let mut unit_rhs = std::mem::replace(&mut scratch.unit_rhs, Scattered::new(0));
+        let mut pi = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
+        let res = (|| {
+            SolveScratch::prepare_unit_rhs(dim, &self.partition, pos, &mut unit_rhs)?;
+            pi.ensure_len(unit_rhs.len());
+            pi.clear();
+            if scratch.work.len() != dim {
+                scratch.work.try_fill(dim, 0.0)?;
+            }
+            factor.btran_core(
+                &unit_rhs,
+                &mut pi,
+                policy.zero_tol(),
+                &mut scratch.work,
+                &mut scratch.dfs_btran,
+            )?;
+            let sys = dd.map(|dd| DdSystem { factor, dd });
+            DdBasis::refine_btran_opt(
+                sys,
+                &unit_rhs,
+                &mut pi,
+                policy.zero_tol(),
+                scratch,
+                control,
+            )?;
+            scratch.project_tableau_row(lp, &self.partition, &pi, policy.zero_tol(), out)
+        })();
+        unit_rhs.clear();
+        pi.clear();
+        scratch.unit_rhs = unit_rhs;
+        scratch.marks_row = pi;
+        res?;
         Self::charge_solve(control, out.touched_count())
+    }
+
+    /// Applies one basis exchange using an explicit validated pivot floor for the eta update.
+    ///
+    /// Strictly non-stopping on deterministic limits during mutation (`control.record`); callers
+    /// should invoke `control.check_stop()` after completing atomic iterate and weight commits.
+    pub(crate) fn pivot_with_floor(
+        &mut self,
+        lp: &ScaledLp,
+        req: FloorPivot,
+        policy: &Policy,
+        scratch: &mut SolveScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<PivotOutcome, Error> {
+        let FloorPivot {
+            spec,
+            floor,
+            spike_source,
+        } = req;
+        let pivot_floor = floor.get();
+        let _ = self.require_factor_parts()?;
+        spec.validate(&self.partition)?;
+        let use_cached = spike_source == SpikeSource::CachedIfMatching
+            && self.precision == FactorPrecision::F64
+            && scratch.cached_spike.matches(spec.entering, self.factor_gen);
+        let (update_res, spike_nnz) = if use_cached {
+            let (factor, _) = self
+                .factor_slot
+                .parts_mut()
+                .ok_or(Error::NumericalFailure {
+                    stage: Stage::Factorization,
+                })?;
+            let nnz = scratch.cached_spike.touched().len();
+            let res = factor.push_update_cached(
+                spec.leaving,
+                &scratch.cached_spike,
+                pivot_floor,
+                policy.zero_tol(),
+                &mut scratch.eta_elim,
+            );
+            (res, nnz)
+        } else {
+            let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
+            let res = Self::extract_col_scaled(lp, spec.entering, &mut spike).and_then(|()| {
+                let (factor, _) = self
+                    .factor_slot
+                    .parts_mut()
+                    .ok_or(Error::NumericalFailure {
+                        stage: Stage::Factorization,
+                    })?;
+                factor.push_update(
+                    spec.leaving,
+                    &spike,
+                    pivot_floor,
+                    policy.zero_tol(),
+                    scratch,
+                )
+            });
+            let nnz = spike.touched_count();
+            let dd_res = if res.is_ok()
+                && let Some((_, Some(dd_basis))) = self.factor_slot.parts_mut()
+            {
+                dd_basis.replace_col(spec.leaving, &spike)
+            } else {
+                Ok(())
+            };
+            spike.clear();
+            scratch.marks_row = spike;
+            if let Err(err) = dd_res {
+                scratch.cached_spike.invalidate();
+                self.clear_factor(RefactorReason::BasisReset);
+                return Err(err);
+            }
+            (res, nnz)
+        };
+        scratch.cached_spike.invalidate();
+
+        match update_res {
+            Ok(()) => {
+                if let Err(err) =
+                    self.partition
+                        .swap(spec.leaving, spec.entering, spec.leaving_status)
+                {
+                    // Factor was already updated for the exchange; discard it so state cannot diverge.
+                    self.clear_factor(RefactorReason::BasisReset);
+                    return Err(err);
+                }
+                self.singular_slots.remove(spec.leaving);
+                self.factor_gen = self.factor_gen.next();
+                let _ = control.record(
+                    CounterFamily::Update,
+                    Ops::new(usize_to_u64(spike_nnz.max(1))),
+                );
+                let outcome = match self
+                    .factor_slot
+                    .factor()
+                    .and_then(|f| f.check_refactor_trigger(policy, spec.residual))
+                {
+                    Some(reason) => {
+                        self.factor_slot.mark_stale(reason);
+                        PivotOutcome::NeedsRefactor(reason)
+                    }
+                    None => PivotOutcome::Applied,
+                };
+                Ok(outcome)
+            }
+            Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {
+                self.factor_slot.mark_stale(RefactorReason::SingularUpdate);
+                Ok(PivotOutcome::SingularUpdate)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Applies one basis exchange using an O(1) Forrest-Tomlin eta update.
@@ -441,17 +648,17 @@ impl Basis {
         policy: &Policy,
         lu_work: &mut LuWork,
         control: &mut RunControl<'_>,
-    ) -> Result<FactorResult, Error> {
+    ) -> Result<(FactorResult, Option<DdBasis>), Error> {
         let dim = lp.row_count();
         let (cols, buf) = lu_work.build_buffers_mut();
-        self.build_basis_columns(lp, cols, buf)?;
+        self.partition.build_basis_columns(lp, cols, buf)?;
         control.tallies_mut().refactorizations =
             control.tallies().refactorizations.saturating_add(1);
         let base_flops = usize_to_u64(lu_work.basis_nnz().max(dim));
         charge_factor_flops(base_flops, control)?;
         let requested_tol = OpenUnitF64::new(policy.markowitz_tol())
             .map_err(|_| Error::InvalidPolicy(PolicyError::InvalidMarkowitzTol))?;
-        let mut meta = Factorization::factorize_tiered(
+        let meta = Factorization::factorize_tiered(
             dim,
             policy,
             requested_tol,
@@ -471,13 +678,14 @@ impl Basis {
                 }
             }
         }
-        if self.precision == FactorPrecision::Dd
-            && let FactorResult::Factored(factor) = &mut meta.result
+        let dd = if self.precision == FactorPrecision::Dd
+            && matches!(meta.result, FactorResult::Factored(_))
         {
-            factor.precision_state =
-                FactorPrecisionState::Dd(self::dd::DdBasis::from_raw_lines(lu_work.basis_cols())?);
-        }
-        Ok(meta.result)
+            Some(DdBasis::from_raw_lines(lu_work.basis_cols())?)
+        } else {
+            None
+        };
+        Ok((meta.result, dd))
     }
 
     fn clear_factor(&mut self, reason: RefactorReason) {
@@ -485,6 +693,13 @@ impl Basis {
         self.factor_gen = self.factor_gen.next();
     }
 
+    fn require_factor_parts(&self) -> Result<(&Factorization, Option<&DdBasis>), Error> {
+        self.factor_slot.parts().ok_or(Error::NumericalFailure {
+            stage: Stage::Factorization,
+        })
+    }
+
+    #[cfg(test)]
     fn require_factor(&self) -> Result<&Factorization, Error> {
         self.factor_slot.factor().ok_or(Error::NumericalFailure {
             stage: Stage::Factorization,
@@ -503,13 +718,15 @@ impl Basis {
     fn install_factor(
         &mut self,
         factor: Box<Factorization>,
+        dd: Option<DdBasis>,
         keep_singular_marks: bool,
     ) -> Result<(), Error> {
         let dim_u32 = u32::try_from(factor.dim())
             .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, factor.dim()))?;
-        debug_assert_eq!(factor.is_dd(), self.precision == FactorPrecision::Dd);
+        debug_assert_eq!(dd.is_some(), self.precision == FactorPrecision::Dd);
         self.factor_slot = FactorSlot::Factored {
             factor,
+            dd,
             stale: None,
         };
         self.factor_gen = self.factor_gen.next();

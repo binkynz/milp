@@ -180,7 +180,7 @@ impl Model {
     }
 
     /// Validates `value != i64::MIN`, mapping failures to [`Error::InvalidModel`].
-    pub(super) fn parse_coeff(value: i64) -> Result<Coeff, Error> {
+    pub(crate) fn parse_coeff(value: i64) -> Result<Coeff, Error> {
         Coeff::new(value).map_err(|_| Error::InvalidModel(ModelError::MinIntCoeff))
     }
 

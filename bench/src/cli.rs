@@ -43,18 +43,18 @@ pub enum Command {
 /// Suite selector for `milp-bench fetch`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum FetchSuiteArg {
-    /// Netlib LP + Kennington suite (109 instances).
+    /// Netlib LP + Kennington + infeasible suite (143 instances).
     Netlib,
-    /// MIPLIB 2017 benchmark suite (185 instances).
+    /// MIPLIB 2017 benchmark suite (240 instances).
     Miplib,
 }
 
 /// Suite selector for `milp-bench run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum SuiteArg {
-    /// Netlib LP + Kennington suite (109 instances).
+    /// Netlib LP + Kennington + infeasible suite (143 instances).
     Netlib,
-    /// MIPLIB 2017 benchmark suite (185 instances; currently unavailable for solving).
+    /// MIPLIB 2017 benchmark suite (240 instances; currently unavailable for solving).
     Miplib,
     /// Ad-hoc local `.mps` or `.mps.gz` files and directories.
     Files,
@@ -240,8 +240,9 @@ pub struct FetchArgs {
     /// Override manifest TSV path.
     #[arg(long)]
     pub manifest: Option<PathBuf>,
-    /// Comma-separated filter of instance names, Netlib groups (`netlib`, `kennington`),
-    /// or MIPLIB classes/statuses (`core`, `mixed`, `large`, `scaling`, `free`, `boxing`, `opt`, `inf`).
+    /// Comma-separated filter of instance names, Netlib groups/statuses (`netlib`, `kennington`,
+    /// `infeas`, `opt`, `inf`), or MIPLIB classes/statuses (`core`, `mixed`, `large`, `scaling`,
+    /// `free`, `boxing`, `opt`, `inf`, `best`).
     #[arg(long)]
     pub only: Option<String>,
 }
@@ -364,7 +365,8 @@ pub struct RunArgs {
     /// Override fixture directory (defaults to `<cache>/<suite>`).
     #[arg(long)]
     pub data: Option<PathBuf>,
-    /// Comma-separated filter of instance names or Netlib groups (`netlib`, `kennington`).
+    /// Comma-separated filter of instance names, Netlib groups (`netlib`, `kennington`, `infeas`),
+    /// or status tags (`opt`, `inf`).
     #[arg(long)]
     pub only: Option<String>,
     /// Parallel outer benchmark worker count (runs distinct instances concurrently).

@@ -84,7 +84,7 @@ impl<'a> Verifier<'a> {
 
     /// Verifies sparse `ray` as an exact improving recession ray of the feasible cone without
     /// requiring a feasible base point.
-    pub(super) fn verify_dual_farkas(self, ray: &[(LpCol, CertValue)]) -> Result<CertValue, Error> {
+    pub(crate) fn verify_dual_farkas(self, ray: &[(LpCol, CertValue)]) -> Result<CertValue, Error> {
         Self::escalate(
             || Ok(Self::narrow_pairs(ray).map(|r| self.recession_ray(&r))),
             #[cfg(feature = "bigint")]

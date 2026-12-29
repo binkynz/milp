@@ -13,8 +13,10 @@ use milp_bench::ledger::{
     CheckLevel, Ledger, Row, RowIdentity, RowOutcome, RowStats, Shape, Status, SuiteTag, Verdict,
 };
 use milp_bench::lp::{Instance, SolveSpec, VerifiedOutcome};
+use milp_bench::netlib_gen::NetlibGen;
 use milp_bench::reference::{
-    BoundViolation, ClaimKind, KochCheck, KochOptimum, MiplibBound, MiplibVerdict, Scientific,
+    BoundViolation, ClaimKind, KochCheck, KochOptimum, MiplibBound, MiplibVerdict, NetlibRef,
+    Scientific,
 };
 use milp_core::domain::ObjSense;
 use milp_exact::Rational;
@@ -191,16 +193,21 @@ fn digest_rejects_non_hex() {
 #[test]
 fn catalogs_validate_and_filter_by_intrinsic_attributes() {
     let netlib = catalog::Netlib::load_default();
-    assert_eq!(netlib.items().len(), 109);
-    assert_eq!(netlib.select(&Selector::parse(Some("netlib"))).len(), 93);
+    assert_eq!(netlib.items().len(), 143);
+    assert_eq!(netlib.select(&Selector::parse(Some("netlib"))).len(), 98);
     assert_eq!(
         netlib.select(&Selector::parse(Some("kennington"))).len(),
         16
     );
+    assert_eq!(netlib.select(&Selector::parse(Some("infeas"))).len(), 29);
+    assert_eq!(netlib.select(&Selector::parse(Some("inf"))).len(), 29);
     assert_eq!(netlib.find("afiro").group, NetlibGroup::Netlib);
+    assert_eq!(netlib.find("itest2").group, NetlibGroup::Infeas);
+    let unique_netlib: BTreeSet<&str> = netlib.items().iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(unique_netlib.len(), 143);
 
     let miplib = catalog::Miplib::load_default();
-    assert_eq!(miplib.items().len(), 185);
+    assert_eq!(miplib.items().len(), 240);
     let mut class_sum = 0_usize;
     for class in [
         MiplibClass::Boxing,
@@ -214,11 +221,12 @@ fn catalogs_validate_and_filter_by_intrinsic_attributes() {
         assert!(count > 0, "expected non-empty class {class}");
         class_sum += count;
     }
-    assert_eq!(class_sum, 185);
-    assert_eq!(miplib.select(&Selector::parse(Some("opt"))).len(), 180);
-    assert_eq!(miplib.select(&Selector::parse(Some("inf"))).len(), 5);
+    assert_eq!(class_sum, 240);
+    assert_eq!(miplib.select(&Selector::parse(Some("opt"))).len(), 232);
+    assert_eq!(miplib.select(&Selector::parse(Some("inf"))).len(), 7);
+    assert_eq!(miplib.select(&Selector::parse(Some("best"))).len(), 1);
     let unique_names: BTreeSet<&str> = miplib.items().iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(unique_names.len(), 185);
+    assert_eq!(unique_names.len(), 240);
 }
 
 #[test]
@@ -335,6 +343,110 @@ fn reference_types_check_and_format_exactly() {
         MiplibBound::Unknown.judge(ObjSense::Minimize, ClaimKind::DualInfeasible, None, None),
         MiplibVerdict::Open
     );
+}
+
+#[test]
+fn netlib_reference_scores_infeasible_outcomes() {
+    let inf_ref = NetlibRef::parse("inf");
+    assert_eq!(inf_ref.printed(), "inf");
+    assert_eq!(inf_ref.status_tag(), "inf");
+    assert!(inf_ref.optimum().is_none());
+
+    let opt_ref = NetlibRef::parse("12.5");
+    assert_eq!(opt_ref.status_tag(), "opt");
+    assert!(opt_ref.optimum().is_some());
+
+    let exact_inf = VerifiedOutcome::Infeasible {
+        margin: Rational::ONE,
+    }
+    .score(ObjSense::Minimize, Some(&inf_ref));
+    assert_eq!(exact_inf.status, Status::Infeasible);
+    assert_eq!(exact_inf.verdict, Verdict::Exact);
+    assert_eq!(exact_inf.check, CheckLevel::Exact);
+
+    let wrong_opt = VerifiedOutcome::Optimal {
+        objective: Rational::ZERO,
+        objective_without_offset: Rational::ZERO,
+        dual_bound: Rational::ZERO,
+    }
+    .score(ObjSense::Minimize, Some(&inf_ref));
+    assert_eq!(wrong_opt.verdict, Verdict::Wrong);
+
+    let wrong_unbd = VerifiedOutcome::Unbounded {
+        rate: Rational::from(-1_i64),
+    }
+    .score(ObjSense::Minimize, Some(&inf_ref));
+    assert_eq!(wrong_unbd.verdict, Verdict::Wrong);
+
+    let stopped = VerifiedOutcome::Stopped {
+        kind: milp_core::clock::StopKind::WorkStop,
+        dual_bound: None,
+        dual_bound_without_offset: None,
+    }
+    .score(ObjSense::Minimize, Some(&inf_ref));
+    assert_eq!(stopped.verdict, Verdict::Unsolved);
+}
+
+#[test]
+fn netlib_generators_expand_synthetic_inputs() {
+    let qap3 = "\
+3
+0,1,2
+3,0,4
+5,6,0
+";
+    let qap_mps = NetlibGen::expand_qap(qap3);
+    let qap_raw = read_str(&qap_mps, ReadOptions::default()).expect("qap3 MPS parses");
+    assert_eq!(qap_raw.rows.len(), 2 * 3 + 2 * 2 * 9);
+    assert_eq!(qap_raw.cols.len(), 9 + 3 * 3 * 2);
+
+    let truss_shar = "\
+sed >numfrnds.dat <<'//GO.SYSIN DD numfrnds.dat' 's/^-//'
+-1
+//GO.SYSIN DD numfrnds.dat
+sed >nodepos.dat <<'//GO.SYSIN DD nodepos.dat' 's/^-//'
+-  0.00D+00  0.00D+00
+-  0.10D+02  0.00D+00
+-  0.00D+00  0.10D+02
+//GO.SYSIN DD nodepos.dat
+sed >loads.dat <<'//GO.SYSIN DD loads.dat' 's/^-//'
+-  1.000D+00
+-  0.000D+00
+//GO.SYSIN DD loads.dat
+";
+    let truss_mps = NetlibGen::expand_truss(truss_shar);
+    let truss_raw = read_str(&truss_mps, ReadOptions::default()).expect("truss MPS parses");
+    assert_eq!(truss_raw.rows.len(), 2);
+    assert_eq!(truss_raw.cols.len(), 4);
+
+    let core_emps = synthetic_emps();
+    let core_prefixed: String = core_emps.lines().fold(String::new(), |mut acc, l| {
+        acc.push('-');
+        acc.push_str(l);
+        acc.push('\n');
+        acc
+    });
+    let stocfor_shar = format!(
+        "\
+sed >core.mpc <<'//GO.SYSIN DD core.mpc' 's/^-//'
+{core_prefixed}//GO.SYSIN DD core.mpc
+sed >time7.frs <<'//GO.SYSIN DD time7.frs' 's/^-//'
+-TIME          MINI
+-PERIODS
+-    X1        OBJ                      PERIOD1
+-ENDATA
+//GO.SYSIN DD time7.frs
+sed >stoch3.frs <<'//GO.SYSIN DD stoch3.frs' 's/^-//'
+-STOCH         MINI
+-BLOCKS        DISCRETE
+-ENDATA
+//GO.SYSIN DD stoch3.frs
+"
+    );
+    let stocfor_mps = NetlibGen::expand_stocfor3(&stocfor_shar);
+    let stocfor_raw = read_str(&stocfor_mps, ReadOptions::default()).expect("stocfor MPS parses");
+    assert_eq!(stocfor_raw.rows.len(), 1);
+    assert_eq!(stocfor_raw.cols.len(), 1);
 }
 
 #[test]

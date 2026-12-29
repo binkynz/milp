@@ -103,8 +103,11 @@ layers = [
     { rank = 3, module = "basis" },
     { rank = 3, module = "cert" },
     { rank = 3, module = "barrier" },
+    { rank = 4, module = "certify" },
     { rank = 4, module = "presolve" },
     { rank = 4, module = "simplex" },
     { rank = 5, module = "crossover" },
-    { rank = 6, module = "session" },
+    { rank = 6, module = "engine" },
+    { rank = 7, module = "session" },
+    { rank = 7, module = "oneshot" },
 ]

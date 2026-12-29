@@ -8,9 +8,9 @@ use milp_core::kernel::KernelDispatch;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
+use super::cholesky::{FactorCtx, FactoredCholesky};
 use super::space::{HsdPoint, apply_normal_op};
-use crate::barrier::cholesky::{FactorCtx, FactoredCholesky};
-use crate::barrier::standard::{BoxIdx, StandardForm, StdCol, VarKind};
+use super::standard::{BoxIdx, StandardForm, StdCol, VarKind};
 use crate::error::{Error, Stage};
 use crate::lp::charge_factor_flops;
 

@@ -1,5 +1,6 @@
 //! Deterministic multi-worker LP race over [`milp_core::exec::Execution`] and
-//! [`Session::fork`], sharing immutable `Arc<SharedLpCore>` with zero matrix cloning.
+//! [`FrozenProblem`], sharing immutable `Arc<SharedLpCore>` with zero matrix, workspace, or
+//! `Session` cloning.
 //!
 //! Roster: `W >= 3` executes `(Dual, Primal, Barrier)`; `W == 2` always executes
 //! `(Dual, Barrier)` so both simplex and interior-point methods race deterministically.
@@ -8,8 +9,8 @@
 //! `(finish_work, kind_rank, WorkerId)` (with `Error::Invariant` ranking ahead of certified
 //! outcomes on exact `finish_work` ties) so scheduling-dependent invariant overrides are
 //! impossible, worker [`ClockDelta`]s are merged in ascending [`WorkerId`] order with losing work
-//! clamped at the winning mark, and the winner's [`WarmEngine`] is installed back into the parent
-//! session.
+//! clamped at the winning mark, and the winner's [`WarmEngine`] is moved directly back into the
+//! caller's warm state.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -22,18 +23,21 @@ use milp_core::coord::WorkerId;
 use milp_core::exec::{self, Execution, WorkerCount, WorkerCtx};
 use milp_core::invariant::{self, Origin};
 
-use super::view::ExecutedEngine;
+use super::dispatch::{EngineChoice, ExecutedEngine, FrozenProblem, SolveOutcome};
 use super::warm::WarmEngine;
-use super::{LpOutcome, Session};
+use crate::cert::LpOutcome;
 use crate::error::{Error, Stage};
-use crate::policy::{Method, Policy};
+use crate::policy::Policy;
+use crate::simplex::SimplexWorkspace;
 
 struct SharedRace {
     weights: FamilyWeights,
     child: ChildLimits,
     ceiling: AtomicU64,
     roster: RaceRoster,
-    template: Session,
+    problem: FrozenProblem,
+    policy: Policy,
+    template_warm: WarmEngine,
 }
 
 /// Typed deterministic roster of engines scheduled for a concurrent race.
@@ -112,16 +116,22 @@ impl WorkerReport {
     }
 
     /// Executes a deterministic concurrent race, installing the winning [`WarmEngine`] directly
-    /// back into `session`.
+    /// back into `warm`.
     /// # Errors
     /// Returns [`Error`] if epoch execution fails or an unrecoverable/invariant error occurs.
     pub(super) fn solve_concurrent(
-        session: &mut Session,
+        problem: FrozenProblem,
+        warm: &mut WarmEngine,
+        ws: &mut SimplexWorkspace,
+        policy: &Policy,
         exec: &Execution,
         control: &mut RunControl<'_>,
-    ) -> Result<LpOutcome, Error> {
+    ) -> Result<SolveOutcome, Error> {
         if let Some(stop) = control.check_stop() {
-            return Ok(LpOutcome::stopped(stop, None, None));
+            return Ok(SolveOutcome::new(
+                LpOutcome::stopped(stop, None, None),
+                ExecutedEngine::Dual,
+            ));
         }
         let roster = RaceRoster::for_workers(exec.workers());
         let choices = roster.as_slice();
@@ -129,7 +139,9 @@ impl WorkerReport {
             let Some(&choice) = choices.first() else {
                 return Err(Error::DimensionMismatch);
             };
-            return Self::run_choice(session, choice, control);
+            return problem
+                .as_refs()
+                .run_choice(choice, warm, ws, policy, control);
         }
 
         let roster_u16 = u16::try_from(choices.len()).map_err(|_| Error::DimensionMismatch)?;
@@ -144,7 +156,9 @@ impl WorkerReport {
             child,
             ceiling: AtomicU64::new(u64::MAX),
             roster,
-            template: session.fork(),
+            problem,
+            policy: *policy,
+            template_warm: warm.clone(),
         });
 
         let reports =
@@ -153,38 +167,20 @@ impl WorkerReport {
             }) {
                 Ok(reports) => reports,
                 Err(exec::Error::Cancelled { .. }) => {
-                    return Ok(LpOutcome::stopped(StopKind::Cancelled, None, None));
+                    return Ok(SolveOutcome::new(
+                        LpOutcome::stopped(StopKind::Cancelled, None, None),
+                        ExecutedEngine::Dual,
+                    ));
                 }
                 Err(err) => return Err(Self::map_exec_error(&err)),
             };
 
-        Self::reduce_reports(session, reports, weights, control)
-    }
-
-    fn run_choice(
-        session: &mut Session,
-        choice: EngineChoice,
-        control: &mut RunControl<'_>,
-    ) -> Result<LpOutcome, Error> {
-        match choice {
-            EngineChoice::Dual => {
-                session.last_stats.engine = Some(ExecutedEngine::Dual);
-                session.solve_single(SimplexEngine::Dual, control)
-            }
-            EngineChoice::Primal => {
-                session.last_stats.engine = Some(ExecutedEngine::Primal);
-                session.solve_single(SimplexEngine::Primal, control)
-            }
-            EngineChoice::Barrier => {
-                session.last_stats.engine = Some(ExecutedEngine::Barrier);
-                session.solve_with_barrier(control)
-            }
-        }
+        Self::reduce_reports(warm, reports, weights, control)
     }
 
     fn run_worker(ctx: WorkerCtx, race: &SharedRace) -> Self {
         let worker = ctx.worker();
-        let mut forked = race.template.fork();
+        let mut warm = race.template_warm.clone();
         let Some(&choice) = race.roster.as_slice().get(worker.index()) else {
             return Self {
                 worker,
@@ -193,16 +189,27 @@ impl WorkerReport {
                 tallies: Tallies::default(),
                 engine: None,
                 result: Err(Error::DimensionMismatch),
-                warm: forked.problem.warm().clone(),
+                warm,
             };
         };
+        let mut ws = SimplexWorkspace::new();
         let mut clock = match race.child.cancel() {
             Some(tok) => DetClock::with_cancel(worker, race.weights, tok.clone()),
             None => DetClock::new(worker, race.weights),
         };
         let mut control =
             RunControl::from_child(&mut clock, &race.child).with_ceiling(&race.ceiling);
-        let result = Self::run_choice(&mut forked, choice, &mut control);
+        let run_res = race.problem.as_refs().run_choice(
+            choice,
+            &mut warm,
+            &mut ws,
+            &race.policy,
+            &mut control,
+        );
+        let (engine, result) = match run_res {
+            Ok(so) => (Some(so.engine), Ok(so.outcome)),
+            Err(err) => (None, Err(err)),
+        };
         let finish_work = control.clock().now().get();
         if matches!(&result, Ok(outcome) if outcome.is_certified_terminal()) {
             // Store finish_work + 1 because RunControl stops on `now >= cap`; using `finish_work`
@@ -218,15 +225,15 @@ impl WorkerReport {
             finish_work,
             delta,
             tallies,
-            engine: forked.last_stats.engine,
+            engine,
             result,
-            warm: forked.problem.warm().clone(),
+            warm,
         }
     }
 
     /// Absorbs merged clock stats and work consistently across both `DetClock` and
     /// `RunControl::tallies`, merging only non-clock counters from `merged_tallies`.
-    fn absorb_merged_work(
+    pub(super) fn absorb_merged_work(
         control: &mut RunControl<'_>,
         global: &GlobalClock,
         merged_tallies: &Tallies,
@@ -248,11 +255,11 @@ impl WorkerReport {
     }
 
     pub(super) fn reduce_reports(
-        session: &mut Session,
+        warm: &mut WarmEngine,
         mut reports: Vec<Self>,
         weights: FamilyWeights,
         control: &mut RunControl<'_>,
-    ) -> Result<LpOutcome, Error> {
+    ) -> Result<SolveOutcome, Error> {
         reports.sort_by_key(|r| r.worker);
 
         // Order terminal events (`Certified | Invariant`) strictly by
@@ -319,8 +326,12 @@ impl WorkerReport {
                 .ok_or(Error::NumericalFailure {
                     stage: Stage::Solve,
                 })?;
-            session.last_stats.engine = failed.engine;
-            return failed.result;
+            return Err(match failed.result {
+                Err(err) => err,
+                Ok(_) => Error::NumericalFailure {
+                    stage: Stage::Solve,
+                },
+            });
         }
 
         if let Some(TerminalPick::Certified(idx)) = pick {
@@ -331,9 +342,12 @@ impl WorkerReport {
                     stage: Stage::Solve,
                 })?;
             Self::absorb_merged_work(control, &global, &winner.tallies);
-            session.last_stats.engine = winner.engine;
-            session.problem.warm_mut().replace_with(winner.warm);
-            return winner.result;
+            warm.replace_with(winner.warm);
+            let outcome = winner.result?;
+            return Ok(SolveOutcome::new(
+                outcome,
+                winner.engine.unwrap_or(ExecutedEngine::Dual),
+            ));
         }
 
         let mut merged = Tallies::default();
@@ -351,9 +365,12 @@ impl WorkerReport {
             .ok_or(Error::NumericalFailure {
                 stage: Stage::Solve,
             })?;
-        session.last_stats.engine = chosen.engine;
-        session.problem.warm_mut().replace_with(chosen.warm);
-        chosen.result
+        warm.replace_with(chosen.warm);
+        let outcome = chosen.result?;
+        Ok(SolveOutcome::new(
+            outcome,
+            chosen.engine.unwrap_or(ExecutedEngine::Dual),
+        ))
     }
 
     fn select_fallback_index(reports: &[Self]) -> Option<usize> {
@@ -376,10 +393,9 @@ impl WorkerReport {
         }) {
             return Some(i);
         }
-        if let Some(i) = reports
-            .iter()
-            .position(|r| matches!(r.result, Ok(LpOutcome::Stopped { kind, .. }) if kind != StopKind::RaceCeiling))
-        {
+        if let Some(i) = reports.iter().position(|r| {
+            matches!(r.result, Ok(LpOutcome::Stopped { kind, .. }) if kind != StopKind::RaceCeiling)
+        }) {
             return Some(i);
         }
         if let Some(i) = reports
@@ -389,117 +405,5 @@ impl WorkerReport {
             return Some(i);
         }
         (!reports.is_empty()).then_some(0)
-    }
-}
-
-/// Continuous matrix-work threshold (`nnz + rows + cols`) enabling automatic concurrent dispatch:
-/// `W == 2` always pairs `(Dual, Barrier)` and `W >= 3` runs `(Dual, Primal, Barrier)`.
-pub(super) const AUTO_CONCURRENT_WORK: usize = 16_384;
-
-/// Simplex engine variant scheduled by the session dispatcher.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum SimplexEngine {
-    /// Two-phase dual simplex.
-    Dual,
-    /// Two-phase primal simplex.
-    Primal,
-}
-
-impl SimplexEngine {
-    /// Returns the complementary simplex engine variant.
-    #[must_use]
-    pub(super) const fn alternate(self) -> Self {
-        match self {
-            Self::Dual => Self::Primal,
-            Self::Primal => Self::Dual,
-        }
-    }
-}
-
-/// Engine variant scheduled inside a concurrent race roster.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum EngineChoice {
-    /// Two-phase dual simplex.
-    Dual,
-    /// Two-phase primal simplex.
-    Primal,
-    /// Interior-point barrier solver with crossover and simplex cleanup.
-    Barrier,
-}
-
-/// Top-level execution plan chosen for one solve call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum SolvePlan {
-    /// Execute a single simplex engine on the caller's thread.
-    Single(SimplexEngine),
-    /// Execute the interior-point barrier method with crossover and simplex fallback.
-    Barrier,
-    /// Run a deterministic concurrent race across available workers.
-    Concurrent,
-}
-
-/// Warm-start primal feasibility hint replacing raw `Option<bool>`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StartHint {
-    /// Cold start (no loaded basis factor).
-    Cold,
-    /// Warm basis whose iterate is primal-feasible within tolerance.
-    WarmPrimalFeasible,
-    /// Warm basis whose iterate is primal-infeasible.
-    WarmPrimalInfeasible,
-}
-
-/// Lightweight O(1) structural and warm-start summary consumed by [`SolvePlan::select`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct LpProfile {
-    /// Active constraint row count.
-    pub rows: usize,
-    /// Structural variable count.
-    pub cols: usize,
-    /// Active nonzero coefficient count.
-    pub nnz: usize,
-    /// Warm-start primal feasibility hint.
-    pub start_hint: StartHint,
-    /// Whether active appended cut rows are present.
-    pub has_cuts: bool,
-}
-
-impl LpProfile {
-    /// Combined matrix work measure (`nnz + rows + cols`) avoiding single-axis dimension cliffs.
-    #[must_use]
-    pub(super) const fn matrix_work(self) -> usize {
-        self.nnz.saturating_add(self.rows).saturating_add(self.cols)
-    }
-}
-
-impl SolvePlan {
-    /// Selects a deterministic [`SolvePlan`] from `profile`, `policy`, and `workers`.
-    #[must_use]
-    pub(super) const fn select(profile: LpProfile, policy: &Policy, workers: WorkerCount) -> Self {
-        match policy.method() {
-            Method::Primal => return Self::Single(SimplexEngine::Primal),
-            Method::Dual => return Self::Single(SimplexEngine::Dual),
-            Method::Auto | Method::Barrier => {}
-        }
-
-        match profile.start_hint {
-            StartHint::WarmPrimalFeasible => return Self::Single(SimplexEngine::Primal),
-            StartHint::WarmPrimalInfeasible => return Self::Single(SimplexEngine::Dual),
-            StartHint::Cold => {}
-        }
-
-        if matches!(policy.method(), Method::Barrier) {
-            return Self::Barrier;
-        }
-
-        if workers.get() >= 2
-            && !profile.has_cuts
-            && matches!(policy.method(), Method::Auto)
-            && profile.matrix_work() >= AUTO_CONCURRENT_WORK
-        {
-            return Self::Concurrent;
-        }
-
-        Self::Single(SimplexEngine::Dual)
     }
 }

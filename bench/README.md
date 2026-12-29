@@ -12,12 +12,13 @@ every terminal certificate against both the compiled simplex model and the origi
 Domain types own their invariants and compose strictly downward:
 
 ```text
-{digest, emps} <- reference <- catalog <- cache <- {ledger, diff} <- lp <- cli
+{digest, emps} <- {netlib_gen, reference} <- catalog <- cache <- {ledger, diff} <- lp <- cli
 ```
 
 - `Digest` — validated 32-byte SHA-256 digest (`of`, `parse`, `matches`, `verify`, `Display`).
 - `Emps` — pure-Rust Netlib compressed LP expander (`Emps::expand`).
-- `KochOptimum` / `MiplibBound` / `BoundViolation` / `Scientific` — validated exact published references and typed comparators.
+- `NetlibGen` — pure-Rust expanders for Netlib generator bundles (`qap8`/`qap12`/`qap15`, `truss`, `stocfor3`).
+- `KochOptimum` / `NetlibRef` / `MiplibBound` / `BoundViolation` / `Scientific` — validated exact published references and typed comparators.
 - `catalog::Netlib` / `catalog::Miplib` / `Selector` — validated catalogs filtered strictly by intrinsic attributes (name, Netlib group, MIPLIB class, or published status).
 - `Cache` — SHA-256-verified fixture loader and fetcher (`$MILP_BENCH_CACHE` or `$HOME/.cache/milp/benchmarks`).
 - `Ledger` / `Row` / `Shape` / `Counts` / `Diff` / `Flip` / `Violation` / `Gate` — 19-column deterministic TSV ledger and typed paired regression gates.
@@ -25,14 +26,14 @@ Domain types own their invariants and compose strictly downward:
 
 ## Suites
 
-- **`netlib` (`--suite netlib`):** 109 Netlib LP + Kennington instances pinned by SHA-256 in
-  `manifests/netlib.tsv` (`netlib`: 93, `kennington`: 16) and checked against published 32-digit
-  optimal values (excluding the objective-row RHS constant).
-- **`miplib` (`--suite miplib`):** 185 MIPLIB 2017 instances pinned by SHA-256 in
-  `manifests/miplib.tsv` with intrinsic status (`opt`/`inf`), value, and class (`boxing`, `core`,
-  `free`, `large`, `mixed`, `scaling`). Fetching, verification, and diff gates are ready;
-  `run --suite miplib` panics with an unavailability message while the `milp` MILP engine is still
-  a skeleton.
+- **`netlib` (`--suite netlib`):** 143 Netlib LP, Kennington, and infeasible LP instances pinned
+  by SHA-256 in `manifests/netlib.tsv` (`netlib`: 98, `kennington`: 16, `infeas`: 29), including
+  pure-Rust generator expanders for `qap8`, `qap12`, `qap15`, `stocfor3`, and `truss`.
+- **`miplib` (`--suite miplib`):** All 240 MIPLIB 2017 benchmark instances pinned by SHA-256 in
+  `manifests/miplib.tsv` with intrinsic status (`opt`/`inf`/`best`), value, and class (`boxing`,
+  `core`, `free`, `large`, `mixed`, `scaling`).
+  Fetching, verification, and diff gates are ready; `run --suite miplib` panics with an
+  unavailability message while the `milp` MILP engine is still a skeleton.
 - **`files` (`--suite files`):** Ad-hoc local `.mps` / `.mps.gz` files and directories.
 
 ## Commands

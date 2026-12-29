@@ -1,7 +1,7 @@
 //! Type-composable, panic-fast deterministic benchmark harness for the `milp` workspace.
 //!
 //! Domain types own their invariants and compose directly along a strict downward DAG:
-//! `{digest, emps}(0) <- reference(1) <- catalog(2) <- cache(3) <- {ledger, diff}(4) <- lp(5) <- cli(6)`.
+//! `{digest, emps}(0) <- {netlib_gen, reference}(1) <- catalog(2) <- cache(3) <- {ledger, diff}(4) <- lp(5) <- cli(6)`.
 //!
 //! Zero custom error enums, zero `String` errors, zero free functions, zero wall-clock reads,
 //! and exact independent verification of every terminal certificate against both the compiled
@@ -72,6 +72,7 @@ pub mod digest;
 pub mod emps;
 pub mod ledger;
 pub mod lp;
+pub mod netlib_gen;
 pub mod reference;
 
 use std::path::Path;
@@ -84,7 +85,7 @@ use self::catalog::{NetlibItem, Selector};
 use self::cli::{Cli, Command, FetchArgs, FetchSuiteArg, RunArgs, SuiteArg};
 use self::ledger::{Ledger, Row, RowIdentity, Shape, Status, SuiteTag, Verdict};
 use self::lp::{Executor, FileSet, Instance, SolveSpec};
-use self::reference::KochOptimum;
+use self::reference::NetlibRef;
 
 impl Cli {
     /// Executes the parsed benchmark command by composing the library types directly.
@@ -186,7 +187,7 @@ impl Cli {
             instance: item.name.clone(),
             group: item.group.as_str().to_owned(),
         };
-        let published = item.optimum.as_ref().map_or("-", KochOptimum::printed);
+        let published = item.reference.as_ref().map_or("-", NetlibRef::printed);
         let Some(text) = Cache::try_load_netlib_from(dir, item) else {
             return Row::failure(
                 id,
@@ -212,8 +213,8 @@ impl Cli {
         };
         let shape = Shape::of_raw(&raw);
         match Instance::try_from_raw(raw) {
-            Ok(lp) => lp.evaluate_row(id, spec, item.optimum.as_ref()),
-            Err(err) => Instance::scale_failure_row(id, shape, item.optimum.as_ref(), &err),
+            Ok(lp) => lp.evaluate_row(id, spec, item.reference.as_ref()),
+            Err(err) => Instance::scale_failure_row(id, shape, item.reference.as_ref(), &err),
         }
     }
 

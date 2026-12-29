@@ -172,6 +172,58 @@ impl KochOptimum {
     }
 }
 
+/// Validated published reference for a Netlib/Kennington/infeasible LP instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetlibRef {
+    /// Proven optimal objective value (excluding objective-row RHS constant).
+    Optimal(KochOptimum),
+    /// Proven primal infeasible.
+    Infeasible,
+}
+
+impl NetlibRef {
+    /// Parses a Netlib catalog reference cell (`"inf"` or a decimal optimum literal).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `raw` is neither `"inf"` nor a valid decimal literal.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        if raw == "inf" {
+            Self::Infeasible
+        } else {
+            Self::Optimal(KochOptimum::parse(raw))
+        }
+    }
+
+    /// Raw published reference string from the catalog (`"inf"` or decimal literal).
+    #[must_use]
+    pub fn printed(&self) -> &str {
+        match self {
+            Self::Optimal(opt) => opt.printed(),
+            Self::Infeasible => "inf",
+        }
+    }
+
+    /// Returns the published optimum, if this reference is [`Self::Optimal`].
+    #[must_use]
+    pub const fn optimum(&self) -> Option<&KochOptimum> {
+        match self {
+            Self::Optimal(opt) => Some(opt),
+            Self::Infeasible => None,
+        }
+    }
+
+    /// Canonical lowercase status tag (`"opt"` or `"inf"`).
+    #[must_use]
+    pub const fn status_tag(&self) -> &'static str {
+        match self {
+            Self::Optimal(_) => "opt",
+            Self::Infeasible => "inf",
+        }
+    }
+}
+
 /// Validated MIPLIB 2017 published reference status and optional value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MiplibBound {

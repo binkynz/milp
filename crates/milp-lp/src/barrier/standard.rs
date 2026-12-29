@@ -6,12 +6,138 @@ use milp_core::clock::{CounterFamily, Ops, RunControl};
 use milp_core::coord::{LpCol, LpRow};
 use milp_core::index::{IndexVec, TableKind, define_index_id};
 use milp_core::sparse::{Lines, Matrix};
-use milp_core::units::{FiniteF64, Peak, Sign};
-use milp_core::util::{f64_max, max_finite_abs, usize_to_u64};
+use milp_core::units::{FiniteF64, NonNegFiniteF64, Peak, Sign};
+use milp_core::util::{canonical_zero, f64_max, max_finite_abs, total_eq_slice, usize_to_u64};
 
-use super::BarrierPoint;
 use crate::error::{Error, Stage};
 use crate::lp::{Col, ScaledLp, ScaledRange};
+
+/// Converged interior-point iterate expressed directly in [`crate::lp::ScaledLp`] extended
+/// `(Col, LpRow)` space with minimization-oriented dual multipliers and reduced costs.
+///
+/// Structural columns occupy `0..var_count` and logical row slacks occupy
+/// `var_count..var_count + row_count`, satisfying `A x_s - x_l ≈ 0` and
+/// `rc ≈ c - [A, -I]^T y` (`rc_l ≈ y`).
+#[derive(Clone, Debug)]
+pub(crate) struct BarrierPoint {
+    primal: IndexVec<Col, f64>,
+    dual: IndexVec<LpRow, f64>,
+    reduced_costs: IndexVec<Col, f64>,
+    primal_residual: NonNegFiniteF64,
+    dual_residual: NonNegFiniteF64,
+    gap_residual: NonNegFiniteF64,
+}
+
+impl BarrierPoint {
+    /// Constructs a validated [`BarrierPoint`], rejecting dimension mismatches, non-finite
+    /// vector entries, and negative or non-finite residuals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if vector lengths are incompatible or
+    /// [`Error::NumericalFailure`] with [`Stage::Barrier`] if any value is non-finite or any
+    /// residual is negative.
+    pub(crate) fn new(
+        primal: IndexVec<Col, f64>,
+        dual: IndexVec<LpRow, f64>,
+        reduced_costs: IndexVec<Col, f64>,
+        primal_residual: f64,
+        dual_residual: f64,
+        gap_residual: f64,
+    ) -> Result<Self, Error> {
+        if primal.len() != reduced_costs.len() || primal.len() < dual.len() {
+            return Err(Error::DimensionMismatch);
+        }
+        if !(primal.as_slice().iter().all(|v| v.is_finite())
+            && dual.as_slice().iter().all(|v| v.is_finite())
+            && reduced_costs.as_slice().iter().all(|v| v.is_finite()))
+        {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Barrier,
+            });
+        }
+        Ok(Self {
+            primal,
+            dual,
+            reduced_costs,
+            primal_residual: Self::require_nonneg_finite(primal_residual)?,
+            dual_residual: Self::require_nonneg_finite(dual_residual)?,
+            gap_residual: Self::require_nonneg_finite(gap_residual)?,
+        })
+    }
+
+    /// Extended primal vector (`structural` followed by `logical`) in `ScaledLp` space.
+    #[must_use]
+    pub(crate) const fn primal(&self) -> &IndexVec<Col, f64> {
+        &self.primal
+    }
+
+    /// Minimization-oriented dual row multipliers in `ScaledLp` space.
+    #[must_use]
+    pub(crate) const fn dual(&self) -> &IndexVec<LpRow, f64> {
+        &self.dual
+    }
+
+    /// Minimization-oriented reduced costs (`c - [A, -I]^T y`) in `ScaledLp` space.
+    #[must_use]
+    pub(crate) const fn reduced_costs(&self) -> &IndexVec<Col, f64> {
+        &self.reduced_costs
+    }
+
+    /// Relative primal feasibility residual measured in `ScaledLp` space.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn primal_residual(&self) -> f64 {
+        self.primal_residual.get()
+    }
+
+    /// Relative dual feasibility residual measured in `ScaledLp` space.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn dual_residual(&self) -> f64 {
+        self.dual_residual.get()
+    }
+
+    /// Relative complementarity / duality gap residual.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn gap_residual(&self) -> f64 {
+        self.gap_residual.get()
+    }
+
+    /// Number of extended columns (`var_count + row_count`).
+    #[must_use]
+    pub(crate) fn col_count(&self) -> usize {
+        self.primal.len()
+    }
+
+    /// Number of constraint rows.
+    #[must_use]
+    pub(crate) fn row_count(&self) -> usize {
+        self.dual.len()
+    }
+
+    fn require_nonneg_finite(v: f64) -> Result<NonNegFiniteF64, Error> {
+        let v = canonical_zero(v);
+        NonNegFiniteF64::new(v).map_err(|_| Error::NumericalFailure {
+            stage: Stage::Barrier,
+        })
+    }
+}
+
+impl PartialEq for BarrierPoint {
+    fn eq(&self, other: &Self) -> bool {
+        total_eq_slice(self.primal.as_slice(), other.primal.as_slice())
+            && total_eq_slice(self.dual.as_slice(), other.dual.as_slice())
+            && total_eq_slice(
+                self.reduced_costs.as_slice(),
+                other.reduced_costs.as_slice(),
+            )
+            && self.primal_residual == other.primal_residual
+            && self.dual_residual == other.dual_residual
+            && self.gap_residual == other.gap_residual
+    }
+}
 
 define_index_id! {
     /// Column index inside the internal barrier [`StandardForm`].

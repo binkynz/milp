@@ -8,8 +8,7 @@ use milp_core::sparse::{PeerMatrix, SlotOffset};
 use milp_core::units::Peak;
 use milp_core::util::u32_to_usize;
 
-use super::DenseCol;
-use super::build::RawLines;
+use super::super::types::{DenseCol, RawLines};
 use crate::error::{Error, Stage};
 use crate::lp::Position;
 

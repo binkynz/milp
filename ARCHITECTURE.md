@@ -61,7 +61,7 @@ Dylint `MODULE_LAYERS` reads per-crate layer tables from `dylint.toml`, enforces
 - `milp_core` (same-rank allowed): `{invariant, units, rng, index}(0) <- {util, kernel}(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)`.
 - `milp_format` (strictly downward, zero lateral codec coupling): `error(0) <- limit(1) <- {mps, sol, vipr}(2)`.
 - `milp` (strictly downward): `policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)`.
-- `milp_lp` (strictly downward 7-tier DAG): `error(0) <- policy(1) <- lp(2) <- {basis, cert, barrier}(3) <- {presolve, simplex}(4) <- crossover(5) <- session(6)`.
+- `milp_lp` (strictly downward 8-tier DAG): `error(0) <- policy(1) <- lp(2) <- {basis, cert, barrier}(3) <- {certify, presolve, simplex}(4) <- crossover(5) <- engine(6) <- {session, oneshot}(7)`.
 
 ## Deterministic Work Accounting
 

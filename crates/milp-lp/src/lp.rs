@@ -17,17 +17,15 @@ use milp_core::index::{IndexVec, TableKind, define_index_id};
 use milp_core::units::FiniteF64;
 use milp_core::util::{canonical_zero, u32_to_usize};
 
+pub(crate) use self::deltas::{BoundOverlay, CutRows};
 pub use self::deltas::{CutRow, TrailMark};
 pub use self::model::{Model, ModelBuilder};
-use crate::error::{Error, Stage};
-use crate::policy::Policy;
-
-pub(crate) use self::deltas::{BoundOverlay, CutRows};
 pub(crate) use self::scale::{Scaling, SignedScaleExp};
-pub(crate) use self::scaled::{ScaledLp, ScaledRange};
-
 #[cfg(test)]
 pub(crate) use self::scaled::BoundKind;
+pub(crate) use self::scaled::{ScaledLp, ScaledRange};
+use crate::error::{Error, Stage};
+use crate::policy::Policy;
 
 define_index_id! {
     /// Extended column index: structural (`0..var_count`), then logical (`var_count..var_count + row_count`).
@@ -206,7 +204,7 @@ pub(crate) fn charge_factor_flops(flops: u64, control: &mut RunControl<'_>) -> R
 pub(crate) struct SharedLpCore {
     model: Model,
     scaling: Scaling,
-    scaled: ScaledLp,
+    scaled: Arc<ScaledLp>,
 }
 
 impl SharedLpCore {
@@ -221,7 +219,7 @@ impl SharedLpCore {
             policy.scale_max_exp(),
             policy.scale_max_passes(),
         )?;
-        let scaled = ScaledLp::materialize(view, &scaling)?;
+        let scaled = Arc::new(ScaledLp::materialize(view, &scaling)?);
         Ok(Arc::new(Self {
             model,
             scaling,
@@ -245,7 +243,7 @@ impl SharedLpCore {
             policy.scale_max_passes(),
             control,
         )?;
-        let scaled = ScaledLp::materialize(view, &scaling)?;
+        let scaled = Arc::new(ScaledLp::materialize(view, &scaling)?);
         Ok(Arc::new(Self {
             model,
             scaling,
@@ -264,7 +262,7 @@ impl SharedLpCore {
     ) -> Result<Arc<Self>, Error> {
         let view = WorkingView::from_model(&model);
         let scaling = self.scaling.extend_with_rows(view, base_rows)?;
-        let scaled = ScaledLp::materialize(view, &scaling)?;
+        let scaled = Arc::new(ScaledLp::materialize(view, &scaling)?);
         Ok(Arc::new(Self {
             model,
             scaling,
@@ -284,8 +282,13 @@ impl SharedLpCore {
     }
     /// Materialized scaled LP arrays.
     #[must_use]
-    pub(crate) const fn scaled(&self) -> &ScaledLp {
+    pub(crate) fn scaled(&self) -> &ScaledLp {
         &self.scaled
+    }
+    /// Clones the shared `Arc<ScaledLp>` handle without copying bounds or costs.
+    #[must_use]
+    pub(crate) fn scaled_arc(&self) -> Arc<ScaledLp> {
+        Arc::clone(&self.scaled)
     }
 }
 

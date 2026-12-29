@@ -9,65 +9,20 @@ mod select;
 
 use milp_core::clock::RunControl;
 use milp_core::coord::LpRow;
-use milp_core::index::{CapacityError, IndexVec, Key, PackedOpt, TableKind, define_index_id};
+use milp_core::index::{CapacityError, IndexVec, Key, PackedOpt, TableKind};
 use milp_core::sparse::PeerMatrix;
 use milp_core::units::{OpenUnitF64, open_unit_f64};
 use milp_core::util::u32_to_usize;
 
 use self::active::{Active, LoadScratch, SchurLimits};
-use self::build::PivotState;
-pub(super) use self::build::RawLines;
+pub(super) use self::build::{Adjacency, UpperCols, UpperRows, sparse_axpy_steps};
+use self::build::{PivotState, ProbeBufs};
 use self::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu};
-use super::dd::DdBasis;
 use super::eta::EtaArena;
-use super::solve::ProbeBufs;
+use super::types::{ElimRank, LuStep, PivotDiag, RawLines};
 use crate::error::{Error, Stage};
 use crate::lp::{FACTOR_CHARGE_FLUSH_FLOPS, Position, charge_factor_flops};
 use crate::policy::Policy;
-
-define_index_id! {
-    /// Permuted LU elimination step index, distinct from basis slot [`Position`].
-    pub(super) struct LuStep;
-}
-
-define_index_id! {
-    /// Typed rank position in `UpperCore::order` during Forrest-Tomlin row elimination.
-    pub(super) struct ElimRank;
-}
-
-define_index_id! {
-    /// Compact dense trailing-block column coordinate used during sparse-to-dense extraction.
-    pub(super) struct DenseCol;
-}
-
-/// Diagonal pivot entry paired with its precomputed finite reciprocal.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct PivotDiag {
-    val: f64,
-    inv: f64,
-}
-
-impl PivotDiag {
-    pub(super) fn new(val: f64) -> Result<Self, Error> {
-        let inv = 1.0 / val;
-        if !inv.is_finite() {
-            return Err(Error::NumericalFailure {
-                stage: Stage::Factorization,
-            });
-        }
-        Ok(Self { val, inv })
-    }
-
-    #[must_use]
-    pub(super) const fn val(self) -> f64 {
-        self.val
-    }
-
-    #[must_use]
-    pub(super) const fn inv(self) -> f64 {
-        self.inv
-    }
-}
 
 /// Tier index within a [`MarkowitzLadder`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -209,13 +164,6 @@ impl UpperCore {
     }
 }
 
-/// Precision state and optional basis-column snapshot held by a loaded [`Factorization`].
-#[derive(Clone, Debug)]
-pub(super) enum FactorPrecisionState {
-    F64,
-    Dd(DdBasis),
-}
-
 /// Immutable factored core shared via `Arc` so probe clones copy only mutable `U` and `etas`.
 #[derive(Clone, Debug)]
 pub(super) struct LuStaticCore {
@@ -235,7 +183,6 @@ pub(super) struct Factorization {
     pub(super) max_pivot_entry: f64,
     #[cfg(test)]
     pub(super) active_markowitz_tol: f64,
-    pub(super) precision_state: FactorPrecisionState,
 }
 
 impl Factorization {
@@ -256,27 +203,6 @@ impl Factorization {
             .nnz()
             .saturating_add(self.upper.nnz())
             .saturating_add(self.etas.eta_nnz())
-    }
-
-    #[must_use]
-    pub(super) const fn is_dd(&self) -> bool {
-        matches!(self.precision_state, FactorPrecisionState::Dd(_))
-    }
-
-    pub(super) fn dd_basis_mut(&mut self) -> Option<&mut DdBasis> {
-        match &mut self.precision_state {
-            FactorPrecisionState::F64 => None,
-            FactorPrecisionState::Dd(basis) => Some(basis),
-        }
-    }
-
-    pub(super) fn require_dd_basis(&self) -> Result<&DdBasis, Error> {
-        match &self.precision_state {
-            FactorPrecisionState::Dd(basis) => Ok(basis),
-            FactorPrecisionState::F64 => Err(Error::NumericalFailure {
-                stage: Stage::Factorization,
-            }),
-        }
     }
 }
 
@@ -555,7 +481,6 @@ impl Factorization {
             max_pivot_entry: work.active.growth.max_seen,
             #[cfg(test)]
             active_markowitz_tol: markowitz_tol,
-            precision_state: FactorPrecisionState::F64,
         };
         Ok(TierOutcome::Factored {
             spread,

@@ -16,10 +16,10 @@ use milp_core::coord::{LpCol, LpRow};
 use milp_core::domain::{Coeff, Endpoint, Interval, ObjSense};
 use milp_core::index::{BitSet, IndexVec, TableKind};
 
-use super::postsolve::{DualizedPostsolve, Postsolve};
-use super::{
-    Orientation, PresolveResult, PresolvedLp, PrimalDualPair, RawFarkas, RawRay, RawSolution,
-};
+use super::{Orientation, RawFarkas, RawRay, RawSolution};
+
+/// Postsolved exact `(primal, dual)` vector pair.
+pub(crate) type PrimalDualPair<S> = (IndexVec<LpCol, S>, IndexVec<LpRow, S>);
 use crate::cert::{CertScalar, CertValue};
 use crate::error::{CertError, Error};
 use crate::lp::Model;
@@ -147,40 +147,6 @@ impl DualizedModel {
         dual_ray: &[(LpCol, S)],
     ) -> Result<Vec<(LpRow, S)>, Error> {
         Self::uncrush_farkas_pairs(self.orig_row_count(), dual_ray, S::is_zero)
-    }
-
-    pub(super) fn presolve(
-        self,
-        model: &Model,
-        control: &mut RunControl<'_>,
-    ) -> Result<PresolveResult, Error> {
-        match super::PresolveResult::run_primal(self.model(), control)? {
-            PresolveResult::Reduced(lp) => {
-                let mut stats = lp.stats;
-                stats.orig_vars = model.var_count();
-                stats.orig_rows = model.row_count();
-                let postsolve = match lp.postsolve {
-                    Postsolve::Primal(inner) => {
-                        Postsolve::Dualized(Box::new(DualizedPostsolve::new(inner, self)))
-                    }
-                    Postsolve::Dualized(_) => return Err(Error::DimensionMismatch),
-                };
-                Ok(PresolveResult::Reduced(Box::new(PresolvedLp {
-                    model: lp.model,
-                    postsolve,
-                    stats,
-                })))
-            }
-            PresolveResult::Solved(raw) => {
-                Ok(PresolveResult::Solved(self.uncrush_raw_solution(&raw)?))
-            }
-            PresolveResult::Unbounded(ray) => {
-                Ok(PresolveResult::Infeasible(self.uncrush_raw_farkas(&ray)?))
-            }
-            // Dual infeasibility allows either primal unboundedness or infeasibility.
-            PresolveResult::Infeasible(_) => super::PresolveResult::run_primal(model, control),
-            PresolveResult::Stopped(kind) => Ok(PresolveResult::Stopped(kind)),
-        }
     }
 
     pub(super) fn uncrush_raw_solution(&self, raw: &RawSolution) -> Result<RawSolution, Error> {

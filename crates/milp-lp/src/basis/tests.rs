@@ -14,9 +14,8 @@ use proptest::prelude::*;
 use super::eta::EtaArena;
 use super::lu::active::{Active, DegreeList, LoadScratch};
 use super::lu::dense::{DenseLimits, DensePivot, DenseSink, DenseTrailingLu};
-use super::lu::{
-    FactorResult, Factorization, LuStep, LuWork, MarkowitzLadder, MarkowitzTier, RawLines,
-};
+use super::lu::{FactorResult, Factorization, LuWork, MarkowitzLadder, MarkowitzTier};
+use super::types::{LuStep, RawLines};
 
 fn factorize_basis(
     dim: usize,
@@ -1494,7 +1493,7 @@ fn peer_matrix_compaction_and_dfs_reprobe() {
 fn dd_exact_transformations_and_guards() {
     use milp_exact::dyadic::mul_pow2;
 
-    use super::dd::Dd;
+    use super::types::Dd;
 
     // Knuth two_sum preserves 1e-16 lost in IEEE-754 f64 addition.
     let s = Dd::two_sum(1.0, 1e-16);
@@ -1586,7 +1585,7 @@ fn hilbert_entry(scale: i64, row: usize, col: usize) -> f64 {
 #[test]
 fn dd_refinement_improves_ill_conditioned_ftran_and_btran() {
     use super::FactorPrecision;
-    use super::dd::Dd;
+    use super::types::Dd;
 
     // Exact integer-scaled 10x10 Hilbert matrix: H_ij = lcm(1..=19) / (i + j + 1).
     // (Rank-4 panel LU puts 8x8/9x9 within the f64 rounding floor; 10x10 keeps both FTRAN and
@@ -1838,9 +1837,11 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
     // refine_ftran preserves the best iterate when a correction fails or worsens the residual.
     let mut bad_sol = Scattered::<Position, f64>::new(n_u32);
     bad_sol.set(Position::new(0), f64::INFINITY).expect("inf");
-    let factor = basis.require_factor().expect("factor");
+    let (factor, dd_opt) = basis.require_factor_parts().expect("factor");
+    let dd = dd_opt.expect("dd");
     assert!(matches!(
-        factor.refine_ftran(
+        super::dd::DdBasis::refine_ftran(
+            super::dd::DdSystem { factor, dd },
             &rhs,
             &mut bad_sol,
             policy.zero_tol(),
@@ -1856,7 +1857,8 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
     let mut bad_rhs = Scattered::<LpRow, f64>::new(n_u32);
     bad_rhs.set(LpRow::new(0), f64::NAN).expect("nan");
     assert!(matches!(
-        factor.refine_ftran(
+        super::dd::DdBasis::refine_ftran(
+            super::dd::DdSystem { factor, dd },
             &bad_rhs,
             &mut x,
             policy.zero_tol(),
@@ -1873,24 +1875,25 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
     exact_sol.set(Position::new(0), 1.0).expect("x0");
     // Corrupt dd_basis column 0 with a huge unrelated multiplier so the LU correction worsens
     // B * x - rhs; refine_ftran must reject the worsening candidate and leave exact_sol unchanged.
-    let mut corrupted = factor.clone();
+    let mut corrupted_dd = dd.clone();
     let mut corrupt_col = Scattered::<LpRow, f64>::new(n_u32);
     corrupt_col.set(LpRow::new(0), 100.0).expect("bad");
     corrupt_col.set(LpRow::new(1), 100.0).expect("bad");
-    corrupted
-        .dd_basis_mut()
-        .expect("dd")
+    corrupted_dd
         .replace_col(Position::new(0), &corrupt_col)
         .expect("replace");
-    corrupted
-        .refine_ftran(
-            &rhs,
-            &mut exact_sol,
-            policy.zero_tol(),
-            &mut scratch,
-            &mut control,
-        )
-        .expect("rollback");
+    super::dd::DdBasis::refine_ftran(
+        super::dd::DdSystem {
+            factor,
+            dd: &corrupted_dd,
+        },
+        &rhs,
+        &mut exact_sol,
+        policy.zero_tol(),
+        &mut scratch,
+        &mut control,
+    )
+    .expect("rollback");
     assert!(
         (exact_sol.get(Position::new(0)).expect("x0") - 1.0).abs() < 1e-15,
         "worsening correction must preserve original iterate"

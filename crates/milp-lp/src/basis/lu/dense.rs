@@ -10,7 +10,8 @@ use milp_core::index::{CapacityError, IndexVec, PackedOpt, TableKind};
 use milp_core::kernel::KernelDispatch;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
-use super::{Active, DenseCol, LuStep, PivotDiag, RawLines, SingularInfo};
+use super::super::types::{DenseCol, LuStep, PivotDiag, RawLines};
+use super::{Active, SingularInfo};
 use crate::error::{Error, Stage};
 use crate::lp::{FACTOR_CHARGE_FLUSH_FLOPS, Position, charge_factor_flops};
 

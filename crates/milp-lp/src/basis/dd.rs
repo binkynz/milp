@@ -1,104 +1,4 @@
-//! Portable IEEE-754 double-double (`Dd`) arithmetic for exact error-free transformations.
-//!
-//! [`Dd::two_prod`] relies on IEEE-754 [`f64::mul_add`], which uses exact software/libm `fma` when
-//! hardware FMA is absent and therefore avoids Veltkamp/Dekker splitting overflow.
-
-/// Portable IEEE-754 double-double number representing `hi + lo`.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Dd {
-    hi: f64,
-    lo: f64,
-}
-
-impl Dd {
-    pub(super) const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
-
-    #[must_use]
-    pub(super) const fn from_f64(x: f64) -> Self {
-        Self { hi: x, lo: 0.0 }
-    }
-
-    #[must_use]
-    pub(super) const fn hi(self) -> f64 {
-        self.hi
-    }
-
-    #[must_use]
-    pub(super) const fn lo(self) -> f64 {
-        self.lo
-    }
-
-    #[must_use]
-    pub(super) fn to_f64(self) -> f64 {
-        self.hi() + self.lo()
-    }
-
-    #[must_use]
-    pub(super) const fn is_finite(self) -> bool {
-        self.hi().is_finite() && self.lo().is_finite()
-    }
-
-    #[must_use]
-    pub(super) fn is_zero(self) -> bool {
-        self.hi == 0.0 && self.lo == 0.0
-    }
-
-    /// Exact Knuth 6-flop error-free transformation for `a + b`.
-    #[must_use]
-    pub(super) fn two_sum(a: f64, b: f64) -> Self {
-        let s = a + b;
-        let v = s - a;
-        Self {
-            hi: s,
-            lo: (a - (s - v)) + (b - v),
-        }
-    }
-
-    /// Fast 3-flop error-free transformation for `a + b` when `|a| >= |b|`.
-    #[must_use]
-    pub(super) fn quick_two_sum(a: f64, b: f64) -> Self {
-        let s = a + b;
-        Self {
-            hi: s,
-            lo: b - (s - a),
-        }
-    }
-
-    /// Exact error-free transformation for `a * b` using IEEE-754 [`f64::mul_add`] (hardware FMA
-    /// when available, exact software fallback otherwise).
-    #[must_use]
-    pub(super) fn two_prod(a: f64, b: f64) -> Self {
-        let p = a * b;
-        Self {
-            hi: p,
-            lo: a.mul_add(b, -p),
-        }
-    }
-
-    #[must_use]
-    pub(super) fn add(self, rhs: Self) -> Self {
-        let s = Self::two_sum(self.hi, rhs.hi);
-        let t = Self::two_sum(self.lo, rhs.lo);
-        let v = Self::two_sum(s.hi, s.lo + t.hi);
-        Self::two_sum(v.hi, v.lo + t.lo)
-    }
-
-    #[must_use]
-    pub(super) fn sub(self, rhs: Self) -> Self {
-        self.add(Self {
-            hi: -rhs.hi,
-            lo: -rhs.lo,
-        })
-    }
-
-    #[must_use]
-    pub(super) fn mul_f64(self, rhs: f64) -> Self {
-        let p = Self::two_prod(self.hi, rhs);
-        Self::quick_two_sum(p.hi, p.lo + self.lo * rhs)
-    }
-}
-
-// --- Double-double iterative refinement ---
+//! Portable double-double (`Dd`) iterative refinement for [`super::types::FactorPrecision::Dd`].
 
 use milp_core::clock::{CounterFamily, Ops, RunControl};
 use milp_core::coord::LpRow;
@@ -107,8 +7,9 @@ use milp_core::sparse::Scattered;
 use milp_core::units::FiniteF64;
 use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
-use super::lu::{Factorization, RawLines};
+use super::lu::Factorization;
 use super::solve::SolveScratch;
+use super::types::{Dd, RawLines, RefineVecs};
 use crate::error::{Error, Stage};
 use crate::lp::Position;
 
@@ -116,8 +17,8 @@ const MAX_REFINE_PASSES: usize = 2;
 const REFINE_STOP_TOL: f64 = 1e-14;
 const REFINE_PROGRESS_FACTOR: f64 = 0.5;
 
-/// Scaled basis-column snapshot retained inside [`Factorization`] only for
-/// [`super::pivot::FactorPrecision::Dd`].
+/// Scaled basis-column snapshot retained inside [`super::Basis`] only for
+/// [`super::types::FactorPrecision::Dd`].
 #[derive(Clone, Debug)]
 pub(super) struct DdBasis {
     cols: IndexVec<Position, Vec<(LpRow, f64)>>,
@@ -171,22 +72,58 @@ impl DdBasis {
     }
 }
 
-impl Factorization {
-    /// Refines an `FTRAN` solution `x` in place using portable double-double residuals.
-    pub(crate) fn refine_ftran(
-        &self,
+/// Paired factorization and double-double basis snapshot for iterative refinement.
+#[derive(Clone, Copy)]
+pub(crate) struct DdSystem<'a> {
+    pub(crate) factor: &'a Factorization,
+    pub(crate) dd: &'a DdBasis,
+}
+
+impl DdBasis {
+    /// Refines an `FTRAN` solution when `sys` is `Some` (no-op for `F64` bases).
+    pub(crate) fn refine_ftran_opt(
+        sys: Option<DdSystem<'_>>,
         rhs: &Scattered<LpRow, f64>,
         x: &mut Scattered<Position, f64>,
         zero_tol: f64,
         scratch: &mut SolveScratch,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let dd_basis = self.require_dd_basis()?;
+        let Some(sys) = sys else {
+            return Ok(());
+        };
+        Self::refine_ftran(sys, rhs, x, zero_tol, scratch, control)
+    }
+
+    /// Refines a `BTRAN` solution when `sys` is `Some` (no-op for `F64` bases).
+    pub(crate) fn refine_btran_opt(
+        sys: Option<DdSystem<'_>>,
+        rhs: &Scattered<Position, f64>,
+        y: &mut Scattered<LpRow, f64>,
+        zero_tol: f64,
+        scratch: &mut SolveScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        let Some(sys) = sys else {
+            return Ok(());
+        };
+        Self::refine_btran(sys, rhs, y, zero_tol, scratch, control)
+    }
+
+    /// Refines an `FTRAN` solution `x` in place using portable double-double residuals.
+    pub(crate) fn refine_ftran(
+        sys: DdSystem<'_>,
+        rhs: &Scattered<LpRow, f64>,
+        x: &mut Scattered<Position, f64>,
+        zero_tol: f64,
+        scratch: &mut SolveScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
         let mut dd_ws = std::mem::take(&mut scratch.dd_refine);
         let result = refine_loop(
             RefineSys {
-                factor: self,
-                dd_basis,
+                factor: sys.factor,
+                dd_basis: sys.dd,
                 rhs,
                 sol: x,
             },
@@ -200,7 +137,7 @@ impl Factorization {
                 res_rhs: &mut dd_ws.res_row,
                 delta: &mut dd_ws.delta_pos,
             },
-            DdBasis::ftran_residual,
+            Self::ftran_residual,
             |fac, dr, dx, ws| fac.ftran_sparse(dr, dx, 0.0, ws),
         );
         scratch.dd_refine = dd_ws;
@@ -209,19 +146,18 @@ impl Factorization {
 
     /// Refines a `BTRAN` solution `y` in place using portable double-double residuals.
     pub(crate) fn refine_btran(
-        &self,
+        sys: DdSystem<'_>,
         rhs: &Scattered<Position, f64>,
         y: &mut Scattered<LpRow, f64>,
         zero_tol: f64,
         scratch: &mut SolveScratch,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        let dd_basis = self.require_dd_basis()?;
         let mut dd_ws = std::mem::take(&mut scratch.dd_refine);
         let result = refine_loop(
             RefineSys {
-                factor: self,
-                dd_basis,
+                factor: sys.factor,
+                dd_basis: sys.dd,
                 rhs,
                 sol: y,
             },
@@ -235,7 +171,7 @@ impl Factorization {
                 res_rhs: &mut dd_ws.res_pos,
                 delta: &mut dd_ws.delta_row,
             },
-            DdBasis::btran_residual,
+            Self::btran_residual,
             |fac, dr, dy, ws| {
                 ws.ensure_dim(fac.dim())?;
                 fac.btran_core(dr, dy, 0.0, &mut ws.work, &mut ws.dfs_btran)
@@ -244,36 +180,6 @@ impl Factorization {
         scratch.dd_refine = dd_ws;
         result
     }
-}
-
-/// Reusable double-double refinement scratch buffers owned by [`SolveScratch`] (never `Basis`).
-#[derive(Clone, Debug)]
-pub(super) struct DdRefineScratch {
-    vecs: RefineVecs,
-    res_row: Scattered<LpRow, f64>,
-    res_pos: Scattered<Position, f64>,
-    delta_pos: Scattered<Position, f64>,
-    delta_row: Scattered<LpRow, f64>,
-}
-
-impl Default for DdRefineScratch {
-    fn default() -> Self {
-        Self {
-            vecs: RefineVecs::default(),
-            res_row: Scattered::new(0),
-            res_pos: Scattered::new(0),
-            delta_pos: Scattered::new(0),
-            delta_row: Scattered::new(0),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct RefineVecs {
-    cur: Vec<Dd>,
-    cand: Vec<Dd>,
-    res: Vec<Dd>,
-    res_cand: Vec<Dd>,
 }
 
 struct RefineBufs<'a, R: Key, S: Key> {

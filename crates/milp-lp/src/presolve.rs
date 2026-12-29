@@ -34,7 +34,7 @@ use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 
 pub(crate) use self::dualize::DualizedModel;
-pub(crate) use self::postsolve::{Postsolve, PrimalDualPair};
+pub(crate) use self::postsolve::{DualizedPostsolve, Postsolve};
 use self::state::PresolveState;
 use crate::cert::CertValue;
 use crate::error::Error;
@@ -289,13 +289,43 @@ impl PresolveResult {
         if matches!(orientation, Orientation::Dualized) {
             match DualizedModel::build_metered(model, control)? {
                 dualize::DualBuild::Built(dualized) => {
-                    return dualized.presolve(model, control);
+                    return Self::run_dualized(*dualized, model, control);
                 }
                 dualize::DualBuild::Stopped(kind) => return Ok(Self::Stopped(kind)),
                 dualize::DualBuild::Unsupported => {}
             }
         }
         Self::run_primal(model, control)
+    }
+
+    fn run_dualized(
+        dualized: DualizedModel,
+        model: &Model,
+        control: &mut RunControl<'_>,
+    ) -> Result<Self, Error> {
+        match Self::run_primal(dualized.model(), control)? {
+            Self::Reduced(lp) => {
+                let mut stats = lp.stats;
+                stats.orig_vars = model.var_count();
+                stats.orig_rows = model.row_count();
+                let postsolve = match lp.postsolve {
+                    Postsolve::Primal(inner) => {
+                        Postsolve::Dualized(Box::new(DualizedPostsolve::new(inner, dualized)))
+                    }
+                    Postsolve::Dualized(_) => return Err(Error::DimensionMismatch),
+                };
+                Ok(Self::Reduced(Box::new(PresolvedLp {
+                    model: lp.model,
+                    postsolve,
+                    stats,
+                })))
+            }
+            Self::Solved(raw) => Ok(Self::Solved(dualized.uncrush_raw_solution(&raw)?)),
+            Self::Unbounded(ray) => Ok(Self::Infeasible(dualized.uncrush_raw_farkas(&ray)?)),
+            // Dual infeasibility allows either primal unboundedness or infeasibility.
+            Self::Infeasible(_) => Self::run_primal(model, control),
+            Self::Stopped(kind) => Ok(Self::Stopped(kind)),
+        }
     }
 
     pub(super) fn run_primal(model: &Model, control: &mut RunControl<'_>) -> Result<Self, Error> {

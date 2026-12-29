@@ -13,9 +13,8 @@ use crate::basis::{NonbasicStatus, Status};
 use crate::error::{Error, Stage};
 use crate::lp::{Col, ColumnKind, Position, ScaledLp};
 use crate::simplex::perturb::BoundPerturb;
-use crate::simplex::pricing::Tolerances;
+use crate::simplex::pricing::{PricingRule, Tolerances};
 use crate::simplex::ratio::PrimalBreakpoint;
-use crate::simplex::schedule::PricingRule;
 use crate::simplex::weights::WeightState;
 use crate::simplex::{EngineState, SimplexWorkspace};
 
@@ -23,23 +22,6 @@ const HARRIS_SLACK_FRACTION: f64 = 0.5;
 const PARTIAL_PRICING_MIN_COLS: usize = 1024;
 const PARTIAL_SHORTLIST_MIN: usize = 8;
 const PERTURB_ESCALATE_STEP: f64 = 3.0;
-
-/// Active phase of primal simplex.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrimalPhase {
-    /// Minimizing the piecewise-linear sum of bound infeasibilities.
-    PhaseOne,
-    /// Optimizing the real objective over a primal-feasible basis.
-    PhaseTwo,
-}
-
-impl PrimalPhase {
-    /// Returns `true` during Phase I.
-    #[must_use]
-    pub(crate) const fn is_phase_one(self) -> bool {
-        matches!(self, Self::PhaseOne)
-    }
-}
 
 /// Selected entering nonbasic column for primal simplex.
 #[derive(Clone, Copy, Debug)]

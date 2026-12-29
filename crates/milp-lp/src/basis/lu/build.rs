@@ -1,84 +1,234 @@
 //! Reusable raw elimination scratch lines and finalization helpers converting them into
 //! `LowerFactor` and `UpperCore`.
 
+use milp_core::clock::RunControl;
 use milp_core::coord::LpRow;
 use milp_core::index::{CapacityError, IndexVec, PackedOpt, TableKind};
-use milp_core::sparse::Lines;
+use milp_core::kernel::KernelDispatch;
+use milp_core::sparse::{Lines, PeerMatrix};
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
+use super::super::types::{ElimRank, LuStep, PivotDiag, RawLines};
 use super::active::SchurLimits;
-use super::{ElimRank, LowerFactor, LuStep, LuWork, PermPair, PivotDiag, UpperCore};
+use super::{Factorization, LowerFactor, LuWork, PermPair, UpperCore};
 use crate::error::Error;
-use crate::lp::Position;
+use crate::lp::{Position, charge_factor_flops};
 
-/// Reusable compressed-line scratch buffer (`milp_core::sparse::Lines` is immutable once built).
-#[derive(Clone, Debug)]
-pub(crate) struct RawLines<I> {
-    starts: Vec<u32>,
-    indices: Vec<I>,
-    values: Vec<f64>,
+const STACK_IDX_CAP: usize = 64;
+
+pub(crate) fn sparse_axpy_steps(
+    kd: KernelDispatch,
+    work: &mut IndexVec<LuStep, f64>,
+    steps: &[LuStep],
+    mults: &[f64],
+    val: f64,
+    idx_buf: &mut Vec<usize>,
+) -> Result<(), Error> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let ok = if steps.len() <= STACK_IDX_CAP {
+        let mut stack = [0_usize; STACK_IDX_CAP];
+        if let Some(dst) = stack.get_mut(..steps.len()) {
+            for (slot, &step) in dst.iter_mut().zip(steps) {
+                *slot = step.index();
+            }
+            kd.sparse_axpy_sub_checked(work.as_mut_slice(), dst, mults, val)
+        } else {
+            false
+        }
+    } else {
+        idx_buf.clear();
+        idx_buf.extend(steps.iter().map(|s| s.index()));
+        kd.sparse_axpy_sub_checked(work.as_mut_slice(), idx_buf, mults, val)
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::DimensionMismatch)
+    }
 }
 
-impl<I> Default for RawLines<I> {
-    fn default() -> Self {
-        Self {
-            starts: vec![0],
-            indices: Vec::new(),
-            values: Vec::new(),
-        }
+pub(crate) trait Adjacency {
+    fn slot(&self, step: LuStep) -> Option<(&[LuStep], &[f64])>;
+}
+
+impl Adjacency for Lines<LuStep, f64> {
+    fn slot(&self, step: LuStep) -> Option<(&[LuStep], &[f64])> {
+        self.line(step.get())
     }
 }
 
-impl<I> RawLines<I> {
-    pub(crate) fn reset(&mut self, line_cap: usize, nnz_cap: usize) {
-        self.starts.clear();
-        self.starts.reserve(line_cap.saturating_add(1));
-        self.starts.push(0);
-        self.indices.clear();
-        self.indices.reserve(nnz_cap);
-        self.values.clear();
-        self.values.reserve(nnz_cap);
-    }
+pub(crate) struct UpperCols<'a>(pub(crate) &'a PeerMatrix<LuStep, LuStep, f64>);
+pub(crate) struct UpperRows<'a>(pub(crate) &'a PeerMatrix<LuStep, LuStep, f64>);
 
-    #[must_use]
-    pub(crate) fn line_count(&self) -> u32 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "push_line validates line count <= u32::MAX"
-        )]
-        {
-            self.starts.len().saturating_sub(1) as u32
+impl Adjacency for UpperCols<'_> {
+    fn slot(&self, step: LuStep) -> Option<(&[LuStep], &[f64])> {
+        self.0.col_entries(step)
+    }
+}
+
+impl Adjacency for UpperRows<'_> {
+    fn slot(&self, step: LuStep) -> Option<(&[LuStep], &[f64])> {
+        self.0.row_entries(step)
+    }
+}
+
+/// Reusable probe buffers for [`Factorization::check_probe_residual`].
+pub(super) struct ProbeBufs<'a> {
+    pub(super) probe: &'a mut IndexVec<LuStep, f64>,
+    pub(super) resid: &'a mut Vec<f64>,
+}
+
+impl Factorization {
+    pub(crate) fn sweep_lower(
+        &self,
+        work: &mut IndexVec<LuStep, f64>,
+        idx_buf: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let kd = KernelDispatch::new();
+        let dim = self.dim();
+        for idx in 0..dim {
+            let raw = u32::try_from(idx)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, idx))?;
+            let step = LuStep::new(raw);
+            let val = work.get(step).copied().ok_or(Error::DimensionMismatch)?;
+            if val == 0.0 {
+                continue;
+            }
+            let (rows, mults) = self
+                .core
+                .lower
+                .by_col()
+                .line(raw)
+                .ok_or(Error::DimensionMismatch)?;
+            sparse_axpy_steps(kd, work, rows, mults, val, idx_buf)?;
         }
-    }
-
-    #[must_use]
-    pub(crate) fn nnz(&self) -> usize {
-        self.indices.len()
-    }
-
-    pub(crate) fn push_line(&mut self, entries: &[(I, f64)]) -> Result<(), Error>
-    where
-        I: Copy,
-    {
-        let _ = u32::try_from(self.starts.len())
-            .map_err(|_| CapacityError::u32_overflow(TableKind::Lines, self.starts.len()))?;
-        let new_nnz = u32::try_from(self.indices.len().saturating_add(entries.len()))
-            .map_err(|_| CapacityError::u32_overflow(TableKind::Nonzeros, usize::MAX))?;
-        for &(idx, val) in entries {
-            self.indices.push(idx);
-            self.values.push(val);
-        }
-        self.starts.push(new_nnz);
         Ok(())
     }
 
-    #[must_use]
-    pub(crate) fn line(&self, idx: u32) -> Option<(&[I], &[f64])> {
-        let i = u32_to_usize(idx);
-        let begin = u32_to_usize(*self.starts.get(i)?);
-        let end = u32_to_usize(*self.starts.get(i.checked_add(1)?)?);
-        Some((self.indices.get(begin..end)?, self.values.get(begin..end)?))
+    pub(crate) fn sweep_upper(
+        &self,
+        work: &mut IndexVec<LuStep, f64>,
+        idx_buf: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let kd = KernelDispatch::new();
+        let u_cols = UpperCols(&self.upper.mat);
+        for &entry in self.upper.order.iter().rev() {
+            if let Some(step) = entry.get() {
+                self.sweep_pivot(kd, step, &u_cols, work, idx_buf)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sweep_pivot(
+        &self,
+        kd: KernelDispatch,
+        step: LuStep,
+        edges: &impl Adjacency,
+        work: &mut IndexVec<LuStep, f64>,
+        idx_buf: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let slot_val = work.get_mut(step).ok_or(Error::DimensionMismatch)?;
+        if *slot_val == 0.0 {
+            return Ok(());
+        }
+        *slot_val *= self
+            .upper
+            .diag
+            .get(step)
+            .copied()
+            .ok_or(Error::DimensionMismatch)?
+            .inv();
+        let val = *slot_val;
+        let (others, mults) = edges.slot(step).ok_or(Error::DimensionMismatch)?;
+        sparse_axpy_steps(kd, work, others, mults, val, idx_buf)
+    }
+
+    /// Checks whether a freshly factored matrix's residual on a deterministic probe vector stays
+    /// within tolerance, avoiding unnecessary Markowitz re-factorizations on well-behaved
+    /// ill-conditioned bases.
+    pub(super) fn check_probe_residual(
+        &self,
+        dim: usize,
+        basis_cols: &RawLines<LpRow>,
+        max_initial: f64,
+        bufs: ProbeBufs<'_>,
+        control: &mut RunControl<'_>,
+    ) -> Result<bool, Error> {
+        let ProbeBufs { probe, resid } = bufs;
+        if dim == 0 {
+            return Ok(true);
+        }
+        if probe.len() == dim {
+            probe.fill(dim, 0.0);
+        } else {
+            probe.try_fill(dim, 0.0)?;
+        }
+        resid.clear();
+        resid.resize(dim, 0.0);
+        for r in 0..dim {
+            let sign = if (r & 1) == 0 { 1.0 } else { -1.0 };
+            if let Some(slot) = resid.get_mut(r) {
+                *slot = -sign;
+            }
+            let inv_raw = self
+                .core
+                .row_perm
+                .inv
+                .get(LpRow::new(u32::try_from(r).map_err(|_| {
+                    CapacityError::u32_overflow(TableKind::Rows, r)
+                })?))
+                .copied()
+                .ok_or(Error::DimensionMismatch)?;
+            *probe.get_mut(inv_raw).ok_or(Error::DimensionMismatch)? = sign;
+        }
+        let mut idx_buf = Vec::new();
+        self.sweep_lower(probe, &mut idx_buf)?;
+        for eta in self.etas.iter() {
+            eta.apply_forward(probe);
+        }
+        self.sweep_upper(probe, &mut idx_buf)?;
+        let mut probe_flops = usize_to_u64(self.current_nnz().saturating_mul(2).max(dim));
+        let mut x_norm = 0.0_f64;
+        for col_u in 0..basis_cols.line_count() {
+            let pos = Position::new(col_u);
+            let step = self
+                .core
+                .col_perm
+                .inv
+                .get(pos)
+                .copied()
+                .ok_or(Error::DimensionMismatch)?;
+            let xv = probe.get(step).copied().ok_or(Error::DimensionMismatch)?;
+            if !xv.is_finite() {
+                charge_factor_flops(probe_flops, control)?;
+                return Ok(false);
+            }
+            x_norm = f64_max(x_norm, xv.abs());
+            if let Some((rows, vals)) = basis_cols.line(col_u) {
+                probe_flops =
+                    probe_flops.saturating_add(usize_to_u64(rows.len().saturating_mul(2)));
+                for (&row, &val) in rows.iter().zip(vals) {
+                    if let Some(slot) = resid.get_mut(row.index()) {
+                        *slot += val * xv;
+                    }
+                }
+            }
+        }
+        let mut r_norm = 0.0_f64;
+        for &rv in resid.iter() {
+            if !rv.is_finite() {
+                charge_factor_flops(probe_flops, control)?;
+                return Ok(false);
+            }
+            r_norm = f64_max(r_norm, rv.abs());
+        }
+        charge_factor_flops(probe_flops, control)?;
+        let tol = 1e-7 * f64_max(1.0, max_initial * x_norm);
+        Ok(r_norm.total_cmp(&tol).is_le())
     }
 }
 

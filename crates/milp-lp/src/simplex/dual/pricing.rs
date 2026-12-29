@@ -15,8 +15,7 @@ use super::row_heap::{InfeasibleRowHeap, dual_row_score};
 use crate::basis::Status;
 use crate::error::{Error, Stage};
 use crate::lp::{Col, ColumnKind, Position, ScaledLp, ScaledRange};
-use crate::simplex::pricing::Tolerances;
-use crate::simplex::schedule::PricingRule;
+use crate::simplex::pricing::{PricingRule, Tolerances};
 use crate::simplex::weights::{DseSwitch, EdgeWeightEngine};
 use crate::simplex::{EngineState, Iterate, LeavingTarget};
 

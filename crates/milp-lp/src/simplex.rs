@@ -243,8 +243,6 @@ pub struct SimplexWorkspace {
     pub(crate) rejected: BitSet<Col>,
     /// Primal Phase-I violation signs indexed by basis position.
     pub(crate) phase_costs: IndexVec<Position, ViolationSign>,
-    /// Reusable unscaled tableau-row output slice backing `Session::extract_tableau_row`.
-    pub(crate) tab_out: Vec<(Col, f64)>,
 }
 
 impl Default for SimplexWorkspace {
@@ -273,7 +271,6 @@ impl SimplexWorkspace {
             row_heap: InfeasibleRowHeap::new(),
             rejected: BitSet::new(0),
             phase_costs: IndexVec::new(),
-            tab_out: Vec::new(),
         }
     }
 

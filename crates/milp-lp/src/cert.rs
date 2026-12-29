@@ -13,8 +13,10 @@ mod verify;
 
 use std::num::{NonZeroU32, NonZeroU64};
 
+use milp_core::clock::StopKind;
 use milp_core::coord::{LpCol, LpRow};
 use milp_core::index::{IndexVec, Key};
+use milp_core::util::total_eq_slice;
 pub use milp_exact::CertValue;
 use milp_exact::ExactScalar;
 #[cfg(feature = "bigint")]
@@ -619,5 +621,119 @@ impl Verifier<'_> {
             .iter()
             .map(|&(k, ref v)| (k, v.to_rational()))
             .collect()
+    }
+}
+
+/// Terminal or cooperatively stopped outcome returned by [`crate::Session::solve`] and
+/// [`crate::solve`].
+#[derive(Clone, Debug)]
+pub enum LpOutcome {
+    /// Exact certified optimal solution.
+    Optimal(OptimalityCertificate),
+    /// Exact certified Farkas proof of primal infeasibility.
+    Infeasible(FarkasCertificate),
+    /// Exact certified proof of primal unboundedness.
+    Unbounded(UnboundedRayCertificate),
+    /// Exact certified improving recession ray proving dual infeasibility without requiring a
+    /// feasible base point.
+    DualInfeasible(DualFarkasCertificate),
+    /// Execution halted cooperatively before reaching a terminal proof.
+    Stopped {
+        /// Reason execution stopped.
+        kind: StopKind,
+        /// Exact verified dual bound when an unperturbed dual-feasible iterate exists.
+        dual_bound: Option<CertValue>,
+        /// Unscaled primal values when all structural entries are finite.
+        primal: Option<IndexVec<LpCol, f64>>,
+    },
+}
+
+impl LpOutcome {
+    /// Constructs a validated [`Self::Stopped`] outcome, dropping `primal` if any entry is
+    /// non-finite so callers enforce primal finiteness in one place.
+    #[must_use]
+    pub fn stopped(
+        kind: StopKind,
+        dual_bound: Option<CertValue>,
+        primal: Option<IndexVec<LpCol, f64>>,
+    ) -> Self {
+        let primal = primal.filter(|vec| vec.as_slice().iter().all(|v| v.is_finite()));
+        Self::Stopped {
+            kind,
+            dual_bound,
+            primal,
+        }
+    }
+
+    /// Returns `true` when `self` carries an exact terminal proof certificate.
+    #[must_use]
+    pub const fn is_certified_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Optimal(_) | Self::Infeasible(_) | Self::Unbounded(_) | Self::DualInfeasible(_)
+        )
+    }
+
+    /// Optimal exact objective value when `self` is [`Self::Optimal`].
+    #[must_use]
+    pub const fn objective(&self) -> Option<&CertValue> {
+        match self {
+            Self::Optimal(cert) => Some(cert.objective()),
+            Self::Infeasible(_)
+            | Self::Unbounded(_)
+            | Self::DualInfeasible(_)
+            | Self::Stopped { .. } => None,
+        }
+    }
+
+    /// Cooperative stop reason when `self` is [`Self::Stopped`].
+    #[must_use]
+    pub const fn stop_kind(&self) -> Option<StopKind> {
+        match self {
+            Self::Stopped { kind, .. } => Some(*kind),
+            Self::Optimal(_)
+            | Self::Unbounded(_)
+            | Self::Infeasible(_)
+            | Self::DualInfeasible(_) => None,
+        }
+    }
+
+    fn eq_opt_primal(a: Option<&IndexVec<LpCol, f64>>, b: Option<&IndexVec<LpCol, f64>>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(va), Some(vb)) => total_eq_slice(va.as_slice(), vb.as_slice()),
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+}
+
+impl PartialEq for LpOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Optimal(a), Self::Optimal(b)) => a == b,
+            (Self::Infeasible(a), Self::Infeasible(b)) => a == b,
+            (Self::Unbounded(a), Self::Unbounded(b)) => a == b,
+            (Self::DualInfeasible(a), Self::DualInfeasible(b)) => a == b,
+            (
+                Self::Stopped {
+                    kind: ka,
+                    dual_bound: da,
+                    primal: pa,
+                },
+                Self::Stopped {
+                    kind: kb,
+                    dual_bound: db,
+                    primal: pb,
+                },
+            ) => ka == kb && da == db && Self::eq_opt_primal(pa.as_ref(), pb.as_ref()),
+            (
+                Self::Optimal(_)
+                | Self::Infeasible(_)
+                | Self::Unbounded(_)
+                | Self::DualInfeasible(_)
+                | Self::Stopped { .. },
+                _,
+            ) => false,
+        }
     }
 }

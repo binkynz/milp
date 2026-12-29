@@ -4,10 +4,11 @@
 use milp_core::clock::RunControl;
 use milp_core::index::TableKind;
 
-use super::concurrent::SimplexEngine;
+use super::dispatch::{SimplexEngine, StartHint};
 use crate::basis::{
     Basis, BasisSnapshot, CrashMode, FactorPrecision, Partition, build_crash_basis_metered,
 };
+use crate::certify::CertInput;
 use crate::error::Error;
 use crate::lp::{Col, Position, ScaledLp, Scaling, WorkingView};
 use crate::policy::Policy;
@@ -16,10 +17,10 @@ use crate::simplex::{
     SolveContext,
 };
 
-/// Reusable warm-start snapshot exchanged via [`std::mem::swap`] inside [`super::ProbeScratch`]
+/// Reusable warm-start snapshot exchanged via [`std::mem::swap`] inside `ProbeScratch`
 /// so heap capacities stay permanently warm and `cold_basis` is preserved across probes.
 #[derive(Clone, Debug)]
-pub(super) struct WarmSnapshot {
+pub(crate) struct WarmSnapshot {
     basis: Basis,
     iterate: Iterate,
     dual_weights: EdgeWeightEngine<Position, DseSwitch>,
@@ -28,7 +29,7 @@ pub(super) struct WarmSnapshot {
 
 impl WarmSnapshot {
     /// Captures a clone of `warm` reusing all existing capacities in `self`.
-    pub(super) fn clone_from_warm(&mut self, warm: &WarmEngine) {
+    pub(crate) fn clone_from_warm(&mut self, warm: &WarmEngine) {
         self.basis.clone_from(&warm.engine.basis);
         self.iterate.clone_from(&warm.engine.iterate);
         self.dual_weights.clone_from(&warm.dual_weights);
@@ -37,13 +38,13 @@ impl WarmSnapshot {
 
     /// Whether the captured warm engine was still on an un-crashed cold logical basis.
     #[cfg(test)]
-    pub(super) const fn cold_basis(&self) -> bool {
+    pub(crate) const fn cold_basis(&self) -> bool {
         self.cold_basis
     }
 
     /// Whether the captured basis currently holds a materialized LU factor.
     #[cfg(test)]
-    pub(super) const fn has_factor(&self) -> bool {
+    pub(crate) const fn has_factor(&self) -> bool {
         self.basis.has_factor()
     }
 }
@@ -51,7 +52,7 @@ impl WarmSnapshot {
 /// Single-owner warm-start engine bundle hiding `EngineState` and both edge-weight engines so
 /// basis/bound transitions can never leave stale nonbasic statuses or stale edge weights behind.
 #[derive(Clone, Debug)]
-pub(super) struct WarmEngine {
+pub(crate) struct WarmEngine {
     engine: EngineState,
     dual_weights: EdgeWeightEngine<Position, DseSwitch>,
     primal_weights: EdgeWeightEngine<Col>,
@@ -60,7 +61,7 @@ pub(super) struct WarmEngine {
 
 impl WarmEngine {
     /// Initializes an all-logical warm state for `view` under `policy`.
-    pub(super) fn logical(view: WorkingView<'_>, policy: &Policy) -> Result<Self, Error> {
+    pub(crate) fn logical(view: WorkingView<'_>, policy: &Policy) -> Result<Self, Error> {
         let model = view.model();
         let engine = EngineState::logical(view, policy)?;
         let (dual_weights, primal_weights) =
@@ -92,7 +93,6 @@ impl WarmEngine {
         &mut self,
         engine: SimplexEngine,
         lp: &ScaledLp,
-        _policy: &Policy,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
         if !self.cold_basis {
@@ -111,28 +111,38 @@ impl WarmEngine {
 
     /// Returns whether this engine is still on an un-crashed cold logical basis.
     #[cfg(test)]
-    pub(super) const fn is_cold_basis(&self) -> bool {
+    pub(crate) const fn is_cold_basis(&self) -> bool {
         self.cold_basis
     }
 
     /// Read-only access to dual edge weights for unit tests.
     #[cfg(test)]
-    pub(super) const fn dual_weights(&self) -> &EdgeWeightEngine<Position, DseSwitch> {
+    pub(crate) const fn dual_weights(&self) -> &EdgeWeightEngine<Position, DseSwitch> {
         &self.dual_weights
     }
 
     /// Read-only access to the underlying basis and scaled iterate.
-    pub(super) const fn engine(&self) -> &EngineState {
+    pub(crate) const fn engine(&self) -> &EngineState {
         &self.engine
     }
 
+    /// Borrows the certification input view (partition, scaled primal, scaled dual).
+    #[must_use]
+    pub(crate) const fn cert_input(&self) -> CertInput<'_> {
+        CertInput {
+            partition: self.engine.basis.partition(),
+            primal: self.engine.iterate.primal(),
+            dual: self.engine.iterate.dual(),
+        }
+    }
+
     /// Read-only access to the active basis and LU factorization.
-    pub(super) const fn basis(&self) -> &Basis {
+    pub(crate) const fn basis(&self) -> &Basis {
         &self.engine.basis
     }
 
     /// Clones a lightweight snapshot of the active basis partition.
-    pub(super) fn basis_snapshot(&self) -> BasisSnapshot {
+    pub(crate) fn basis_snapshot(&self) -> BasisSnapshot {
         self.engine.basis.snapshot()
     }
 
@@ -148,7 +158,7 @@ impl WarmEngine {
 
     /// Allocates a [`WarmSnapshot`] capturing this engine's basis, iterate, dual weights, and
     /// `cold_basis` flag.
-    pub(super) fn snapshot_warm(&self) -> WarmSnapshot {
+    pub(crate) fn snapshot_warm(&self) -> WarmSnapshot {
         WarmSnapshot {
             basis: self.engine.basis.clone(),
             iterate: self.engine.iterate.clone(),
@@ -159,25 +169,30 @@ impl WarmEngine {
 
     /// Exchanges active basis, iterate, dual weights, and `cold_basis` flag with `snap` via
     /// [`std::mem::swap`] so all heap allocations remain permanently warm.
-    pub(super) fn swap_snapshot(&mut self, snap: &mut WarmSnapshot) {
+    pub(crate) fn swap_snapshot(&mut self, snap: &mut WarmSnapshot) {
         std::mem::swap(&mut self.engine.basis, &mut snap.basis);
         std::mem::swap(&mut self.engine.iterate, &mut snap.iterate);
         std::mem::swap(&mut self.dual_weights, &mut snap.dual_weights);
         std::mem::swap(&mut self.cold_basis, &mut snap.cold_basis);
     }
 
+    /// Sanitizes a single nonbasic column's status against `lp` in `O(1)`.
+    pub(crate) fn sanitize_col(&mut self, col: Col, lp: &ScaledLp) -> Result<(), Error> {
+        let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
+        self.engine.basis.sanitize_col_status(col, range)
+    }
+
     /// Sanitizes every nonbasic status in `self.engine.basis` against `lp`.
-    pub(super) fn sync_bounds(&mut self, lp: &ScaledLp) -> Result<(), Error> {
+    pub(crate) fn sync_bounds(&mut self, lp: &ScaledLp) -> Result<(), Error> {
         self.engine.basis.sanitize_nonbasic_statuses(lp)
     }
 
     /// Restores `snapshot`, sanitizes nonbasic statuses against `lp`, synchronizes nonbasic
     /// primal values, and unconditionally invalidates both edge-weight engines.
-    pub(super) fn restore_basis(
+    pub(crate) fn restore_basis(
         &mut self,
         lp: &ScaledLp,
         snapshot: &BasisSnapshot,
-        _policy: &Policy,
     ) -> Result<(), Error> {
         let mut partition = Partition::from_snapshot(snapshot);
         partition.sanitize_nonbasic_statuses(lp)?;
@@ -192,7 +207,7 @@ impl WarmEngine {
 
     /// Constructs a fresh warm engine for `partition` after cut-row topology changes without
     /// mutating any existing state until the caller commits the atomic swap.
-    pub(super) fn from_partition_migrated(
+    pub(crate) fn from_partition_migrated(
         partition: Partition,
         var_count: usize,
         new_rows: usize,
@@ -223,9 +238,9 @@ impl WarmEngine {
         *self = other;
     }
 
-    /// Drops the cached LU factor and rebuilds the basis from its snapshot using `policy` while
-    /// preserving the active [`FactorPrecision`].
-    pub(super) fn reset_factor_with_policy(&mut self, _policy: &Policy) {
+    /// Drops the cached LU factor and rebuilds the basis from its snapshot while preserving the
+    /// active [`FactorPrecision`].
+    pub(super) fn reset_factor(&mut self) {
         let snap = self.engine.basis.snapshot();
         let prev_precision = self.engine.basis.precision();
         let mut next_basis = Basis::from_partition(Partition::from_snapshot(&snap));
@@ -285,13 +300,13 @@ impl WarmEngine {
     }
 
     /// Marks both dual and primal edge-weight engines uninitialized.
-    pub(super) const fn invalidate_weights(&mut self) {
+    pub(crate) const fn invalidate_weights(&mut self) {
         self.dual_weights.invalidate();
         self.primal_weights.invalidate();
     }
 
     /// Runs dual simplex preserving warm dual edge weights.
-    pub(super) fn run_dual(
+    pub(crate) fn run_dual(
         &mut self,
         ctx: SolveContext<'_>,
         ws: &mut SimplexWorkspace,
@@ -326,28 +341,35 @@ impl WarmEngine {
         }
     }
 
-    /// Lightweight primal-feasibility hint for engine dispatch when a factor is already loaded.
-    pub(super) fn warm_primal_hint(&self, lp: &ScaledLp, primal_tol: f64) -> Option<bool> {
+    /// Classifies warm-start state for engine dispatch:
+    /// - un-crashed logical basis -> [`StartHint::Cold`],
+    /// - unfactored restored or cut-migrated warm basis -> [`StartHint::WarmPrimalInfeasible`],
+    /// - factored basis -> primal feasibility check against `primal_tol`.
+    #[must_use]
+    pub(crate) fn start_hint(&self, lp: &ScaledLp, primal_tol: f64) -> StartHint {
+        if self.cold_basis {
+            return StartHint::Cold;
+        }
         if !self.engine.basis.has_factor() {
-            return None;
+            return StartHint::WarmPrimalInfeasible;
         }
         let bounds = lp.bounds().as_slice();
         let primal = self.engine.iterate.primal().as_slice();
         if bounds.len() != primal.len() {
-            return None;
+            return StartHint::WarmPrimalInfeasible;
         }
         for (&range, &x) in bounds.iter().zip(primal) {
             if !x.is_finite() {
-                return Some(false);
+                return StartHint::WarmPrimalInfeasible;
             }
             if range.is_lower_finite() && (range.lower() - x).total_cmp(&primal_tol).is_gt() {
-                return Some(false);
+                return StartHint::WarmPrimalInfeasible;
             }
             if range.is_upper_finite() && (x - range.upper()).total_cmp(&primal_tol).is_gt() {
-                return Some(false);
+                return StartHint::WarmPrimalInfeasible;
             }
         }
-        Some(true)
+        StartHint::WarmPrimalFeasible
     }
 }
 

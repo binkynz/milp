@@ -8,13 +8,13 @@ use milp_core::kernel::KernelDispatch;
 use milp_core::units::NonNegFiniteF64;
 use milp_core::util::{f64_max, f64_min};
 
+use super::cholesky::{CholeskySolver, FactorCtx, FactoredCholesky};
 use super::space::{HsdPoint, HsdResiduals, assemble_normal_rhs};
+use super::standard::{BoxIdx, StandardForm, StdCol, VarKind};
 use super::step_dir::{
     RefineBuffers, RefineIo, StepDirection, build_scaling, compute_dx_component,
     compute_homog_denom,
 };
-use crate::barrier::cholesky::{CholeskySolver, FactorCtx, FactoredCholesky};
-use crate::barrier::standard::{BoxIdx, StandardForm, StdCol, VarKind};
 use crate::error::{Error, Stage};
 
 const MAX_REG_RETRIES: usize = 5;

@@ -17,8 +17,8 @@ use milp_format::mps::{ReadOptions, read_path, read_str};
 use milp_lp::{Model, solve};
 
 pub use self::exec::{Arm, Executor, SolveSample, SolveSpec};
-use crate::ledger::{CheckLevel, Row, RowIdentity, RowOutcome, RowStats, Shape, Status, Verdict};
-use crate::reference::{KochCheck, KochOptimum, Scientific};
+use crate::ledger::{Row, RowIdentity, RowStats, Shape, Status, Verdict};
+use crate::reference::NetlibRef;
 
 /// Independently verified outcome expressed in original unscaled coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,124 +75,6 @@ impl VerifiedOutcome {
             ) => false,
         }
     }
-
-    /// Scores this verified outcome against an optional published [`KochOptimum`].
-    #[must_use]
-    pub fn score(&self, sense: ObjSense, optimum: Option<&KochOptimum>) -> RowOutcome {
-        let published = optimum.map_or("-", KochOptimum::printed).to_owned();
-        let (status, verdict, check, objective, bound, detail) = match self {
-            Self::Optimal {
-                objective,
-                objective_without_offset,
-                dual_bound,
-            } => {
-                let cmp = if optimum.is_some() {
-                    objective_without_offset
-                } else {
-                    objective
-                };
-                let (v, d) = match optimum {
-                    Some(r) => match r.check(cmp) {
-                        c @ KochCheck::Exact { .. } => (Verdict::Exact, c.to_string()),
-                        c @ KochCheck::Wrong { .. } => (Verdict::Wrong, c.to_string()),
-                    },
-                    None => (Verdict::Pass, "-".to_owned()),
-                };
-                (
-                    Status::Optimal,
-                    v,
-                    CheckLevel::Exact,
-                    Scientific::new(cmp, 20).to_string(),
-                    Scientific::new(dual_bound, 16).to_string(),
-                    d,
-                )
-            }
-            Self::Infeasible { margin } => {
-                let (v, d) = if optimum.is_some() {
-                    (Verdict::Wrong, "infeasible vs published".to_owned())
-                } else {
-                    (
-                        Verdict::Pass,
-                        format!("margin={}", Scientific::new(margin, 8)),
-                    )
-                };
-                (
-                    Status::Infeasible,
-                    v,
-                    CheckLevel::Exact,
-                    "-".to_owned(),
-                    "-".to_owned(),
-                    d,
-                )
-            }
-            Self::Unbounded { rate } => {
-                let (v, d) = if optimum.is_some() {
-                    (Verdict::Wrong, "unbounded vs published".to_owned())
-                } else {
-                    (Verdict::Pass, format!("rate={}", Scientific::new(rate, 8)))
-                };
-                (
-                    Status::Unbounded,
-                    v,
-                    CheckLevel::Exact,
-                    "-".to_owned(),
-                    "-".to_owned(),
-                    d,
-                )
-            }
-            Self::DualInfeasible => (
-                Status::DualInfeasible,
-                if optimum.is_some() {
-                    Verdict::Wrong
-                } else {
-                    Verdict::Open
-                },
-                CheckLevel::None,
-                "-".to_owned(),
-                "-".to_owned(),
-                "dual_infeasible".to_owned(),
-            ),
-            Self::Stopped {
-                kind,
-                dual_bound,
-                dual_bound_without_offset,
-            } => {
-                let shown = if optimum.is_some() {
-                    dual_bound_without_offset.as_ref()
-                } else {
-                    dual_bound.as_ref()
-                };
-                let (v, d) = match (shown, optimum) {
-                    (Some(b), Some(r)) if !r.permits_bound(sense, b) => (
-                        Verdict::Wrong,
-                        "dual bound contradicts published".to_owned(),
-                    ),
-                    _ => (Verdict::Unsolved, format!("{kind:?}")),
-                };
-                (
-                    Status::Stopped,
-                    v,
-                    if shown.is_some() {
-                        CheckLevel::Exact
-                    } else {
-                        CheckLevel::None
-                    },
-                    "-".to_owned(),
-                    shown.map_or_else(|| "-".to_owned(), |b| Scientific::new(b, 16).to_string()),
-                    d,
-                )
-            }
-        };
-        RowOutcome {
-            status,
-            verdict,
-            check,
-            objective,
-            bound,
-            published,
-            detail,
-        }
-    }
 }
 
 impl fmt::Display for VerifiedOutcome {
@@ -217,19 +99,19 @@ pub struct VerifiedSample {
 }
 
 impl VerifiedSample {
-    /// Converts this verified sample into a [`Row`] scored against an optional [`KochOptimum`].
+    /// Converts this verified sample into a [`Row`] scored against an optional [`NetlibRef`].
     #[must_use]
     pub fn to_row(
         &self,
         id: RowIdentity,
         shape: Shape,
         sense: ObjSense,
-        optimum: Option<&KochOptimum>,
+        reference: Option<&NetlibRef>,
     ) -> Row {
         Row {
             id,
             shape,
-            outcome: self.verified.score(sense, optimum),
+            outcome: self.verified.score(sense, reference),
             stats: RowStats {
                 work: self.tallies.work.get(),
                 iters: self.tallies.iterations,
@@ -454,14 +336,14 @@ impl Instance {
         &self,
         id: RowIdentity,
         spec: &SolveSpec,
-        optimum: Option<&KochOptimum>,
+        reference: Option<&NetlibRef>,
     ) -> Row {
         let sample = self.solve(spec);
         VerifiedSample {
             verified: self.verify(&sample.outcome),
             tallies: sample.tallies,
         }
-        .to_row(id, self.shape, self.sense, optimum)
+        .to_row(id, self.shape, self.sense, reference)
     }
 
     /// Compares two configuration arms and asserts exact verified agreement.
@@ -525,17 +407,16 @@ impl Instance {
     pub fn scale_failure_row(
         id: RowIdentity,
         shape: Shape,
-        optimum: Option<&KochOptimum>,
+        reference: Option<&NetlibRef>,
         source: &ScaleError,
     ) -> Row {
-        let published = optimum.map_or("-", KochOptimum::printed);
+        let published = reference.map_or("-", NetlibRef::printed);
         let (status, verdict) = match source {
             ScaleError::EmptyInterval { .. } | ScaleError::InvertedRange { .. } => (
                 Status::Infeasible,
-                if optimum.is_some() {
-                    Verdict::Wrong
-                } else {
-                    Verdict::Open
+                match reference {
+                    Some(NetlibRef::Optimal(_)) => Verdict::Wrong,
+                    Some(NetlibRef::Infeasible) | None => Verdict::Open,
                 },
             ),
             ScaleError::UnrepresentableCoefficient { .. }

@@ -2,6 +2,7 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
+use milp_core::index::{IndexVec, Key};
 use milp_core::units::{NonNegFiniteF64, non_neg_finite_f64};
 #[cfg(feature = "bigint")]
 use milp_exact::Rational;
@@ -91,5 +92,19 @@ impl ReconMode {
         {
             None
         }
+    }
+
+    /// Reconstructs an entire [`IndexVec`] of finite `f64` candidates into [`CertValue`]s under
+    /// `self`.
+    #[must_use]
+    pub(crate) fn reconstruct_vec<K: Key>(
+        self,
+        values: &IndexVec<K, f64>,
+    ) -> Option<IndexVec<K, CertValue>> {
+        let mut out = IndexVec::with_capacity(values.len());
+        for (_, &v) in values.iter() {
+            out.push(self.reconstruct_cert(v)?).ok()?;
+        }
+        Some(out)
     }
 }

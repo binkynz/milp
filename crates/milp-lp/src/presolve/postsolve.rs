@@ -12,14 +12,12 @@ use milp_exact::Rational;
 use milp_exact::value::Value;
 
 use super::basis_map::BasisMap;
-use super::dualize::DualizedModel;
+use super::dualize::{DualizedModel, PrimalDualPair};
 use super::ops::RecoveryOp;
 use super::{Orientation, RawFarkas, RawRay, RawSolution};
 use crate::cert::{CertScalar, CertValue, Verifier as value};
 use crate::error::{CertError, Error};
 
-/// Postsolved exact `(primal, dual)` vector pair.
-pub(crate) type PrimalDualPair<S> = (IndexVec<LpCol, S>, IndexVec<LpRow, S>);
 /// Postsolved exact `(base_point, sparse_ray)` pair.
 pub(crate) type UnboundedPair<S> = (IndexVec<LpCol, S>, Vec<(LpCol, S)>);
 

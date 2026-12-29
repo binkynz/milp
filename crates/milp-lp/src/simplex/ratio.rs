@@ -7,8 +7,7 @@ use milp_core::units::{Peak, PositiveFiniteF64, Sign};
 use milp_core::util::{f64_max, f64_min};
 
 pub(super) use super::pricing::{BoundFlip, NonZeroFiniteF64};
-use super::primal::PrimalPhase;
-use super::schedule::PricingRule;
+use super::pricing::{PricingRule, PrimalPhase};
 use crate::error::{Error, Stage};
 use crate::lp::{Col, Position};
 

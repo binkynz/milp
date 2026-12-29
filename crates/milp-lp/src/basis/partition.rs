@@ -6,7 +6,7 @@ use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::invariant::{self, Origin};
 use milp_core::units::Sign;
 
-use crate::error::Error;
+use crate::error::{BoundError, Error};
 use crate::lp::{Col, ColumnKind, Position, ScaledRange};
 
 /// Nonbasic column resting status relative to its bounds.
@@ -50,6 +50,32 @@ impl NonbasicStatus {
             (Self::AtUpper, _, true) | (_, false, true) => Self::AtUpper,
             (_, true, _) => Self::AtLower,
             (_, false, false) => Self::Free,
+        }
+    }
+
+    /// Returns the resting endpoint value assigned to a nonbasic column under `self`, or `zero`
+    /// for free/superbasic statuses.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidBound`] with [`BoundError::InvalidScaledRange`] if `self` requires
+    /// a finite bound side that is unbounded in `bounds`.
+    pub(crate) fn resting_endpoint<T: Copy>(
+        self,
+        bounds: Interval<T>,
+        zero: T,
+    ) -> Result<T, Error> {
+        match self {
+            Self::AtLower | Self::Fixed => bounds
+                .lower()
+                .as_finite()
+                .copied()
+                .ok_or(Error::InvalidBound(BoundError::InvalidScaledRange)),
+            Self::AtUpper => bounds
+                .upper()
+                .as_finite()
+                .copied()
+                .ok_or(Error::InvalidBound(BoundError::InvalidScaledRange)),
+            Self::Free | Self::SuperBasic => Ok(zero),
         }
     }
 
@@ -447,6 +473,25 @@ impl Partition {
         }
     }
 
+    /// Clamps a single nonbasic column's status to one valid for `range` in `O(1)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Partition::set_nonbasic_status`].
+    pub(crate) fn sanitize_col_status(
+        &mut self,
+        col: Col,
+        range: crate::lp::ScaledRange,
+    ) -> Result<(), Error> {
+        if let Some(nb) = self.status(col).and_then(Status::as_nonbasic) {
+            let next = nb.sanitize(range);
+            if next != nb {
+                self.set_nonbasic_status(col, next)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Clamps every nonbasic status in `self` to one valid for `lp`.
     ///
     /// # Errors
@@ -459,13 +504,7 @@ impl Partition {
         for (idx, &range) in lp.bounds().as_slice().iter().enumerate() {
             let raw = u32::try_from(idx)
                 .map_err(|_| CapacityError::u32_overflow(TableKind::Columns, idx))?;
-            let col = Col::new(raw);
-            if let Some(nb) = self.status(col).and_then(Status::as_nonbasic) {
-                let next = nb.sanitize(range);
-                if next != nb {
-                    self.set_nonbasic_status(col, next)?;
-                }
-            }
+            self.sanitize_col_status(Col::new(raw), range)?;
         }
         Ok(())
     }

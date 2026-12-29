@@ -9,14 +9,10 @@ use milp_core::kernel::KernelDispatch;
 use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
-use self::sweep::sparse_axpy_steps;
-pub(super) use self::sweep::{
-    Adjacency, DfsScratch, EtaElimScratch, ProbeBufs, TableauRowCtx, UpperCols, UpperRows,
-};
-use super::dd::DdRefineScratch;
+pub(super) use self::sweep::DfsScratch;
 use super::eta::{CachedSpike, EtaArena, RowEta};
-use super::lu::{Factorization, LuStep, PivotDiag};
-use super::{FactorGen, SpikeSparsity};
+use super::lu::{Adjacency, Factorization, UpperCols, UpperRows, sparse_axpy_steps};
+use super::types::{DdRefineScratch, EtaElimScratch, FactorGen, LuStep, PivotDiag, SpikeSparsity};
 use crate::error::{Error, Stage};
 use crate::lp::{Col, Position};
 

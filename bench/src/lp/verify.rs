@@ -12,6 +12,185 @@ use milp_lp::{
 };
 
 use super::{Instance, VerifiedOutcome};
+use crate::ledger::{CheckLevel, RowOutcome, Status, Verdict};
+use crate::reference::{KochCheck, KochOptimum, NetlibRef, Scientific};
+
+impl VerifiedOutcome {
+    /// Scores this verified outcome against an optional published [`NetlibRef`].
+    #[must_use]
+    pub fn score(&self, sense: ObjSense, reference: Option<&NetlibRef>) -> RowOutcome {
+        let published = reference.map_or("-", NetlibRef::printed).to_owned();
+        if let Some(NetlibRef::Infeasible) = reference {
+            return self.score_infeasible(published);
+        }
+        let optimum = reference.and_then(NetlibRef::optimum);
+        self.score_optimum(sense, optimum, published)
+    }
+
+    fn score_infeasible(&self, published: String) -> RowOutcome {
+        let (status, verdict, check, detail) = match self {
+            Self::Optimal { .. } => (
+                Status::Optimal,
+                Verdict::Wrong,
+                CheckLevel::Exact,
+                "optimal vs published infeasible".to_owned(),
+            ),
+            Self::Infeasible { margin } => (
+                Status::Infeasible,
+                Verdict::Exact,
+                CheckLevel::Exact,
+                format!("margin={}", Scientific::new(margin, 8)),
+            ),
+            Self::Unbounded { .. } => (
+                Status::Unbounded,
+                Verdict::Wrong,
+                CheckLevel::Exact,
+                "unbounded vs published infeasible".to_owned(),
+            ),
+            Self::DualInfeasible => (
+                Status::DualInfeasible,
+                Verdict::Open,
+                CheckLevel::None,
+                "dual_infeasible".to_owned(),
+            ),
+            Self::Stopped { kind, .. } => (
+                Status::Stopped,
+                Verdict::Unsolved,
+                CheckLevel::None,
+                format!("{kind:?}"),
+            ),
+        };
+        RowOutcome {
+            status,
+            verdict,
+            check,
+            objective: "-".to_owned(),
+            bound: "-".to_owned(),
+            published,
+            detail,
+        }
+    }
+
+    fn score_optimum(
+        &self,
+        sense: ObjSense,
+        optimum: Option<&KochOptimum>,
+        published: String,
+    ) -> RowOutcome {
+        let (status, verdict, check, objective, bound, detail) = match self {
+            Self::Optimal {
+                objective,
+                objective_without_offset,
+                dual_bound,
+            } => {
+                let cmp = if optimum.is_some() {
+                    objective_without_offset
+                } else {
+                    objective
+                };
+                let (v, d) = match optimum {
+                    Some(r) => match r.check(cmp) {
+                        c @ KochCheck::Exact { .. } => (Verdict::Exact, c.to_string()),
+                        c @ KochCheck::Wrong { .. } => (Verdict::Wrong, c.to_string()),
+                    },
+                    None => (Verdict::Pass, "-".to_owned()),
+                };
+                (
+                    Status::Optimal,
+                    v,
+                    CheckLevel::Exact,
+                    Scientific::new(cmp, 20).to_string(),
+                    Scientific::new(dual_bound, 16).to_string(),
+                    d,
+                )
+            }
+            Self::Infeasible { margin } => {
+                let (v, d) = if optimum.is_some() {
+                    (Verdict::Wrong, "infeasible vs published".to_owned())
+                } else {
+                    (
+                        Verdict::Pass,
+                        format!("margin={}", Scientific::new(margin, 8)),
+                    )
+                };
+                (
+                    Status::Infeasible,
+                    v,
+                    CheckLevel::Exact,
+                    "-".to_owned(),
+                    "-".to_owned(),
+                    d,
+                )
+            }
+            Self::Unbounded { rate } => {
+                let (v, d) = if optimum.is_some() {
+                    (Verdict::Wrong, "unbounded vs published".to_owned())
+                } else {
+                    (Verdict::Pass, format!("rate={}", Scientific::new(rate, 8)))
+                };
+                (
+                    Status::Unbounded,
+                    v,
+                    CheckLevel::Exact,
+                    "-".to_owned(),
+                    "-".to_owned(),
+                    d,
+                )
+            }
+            Self::DualInfeasible => (
+                Status::DualInfeasible,
+                if optimum.is_some() {
+                    Verdict::Wrong
+                } else {
+                    Verdict::Open
+                },
+                CheckLevel::None,
+                "-".to_owned(),
+                "-".to_owned(),
+                "dual_infeasible".to_owned(),
+            ),
+            Self::Stopped {
+                kind,
+                dual_bound,
+                dual_bound_without_offset,
+            } => {
+                let shown = if optimum.is_some() {
+                    dual_bound_without_offset.as_ref()
+                } else {
+                    dual_bound.as_ref()
+                };
+                let (v, d) = match (shown, optimum) {
+                    (Some(b), Some(r)) if !r.permits_bound(sense, b) => (
+                        Verdict::Wrong,
+                        "dual bound contradicts published".to_owned(),
+                    ),
+                    _ => (Verdict::Unsolved, format!("{kind:?}")),
+                };
+                (
+                    Status::Stopped,
+                    v,
+                    if shown.is_some() {
+                        CheckLevel::Exact
+                    } else {
+                        CheckLevel::None
+                    },
+                    "-".to_owned(),
+                    shown.map_or_else(|| "-".to_owned(), |b| Scientific::new(b, 16).to_string()),
+                    d,
+                )
+            }
+        };
+        RowOutcome {
+            status,
+            verdict,
+            check,
+            objective,
+            bound,
+            published,
+            detail,
+        }
+    }
+}
 
 impl Instance {
     /// Independently verifies `outcome` against both the compiled simplex [`milp_lp::Model`] and

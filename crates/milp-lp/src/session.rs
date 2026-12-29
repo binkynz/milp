@@ -1,15 +1,12 @@
-//! Rank-6 session orchestration: [`LpOutcome`], [`ExecutedEngine`], [`TableauView`],
-//! persistent warm-starting [`Session`], deterministic dispatch, recovery, and concurrency.
+//! Rank-7 persistent warm-start LP session facade: [`Session`], [`TableauView`], [`LpStats`],
+//! [`LpRowSource`], [`ProbeBound`], and [`ProbeScratch`].
+//!
+//! Strictly acyclic internal DAG: `view -> active -> session`.
 
-mod active_problem;
-mod certify;
-mod concurrent;
-mod presolve_run;
-mod recovery;
+mod active;
 #[cfg(test)]
 mod tests;
 mod view;
-mod warm;
 
 use milp_core::clock::{RunControl, Work};
 use milp_core::coord::{CutId, LpCol, LpRow};
@@ -17,31 +14,24 @@ use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::exec::Execution;
 use milp_exact::dyadic::mul_pow2;
 
-use self::active_problem::ActiveProblem;
-use self::certify::{CertResolution, Certifier};
-use self::concurrent::{LpProfile, SimplexEngine, SolvePlan, StartHint};
-use self::presolve_run::PresolveRunner;
-use self::recovery::{ProblemFrame, RecoveryRunner, RecoveryStart, RecoveryTrigger};
-use self::view::sense_oriented_dual_bound;
-pub use self::view::{
-    ExecutedEngine, LpOutcome, LpRowSource, LpStats, ProbeBound, ProbeScratch, TableauView,
-};
-use crate::barrier::{BarrierOutcome, BarrierPoint};
+use self::active::ActiveProblem;
+pub use self::view::{LpRowSource, LpStats, ProbeBound, ProbeScratch, TableauView};
 use crate::basis::BasisSnapshot;
-use crate::cert::CertValue;
-use crate::crossover::{Crossover, CrossoverCleanup};
+use crate::cert::{CertValue, LpOutcome};
+use crate::certify::{CertResolution, Certifier};
 use crate::error::{Error, Stage};
 use crate::lp::{Col, CutRow, Model, Position, TrailMark};
-use crate::policy::{Policy, PresolveMode};
+use crate::policy::Policy;
 use crate::simplex::{PhaseOutcome, SimplexWorkspace, SolveContext};
 
 /// Persistent warm-start LP solver session owning an `ActiveProblem` (including its
-/// dimension-locked materialized state and warm-start engine), reusable scratch workspace, and
-/// immutable [`Policy`].
+/// dimension-locked materialized state and warm-start engine), reusable scratch workspace,
+/// tableau-row output buffer, and immutable [`Policy`].
 #[derive(Debug)]
 pub struct Session {
     problem: ActiveProblem,
     ws: SimplexWorkspace,
+    tab_out: Vec<(Col, f64)>,
     policy: Policy,
     last_stats: LpStats,
 }
@@ -55,21 +45,7 @@ impl Session {
         Ok(Self {
             problem,
             ws: SimplexWorkspace::new(),
-            policy,
-            last_stats: LpStats::default(),
-        })
-    }
-
-    /// Constructs a metered cold session for `model`, charging setup work to `control`.
-    pub(super) fn new_metered(
-        model: Model,
-        policy: Policy,
-        control: &mut RunControl<'_>,
-    ) -> Result<Self, Error> {
-        let problem = ActiveProblem::new_metered(model, &policy, control)?;
-        Ok(Self {
-            problem,
-            ws: SimplexWorkspace::new(),
+            tab_out: Vec::new(),
             policy,
             last_stats: LpStats::default(),
         })
@@ -82,6 +58,7 @@ impl Session {
         Self {
             problem: self.problem.fork(),
             ws: SimplexWorkspace::new(),
+            tab_out: Vec::new(),
             policy: self.policy,
             last_stats: LpStats::default(),
         }
@@ -95,21 +72,18 @@ impl Session {
     }
 
     /// Replaces the objective coefficients in the session overlay without altering the base model.
-    /// Eagerly patches scaled costs and invalidates cached edge weights when changed.
+    /// Atomically validates and patches scaled costs, invalidating cached edge weights on change.
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`] or [`Error::InvalidModel`].
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or
+    /// [`Error::NumericalFailure`].
     pub fn set_objective_override(&mut self, costs: &[i64]) -> Result<(), Error> {
-        if self.problem.set_obj_override(costs)? {
-            self.problem.warm_mut().invalidate_weights();
-        }
+        let _ = self.problem.set_obj_override(costs)?;
         Ok(())
     }
 
     /// Clears any active objective override, reverting eagerly to the base model's objective.
     pub fn clear_objective_override(&mut self) {
-        if self.problem.clear_obj_override() {
-            self.problem.warm_mut().invalidate_weights();
-        }
+        let _ = self.problem.clear_obj_override();
     }
 
     /// Live active cut rows mapped to their [`CutId`]s (always matching [`Self::active_cut_count`]).
@@ -226,17 +200,7 @@ impl Session {
     /// # Errors
     /// Returns [`Error::DimensionMismatch`] if `snapshot` does not match the active dimensions.
     pub fn restore_basis(&mut self, snapshot: &BasisSnapshot) -> Result<(), Error> {
-        self.problem.ensure_materialized(&self.policy)?;
-        let model = self.problem.active_core().model();
-        if snapshot.row_count() != model.row_count()
-            || snapshot.col_status().len() != model.col_count()
-        {
-            return Err(Error::DimensionMismatch);
-        }
-        let lp = self.problem.active_lp().clone();
-        self.problem
-            .warm_mut()
-            .restore_basis(&lp, snapshot, &self.policy)
+        self.problem.restore_basis(snapshot, &self.policy)
     }
 
     /// Materializes pending cut updates and returns a read-only view of the active basis,
@@ -275,13 +239,13 @@ impl Session {
             &mut self.ws.solve,
             control,
         )?;
-        self.ws.tab_out.clear();
+        self.tab_out.clear();
         let touched = self.ws.work_row.touched();
-        self.ws.tab_out.reserve(touched.len());
+        self.tab_out.reserve(touched.len());
         if scaling.limit() == 0 {
             for &col in touched {
                 let val = self.ws.work_row.get(col).ok_or(Error::DimensionMismatch)?;
-                self.ws.tab_out.push((col, val));
+                self.tab_out.push((col, val));
             }
         } else {
             let basic_col = basis
@@ -292,12 +256,10 @@ impl Session {
             for &col in touched {
                 let val = self.ws.work_row.get(col).ok_or(Error::DimensionMismatch)?;
                 let col_exp = scaling.primal_scale_exp(col)?;
-                self.ws
-                    .tab_out
-                    .push((col, mul_pow2(val, basic_exp - col_exp)));
+                self.tab_out.push((col, mul_pow2(val, basic_exp - col_exp)));
             }
         }
-        Ok(&self.ws.tab_out)
+        Ok(&self.tab_out)
     }
 
     /// Materializes pending cut updates and computes the exact nonbasic tableau row
@@ -332,9 +294,9 @@ impl Session {
         control: &mut RunControl<'_>,
     ) -> Result<LpOutcome, Error> {
         self.problem.ensure_materialized(&self.policy)?;
-        let trail = self.save_probe_state(scratch);
+        self.save_probe_state(scratch);
         let outcome = self.run_probe_dual_inner(scratch, control);
-        self.restore_probe_state(scratch, trail);
+        self.restore_probe_state(scratch);
         outcome
     }
 
@@ -349,19 +311,16 @@ impl Session {
         control: &mut RunControl<'_>,
     ) -> Result<ProbeBound, Error> {
         self.problem.ensure_materialized(&self.policy)?;
-        let trail = self.save_probe_state(scratch);
+        self.save_probe_state(scratch);
         let res = (|| -> Result<ProbeBound, Error> {
             let (core, lp, view, warm) = self.problem.split_solve();
             let ctx = SolveContext::new(lp, view, &self.policy)
                 .with_cost_exp(core.scaling().signed_cost_exp());
             let phase = warm.run_dual(ctx, &mut scratch.ws, control)?;
             let bound = match phase {
-                PhaseOutcome::Solved(()) => ProbeBound::DualBound(sense_oriented_dual_bound(
-                    lp,
-                    warm.engine(),
-                    view,
-                    core.scaling().cost_exp(),
-                )?),
+                PhaseOutcome::Solved(()) => {
+                    ProbeBound::from_solved(lp, warm.engine(), view, core.scaling().cost_exp())?
+                }
                 PhaseOutcome::PrimalInfeasible { .. } => ProbeBound::Infeasible,
                 PhaseOutcome::DualInfeasible { .. } => ProbeBound::DualInfeasible,
                 PhaseOutcome::Stopped(kind) => ProbeBound::Stopped(kind),
@@ -371,23 +330,21 @@ impl Session {
             tracing::debug!(?bound, "probe_dual_bound complete");
             Ok(bound)
         })();
-        self.restore_probe_state(scratch, trail);
+        self.restore_probe_state(scratch);
         res
     }
 
-    fn save_probe_state(&self, scratch: &mut ProbeScratch) -> TrailMark {
+    fn save_probe_state(&self, scratch: &mut ProbeScratch) {
         match &mut scratch.saved {
             Some(dst) => dst.clone_from_warm(self.problem.warm()),
             None => scratch.saved = Some(self.problem.snapshot_warm()),
         }
-        self.problem.mark()
     }
 
-    fn restore_probe_state(&mut self, scratch: &mut ProbeScratch, trail: TrailMark) {
+    fn restore_probe_state(&mut self, scratch: &mut ProbeScratch) {
         if let Some(saved) = scratch.saved.as_mut() {
             self.problem.swap_probe_warm(saved);
         }
-        self.problem.undo(trail);
     }
 
     fn run_probe_dual_inner(
@@ -399,7 +356,7 @@ impl Session {
         let ctx = SolveContext::new(lp, view, &self.policy)
             .with_cost_exp(core.scaling().signed_cost_exp());
         let phase = warm.run_dual(ctx, &mut scratch.ws, control)?;
-        match Certifier::new(view, core.scaling(), warm.engine()).certify(phase, control)? {
+        match Certifier::new(view, core.scaling(), warm.cert_input()).certify(phase, control)? {
             CertResolution::Done(out) => Ok(out),
             CertResolution::OptimalCertFailed | CertResolution::DualInfeasibleUncertified => {
                 match control.stop_reason() {
@@ -430,9 +387,11 @@ impl Session {
     ) -> Result<LpOutcome, Error> {
         let iters_before = control.tallies().iterations;
         let work_before = control.tallies().work.get();
-        let outcome = self.solve_unpresolved(exec, control)?;
+        let solved = self
+            .problem
+            .solve(&mut self.ws, &self.policy, exec, control)?;
         self.last_stats = LpStats {
-            engine: self.last_stats.engine,
+            engine: Some(solved.engine),
             iterations: control.tallies().iterations.saturating_sub(iters_before),
             work: Work::new(control.tallies().work.get().saturating_sub(work_before)),
         };
@@ -443,7 +402,7 @@ impl Session {
             work = self.last_stats.work.get(),
             "session solve complete"
         );
-        Ok(outcome)
+        Ok(solved.outcome)
     }
 
     /// Solves the active LP reusing caller-owned workspace `ws` to avoid per-session scratch
@@ -461,190 +420,4 @@ impl Session {
         std::mem::swap(&mut self.ws, ws);
         res
     }
-
-    fn profile(&self) -> LpProfile {
-        let model = self.problem.active_core().model();
-        let start_hint = match self
-            .problem
-            .warm()
-            .warm_primal_hint(self.problem.active_lp(), self.policy.primal_tol())
-        {
-            None => StartHint::Cold,
-            Some(true) => StartHint::WarmPrimalFeasible,
-            Some(false) => StartHint::WarmPrimalInfeasible,
-        };
-        LpProfile {
-            rows: model.row_count(),
-            cols: model.var_count(),
-            nnz: model.nnz(),
-            start_hint,
-            has_cuts: self.problem.active_cut_count() > 0,
-        }
-    }
-
-    pub(super) fn solve_unpresolved(
-        &mut self,
-        exec: &Execution,
-        control: &mut RunControl<'_>,
-    ) -> Result<LpOutcome, Error> {
-        self.problem.ensure_materialized(&self.policy)?;
-        match self::concurrent::SolvePlan::select(self.profile(), &self.policy, exec.workers()) {
-            SolvePlan::Single(engine) => {
-                self.last_stats.engine = Some(match engine {
-                    SimplexEngine::Primal => ExecutedEngine::Primal,
-                    SimplexEngine::Dual => ExecutedEngine::Dual,
-                });
-                self.solve_single(engine, control)
-            }
-            SolvePlan::Barrier => {
-                self.last_stats.engine = Some(ExecutedEngine::Barrier);
-                self.solve_with_barrier(control)
-            }
-            SolvePlan::Concurrent => {
-                self.last_stats.engine = None;
-                concurrent::WorkerReport::solve_concurrent(self, exec, control)
-            }
-        }
-    }
-
-    fn solve_single(
-        &mut self,
-        engine: SimplexEngine,
-        control: &mut RunControl<'_>,
-    ) -> Result<LpOutcome, Error> {
-        let (core, lp, view, warm) = self.problem.split_solve();
-        if let Err(err) = warm.maybe_apply_crash(engine, lp, &self.policy, control) {
-            if let Error::LimitReached(kind) = err {
-                return Ok(LpOutcome::stopped(kind, None, None));
-            }
-            return Err(err);
-        }
-        let ctx = SolveContext::new(lp, view, &self.policy)
-            .with_cost_exp(core.scaling().signed_cost_exp());
-        let phase = warm.run(engine, ctx, &mut self.ws, control)?;
-        let frame = ProblemFrame {
-            ctx,
-            scaling: core.scaling(),
-        };
-        match Certifier::new(view, core.scaling(), warm.engine()).certify(phase, control)? {
-            CertResolution::Done(outcome) => Ok(outcome),
-            CertResolution::ExactOverflow => Err(Error::ExactOverflow),
-            CertResolution::OptimalCertFailed => {
-                RecoveryRunner::new(frame, warm, &mut self.ws, control).run(RecoveryStart {
-                    engine,
-                    trigger: RecoveryTrigger::OptimalCertFailed,
-                })
-            }
-            CertResolution::DualInfeasibleUncertified => {
-                RecoveryRunner::new(frame, warm, &mut self.ws, control).run(RecoveryStart {
-                    engine,
-                    trigger: RecoveryTrigger::DualInfeasibleUncertified,
-                })
-            }
-            CertResolution::Breakdown(stage) => {
-                RecoveryRunner::new(frame, warm, &mut self.ws, control).run(RecoveryStart {
-                    engine,
-                    trigger: RecoveryTrigger::Breakdown(stage),
-                })
-            }
-        }
-    }
-
-    /// Runs `BarrierPoint::solve -> crossover -> cleanup simplex -> Certifier::certify`, falling back
-    /// cleanly to dual simplex on breakdown or uncertified outcomes.
-    fn solve_with_barrier(&mut self, control: &mut RunControl<'_>) -> Result<LpOutcome, Error> {
-        let barrier_outcome = BarrierPoint::solve(self.problem.active_lp(), &self.policy, control)?;
-        match barrier_outcome {
-            BarrierOutcome::Solved(point) => {
-                let core = self.problem.active_core();
-                let view = self.problem.working_view();
-                let ctx = SolveContext::new(self.problem.active_lp(), view, &self.policy)
-                    .with_cost_exp(core.scaling().signed_cost_exp());
-                let (state, xover) = Crossover::from_barrier(ctx, &point, &mut self.ws, control)?;
-                match xover {
-                    crate::lp::EngineOutcome::Solved(cleanup) => {
-                        self.problem.warm_mut().install_engine(state);
-                        let (engine, tag) = match cleanup {
-                            CrossoverCleanup::Primal => {
-                                (SimplexEngine::Primal, ExecutedEngine::Primal)
-                            }
-                            CrossoverCleanup::Dual => (SimplexEngine::Dual, ExecutedEngine::Dual),
-                        };
-                        self.last_stats.engine = Some(tag);
-                        self.solve_single(engine, control)
-                    }
-                    crate::lp::EngineOutcome::Stopped(kind) => {
-                        self.last_stats.engine = Some(ExecutedEngine::Barrier);
-                        Ok(LpOutcome::stopped(kind, None, None))
-                    }
-                    crate::lp::EngineOutcome::Breakdown(_)
-                    | crate::lp::EngineOutcome::PrimalInfeasible { .. }
-                    | crate::lp::EngineOutcome::DualInfeasible { .. } => {
-                        self.last_stats.engine = Some(ExecutedEngine::Dual);
-                        self.solve_single(SimplexEngine::Dual, control)
-                    }
-                }
-            }
-            BarrierOutcome::PrimalInfeasible { ray_hint } => self
-                .certify_barrier_or_fallback(PhaseOutcome::PrimalInfeasible { ray_hint }, control),
-            BarrierOutcome::DualInfeasible { ray_hint } => {
-                self.certify_barrier_or_fallback(PhaseOutcome::DualInfeasible { ray_hint }, control)
-            }
-            BarrierOutcome::Stopped(kind) => {
-                self.last_stats.engine = Some(ExecutedEngine::Barrier);
-                Ok(LpOutcome::stopped(kind, None, None))
-            }
-            BarrierOutcome::Breakdown(_) => {
-                self.last_stats.engine = Some(ExecutedEngine::Dual);
-                self.solve_single(SimplexEngine::Dual, control)
-            }
-        }
-    }
-
-    fn certify_barrier_or_fallback(
-        &mut self,
-        phase: PhaseOutcome,
-        control: &mut RunControl<'_>,
-    ) -> Result<LpOutcome, Error> {
-        let core = self.problem.active_core();
-        let view = self.problem.working_view();
-        match Certifier::new(view, core.scaling(), self.problem.warm().engine())
-            .certify(phase, control)?
-        {
-            CertResolution::Done(outcome) => {
-                self.last_stats.engine = Some(ExecutedEngine::Barrier);
-                Ok(outcome)
-            }
-            CertResolution::ExactOverflow => Err(Error::ExactOverflow),
-            CertResolution::OptimalCertFailed
-            | CertResolution::DualInfeasibleUncertified
-            | CertResolution::Breakdown(_) => {
-                self.last_stats.engine = Some(ExecutedEngine::Dual);
-                self.solve_single(SimplexEngine::Dual, control)
-            }
-        }
-    }
-}
-
-/// Convenience one-shot LP solver running presolve when enabled by [`Policy::presolve`] and
-/// falling back cleanly to solving the original model when postsolve certification fails.
-/// # Errors
-/// Returns [`Error`] on invalid model, overflow, or unrecoverable solver failure.
-pub fn solve(
-    model: &Model,
-    policy: &Policy,
-    exec: &Execution,
-    control: &mut RunControl<'_>,
-) -> Result<LpOutcome, Error> {
-    if matches!(policy.presolve(), PresolveMode::Standard)
-        && let Some(outcome) = PresolveRunner::new(model, policy, exec).run(control)?
-    {
-        return Ok(outcome);
-    }
-    let mut session = match Session::new_metered(model.clone(), *policy, control) {
-        Ok(s) => s,
-        Err(Error::LimitReached(kind)) => return Ok(LpOutcome::stopped(kind, None, None)),
-        Err(err) => return Err(err),
-    };
-    session.solve_unpresolved(exec, control)
 }

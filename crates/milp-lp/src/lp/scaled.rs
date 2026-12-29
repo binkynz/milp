@@ -266,6 +266,7 @@ impl ScaledLp {
     /// the matrix.
     /// # Errors
     /// Returns [`Error::DimensionMismatch`] or [`Error::NumericalFailure`].
+    #[cfg(test)]
     pub(crate) fn update_cost(
         &mut self,
         lp_col: LpCol,

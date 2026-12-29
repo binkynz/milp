@@ -21,7 +21,7 @@ use crate::cert::{CertValue, FarkasCertificate, OptimalityCertificate, Verifier 
 use crate::error::{CertError, Error};
 use crate::lp::{Col, Model};
 use crate::policy::{Policy, PresolveMode};
-use crate::session::{LpOutcome, Session, solve};
+use crate::{LpOutcome, Session, solve};
 
 fn clock() -> DetClock {
     DetClock::new(WorkerId::MAIN, FamilyWeights::default())

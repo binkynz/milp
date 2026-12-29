@@ -15,12 +15,11 @@ use super::dual::reapply_cost_shifts;
 use super::dual::row_heap::InfeasibleRowHeap;
 use super::dual::step::CommittedDualPivot;
 use super::perturb::{BoundPerturb, CostPerturb};
-use super::pricing::Tolerances;
-use super::primal::PrimalPhase;
+use super::pricing::{PricingRule, PrimalPhase, Tolerances};
 use super::primal::pricing::{EnteringCol, collect_primal_breakpoints};
 use super::ratio::{DualCandidate, PrimalBreakpoint, RatioScratch};
 use super::schedule::{
-    DualProgress, LoopSchedule, OptimalAction, PivotAction, PivotObs, PricingRule, SingularAction,
+    DualProgress, LoopSchedule, OptimalAction, PivotAction, PivotObs, SingularAction,
 };
 use super::weights::{
     DEFAULT_DEVEX_RESET_PERIOD, DseSwitch, EdgeWeightEngine, WeightOutcome, WeightPivot,
