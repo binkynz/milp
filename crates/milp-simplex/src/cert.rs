@@ -32,6 +32,9 @@ pub use self::solve::{solve_basis_exact, solve_basis_pair, solve_farkas_basis};
     reason = "canonical certificate scalar name exported at crate root"
 )]
 pub use self::value::CertValue;
+#[cfg(feature = "bigint")]
+pub(crate) use self::value::{lift_pairs_big, lift_vec_big};
+pub(crate) use self::value::{narrow_pairs, narrow_vec};
 pub use self::verify::{exact_objective, exact_residuals};
 use crate::lp::WorkingView;
 use crate::types::{Error, LpCol, LpRow};

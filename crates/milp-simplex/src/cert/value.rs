@@ -272,7 +272,11 @@ pub(super) fn narrow_slice(values: &[CertValue]) -> Option<Vec<Value>> {
     values.iter().map(CertValue::to_value).collect()
 }
 
-pub(super) fn narrow_vec<K: Key>(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::cert for session tier"
+)]
+pub(crate) fn narrow_vec<K: Key>(
     values: &IndexVec<K, CertValue>,
 ) -> Result<Option<IndexVec<K, Value>>, Error> {
     let mut out = IndexVec::with_capacity(values.len());
@@ -285,7 +289,11 @@ pub(super) fn narrow_vec<K: Key>(
     Ok(Some(out))
 }
 
-pub(super) fn narrow_pairs<K: Copy>(pairs: &[(K, CertValue)]) -> Option<Vec<(K, Value)>> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::cert for session tier"
+)]
+pub(crate) fn narrow_pairs<K: Copy>(pairs: &[(K, CertValue)]) -> Option<Vec<(K, Value)>> {
     pairs
         .iter()
         .map(|&(k, ref v)| v.to_value().map(|s| (k, s)))
@@ -293,7 +301,11 @@ pub(super) fn narrow_pairs<K: Copy>(pairs: &[(K, CertValue)]) -> Option<Vec<(K, 
 }
 
 #[cfg(feature = "bigint")]
-pub(super) fn lift_vec_big<K: Key>(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::cert for session tier"
+)]
+pub(crate) fn lift_vec_big<K: Key>(
     values: &IndexVec<K, CertValue>,
 ) -> Result<IndexVec<K, Rational>, Error> {
     let mut out = IndexVec::with_capacity(values.len());
@@ -304,7 +316,11 @@ pub(super) fn lift_vec_big<K: Key>(
 }
 
 #[cfg(feature = "bigint")]
-pub(super) fn lift_pairs_big<K: Copy>(pairs: &[(K, CertValue)]) -> Vec<(K, Rational)> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::cert for session tier"
+)]
+pub(crate) fn lift_pairs_big<K: Copy>(pairs: &[(K, CertValue)]) -> Vec<(K, Rational)> {
     pairs
         .iter()
         .map(|&(k, ref v)| (k, v.to_rational()))

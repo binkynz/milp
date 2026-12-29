@@ -6,6 +6,7 @@ mod certify_basis;
 mod concurrent;
 mod dispatch;
 mod overlay;
+mod presolve_run;
 mod recovery;
 #[cfg(test)]
 mod tests;
@@ -336,10 +337,19 @@ impl Session {
         }
     }
 
-    /// Solves the active LP (including active bound tightenings and cut rows) deterministically.
+    /// Solves the active LP (including active bound tightenings and cut rows) deterministically
+    /// on the original model representation (preserving [`TableauView`] and warm-basis contracts).
     /// # Errors
     /// Propagates non-recoverable errors or [`Error::NumericalFailure`] when recovery exhausts.
     pub fn solve(
+        &mut self,
+        exec: &Execution,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
+        self.solve_unpresolved(exec, control)
+    }
+
+    pub(super) fn solve_unpresolved(
         &mut self,
         exec: &Execution,
         control: &mut RunControl<'_>,
@@ -453,7 +463,8 @@ impl Session {
     }
 }
 
-/// Convenience one-shot LP solver constructing a [`Session`] and running [`Session::solve`].
+/// Convenience one-shot LP solver running presolve when enabled by [`Policy::presolve`] and
+/// falling back cleanly to solving the original model when postsolve certification fails.
 /// # Errors
 /// Returns [`Error`] on invalid model, overflow, or unrecoverable solver failure.
 pub fn solve(
@@ -462,6 +473,11 @@ pub fn solve(
     exec: &Execution,
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
+    if matches!(policy.presolve(), crate::types::PresolveMode::Standard)
+        && let Some(outcome) = presolve_run::solve_with_presolve(model, policy, exec, control)?
+    {
+        return Ok(outcome);
+    }
     let mut session = Session::new(model.clone(), *policy)?;
-    session.solve(exec, control)
+    session.solve_unpresolved(exec, control)
 }

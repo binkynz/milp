@@ -18,6 +18,9 @@ mod primal_phase;
 mod primal_pricing;
 mod ratio;
 mod schedule;
+mod sifting;
+#[cfg(test)]
+mod sifting_tests;
 #[cfg(test)]
 mod tests;
 mod weights;
@@ -31,6 +34,7 @@ pub use self::dual::solve_dual;
 pub use self::iterate::Iterate;
 pub use self::primal::solve_primal;
 pub use self::ratio::RatioScratch;
+pub use self::sifting::solve_sifting;
 pub use self::weights::{EdgeWeightEngine, WeightState};
 use crate::basis::{Basis, LuWork, SolveScratch};
 use crate::lp::{ScaledLp, WorkingView};

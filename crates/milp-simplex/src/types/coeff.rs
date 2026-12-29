@@ -32,6 +32,16 @@ impl Coeff {
         }
     }
 
+    /// Wraps `value` when `value != i64::MIN`, returning `None` otherwise.
+    #[must_use]
+    pub(crate) const fn from_non_min(value: i64) -> Option<Self> {
+        if value == i64::MIN {
+            None
+        } else {
+            Some(Self(value))
+        }
+    }
+
     /// Returns the underlying `i64` value (never `i64::MIN`).
     #[must_use]
     pub const fn get(self) -> i64 {

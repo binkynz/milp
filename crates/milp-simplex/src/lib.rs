@@ -5,8 +5,9 @@
 //!   reversible [`BoundOverlay`], incremental [`CutRows`], and unified [`WorkingView`].
 //! - [`basis`]: [`Partition`] bijection, deterministic crash basis, sparse Markowitz LU with
 //!   dense trailing fallback, Forrest-Tomlin row-eta updates, and hyper-sparse `FTRAN`/`BTRAN`.
-//! - [`simplex`]: primal and dual simplex engines over shared pricing, ratio, weight, overlay,
-//!   transactional pivot, and loop-schedule primitives.
+//! - [`mod@presolve`]: exact-recoverable LP presolve pipeline, postsolve stack, and basis map.
+//! - [`simplex`]: primal, dual, and sifting simplex engines over shared pricing, ratio, weight,
+//!   overlay, transactional pivot, and loop-schedule primitives.
 //! - [`cert`]: generic exact verification over [`milp_exact::ExactScalar`], continued-fraction
 //!   rational reconstruction, exact basis linear solves, and self-checking certificates.
 //! - [`session`]: persistent warm-start [`Session`], [`LpOutcome`], [`ProbeCheckpoint`],
@@ -19,6 +20,7 @@
 pub mod basis;
 pub mod cert;
 pub mod lp;
+pub mod presolve;
 pub mod session;
 pub mod simplex;
 pub mod types;
@@ -31,10 +33,14 @@ pub use self::lp::{
     BoundOverlay, CutRows, LpContext, LpDeltas, Model, ModelBuilder, ScaledLp, Scaling,
     SharedLpCore, TrailMark, WorkingView,
 };
+pub use self::presolve::{
+    BasisMap, ExactVal, Orientation, PASSES, Postsolve, PostsolveScalar, PresolvePass,
+    PresolveResult, PresolveStats, PresolvedLp, RecoveryOp, presolve,
+};
 pub use self::session::{LpOutcome, ProbeCheckpoint, Session, TableauView, solve};
 pub use self::simplex::{
     ColumnView, EdgeWeightEngine, EngineState, Iterate, PhaseOutcome, RatioScratch,
-    SimplexWorkspace, SolveContext, WeightState, solve_dual, solve_primal,
+    SimplexWorkspace, SolveContext, WeightState, solve_dual, solve_primal, solve_sifting,
 };
 pub use self::types::{
     Coeff, Col, ColumnKind, CutId, Error, LpCol, LpRow, Policy, Position, RunControl, RunLimits,
