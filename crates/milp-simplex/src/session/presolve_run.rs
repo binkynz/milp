@@ -13,6 +13,7 @@ use crate::cert::{FarkasCertificate, OptimalityCertificate, UnboundedRayCertific
 use crate::lp::{Model, WorkingView};
 use crate::presolve::{
     Orientation, Postsolve, PresolveResult, PresolvedLp, RawFarkas, RawRay, RawSolution, presolve,
+    select_orientation_metered,
 };
 use crate::types::{Error, Policy, RunControl, StopKind};
 
@@ -25,7 +26,7 @@ pub(super) fn solve_with_presolve(
     exec: &Execution,
     control: &mut RunControl<'_>,
 ) -> Result<Option<LpOutcome>, Error> {
-    let chosen = match crate::presolve::select_orientation_metered(model, policy, control) {
+    let chosen = match select_orientation_metered(model, policy, control) {
         Ok(o) => o,
         Err(Error::LimitReached(kind)) => return Ok(Some(LpOutcome::stopped(kind, None, None))),
         Err(err) => return Err(err),

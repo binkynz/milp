@@ -4,6 +4,7 @@ use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::Endpoint;
+use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
@@ -11,7 +12,7 @@ use crate::presolve::activity::{exact_div_i128_coeff, wide_to_coeff};
 use crate::presolve::ops::RecoveryOp;
 use crate::presolve::state::PresolveState;
 use crate::presolve::{PassStats, PresolvePass, PresolveTerminal};
-use crate::types::{Coeff, Error, LpCol, LpRow, RunControl};
+use crate::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Eliminates fixed/empty columns and free singleton columns in equality rows.
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,10 +34,7 @@ impl PresolvePass for SingletonCol {
             if let Some(stop) = control.check_stop() {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let col = LpCol::new(crate::types::checked_u32(
-                idx,
-                milp_core::index::TableKind::Columns,
-            )?);
+            let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
             if !state.is_col_active(col) {
                 continue;
             }

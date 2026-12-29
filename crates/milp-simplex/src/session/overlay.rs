@@ -10,7 +10,7 @@ use super::warm::WarmEngine;
 use crate::basis::{BasisSnapshot, Partition, Status};
 use crate::lp::{BoundOverlay, LpDeltas, Model, ScaledLp, SharedLpCore, TrailMark, WorkingView};
 use crate::types::{
-    ColumnKind, CutId, Error, LpCol, LpRow, Policy, Position, RunControl, checked_u32,
+    Coeff, ColumnKind, CutId, Error, LpCol, LpRow, Policy, Position, RunControl, checked_u32,
     classify_col, logical_col, structural_col,
 };
 
@@ -104,7 +104,7 @@ impl ActiveProblem {
         self.deltas.cuts.active_count()
     }
 
-    pub(super) fn obj_override(&self) -> Option<&[crate::types::Coeff]> {
+    pub(super) fn obj_override(&self) -> Option<&[Coeff]> {
         self.deltas.obj_override.as_ref().map(IndexVec::as_slice)
     }
 

@@ -1,14 +1,21 @@
 //! Dual simplex auxiliary Phase-I box bounds, leaving-row inspection, nonbasic placement,
 //! and sparse Farkas dual-ray hint reconstruction.
 
+use milp_core::index::TableKind;
 use milp_core::sparse::Scattered;
 use milp_core::util::f64_max;
 
 use crate::basis::Status;
 use crate::lp::{ScaledLp, ScaledRange};
-use crate::simplex::EngineState;
-use crate::simplex::pricing::{effective_dual_tol, effective_primal_tol, place_nonbasic_status};
-use crate::types::{Col, ColumnKind, Error, LpCol, LpRow, Position, Stage, classify_col};
+use crate::simplex::pricing::{
+    effective_dual_tol, effective_primal_tol, place_nonbasic_status, resting_value,
+    unscale_safe_min_lower_bound,
+};
+use crate::simplex::{EngineState, SolveContext};
+use crate::types::{
+    Col, ColumnKind, Error, LpCol, LpRow, Position, RunControl, Stage, StopKind, checked_u32,
+    classify_col,
+};
 
 /// Active phase of dual simplex encoding Phase-I box bounds vs Phase-II cost norm.
 #[derive(Clone, Copy, Debug)]
@@ -243,10 +250,7 @@ pub(in crate::simplex) fn place_nonbasics(
     let mut feasible = true;
     let col_count = state.basis.partition().col_count();
     for idx in 0..col_count {
-        let col = Col::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::Columns,
-        )?);
+        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
         let status = state
             .basis
             .partition()
@@ -274,7 +278,7 @@ pub(in crate::simplex) fn place_nonbasics(
             feasible = false;
         }
         state.basis.set_nonbasic_status(col, target)?;
-        let val = crate::simplex::pricing::resting_value(range, target)?;
+        let val = resting_value(range, target)?;
         *state
             .iterate
             .primal
@@ -294,10 +298,7 @@ pub(in crate::simplex) fn normalize_nonbasic_statuses(
 ) -> Result<(), Error> {
     let col_count = state.basis.partition().col_count();
     for idx in 0..col_count {
-        let col = Col::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::Columns,
-        )?);
+        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
         let status = state
             .basis
             .partition()
@@ -386,11 +387,11 @@ pub(in crate::simplex) fn build_recession_ray_hint(
 /// Evaluates the objective cutoff using a safe Lagrangian lower bound when unshifted, fresh,
 /// and dual-feasible. Returns `Ok(Some(stop))` when cutoff triggers.
 pub(in crate::simplex) fn try_dual_cutoff(
-    ctx: crate::simplex::SolveContext<'_>,
+    ctx: SolveContext<'_>,
     state: &EngineState,
     dual_tol: f64,
-    control: &mut crate::types::RunControl<'_>,
-) -> Result<Option<crate::types::StopKind>, Error> {
+    control: &mut RunControl<'_>,
+) -> Result<Option<StopKind>, Error> {
     if control.limits().cutoff().is_none() || !is_real_dual_feasible(ctx.lp, state, dual_tol)? {
         return Ok(None);
     }
@@ -400,11 +401,9 @@ pub(in crate::simplex) fn try_dual_cutoff(
     else {
         return Ok(None);
     };
-    let Some(unscaled) = crate::simplex::pricing::unscale_safe_min_lower_bound(
-        lb,
-        ctx.cost_exp,
-        ctx.view.min_obj_offset().get(),
-    ) else {
+    let Some(unscaled) =
+        unscale_safe_min_lower_bound(lb, ctx.cost_exp, ctx.view.min_obj_offset().get())
+    else {
         return Ok(None);
     };
     if let Err(Error::LimitReached(kind)) = control.check_min_cutoff(unscaled) {

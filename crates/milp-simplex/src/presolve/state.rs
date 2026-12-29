@@ -6,14 +6,14 @@ mod mutate;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
-use milp_core::index::{BitSet, IndexVec, Worklist};
+use milp_core::index::{BitSet, IndexVec, TableKind, Worklist};
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
 use super::activity::{RowActivity, RowBoundsCache, term_pair, wide_to_coeff};
 use super::ops::RecoveryOp;
 use crate::lp::Model;
-use crate::types::{Coeff, Error, LpCol, LpRow, RunControl};
+use crate::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RowEntry {
@@ -76,8 +76,8 @@ impl PresolveState {
         control: Option<&mut RunControl<'_>>,
     ) -> Result<Self, Error> {
         let (var_count, row_count) = (model.var_count(), model.row_count());
-        let var_u32 = crate::types::checked_u32(var_count, milp_core::index::TableKind::Columns)?;
-        let row_u32 = crate::types::checked_u32(row_count, milp_core::index::TableKind::Rows)?;
+        let var_u32 = checked_u32(var_count, TableKind::Columns)?;
+        let row_u32 = checked_u32(row_count, TableKind::Rows)?;
         if let Some(ctrl) = control {
             let init_ops = usize_to_u64(
                 var_count
@@ -117,14 +117,8 @@ impl PresolveState {
                 }
                 let row_vec = by_row.get_mut(row).ok_or(Error::DimensionMismatch)?;
                 let col_vec = by_col.get_mut(col).ok_or(Error::DimensionMismatch)?;
-                let row_pos = crate::types::checked_u32(
-                    row_vec.len(),
-                    milp_core::index::TableKind::Nonzeros,
-                )?;
-                let col_pos = crate::types::checked_u32(
-                    col_vec.len(),
-                    milp_core::index::TableKind::Nonzeros,
-                )?;
+                let row_pos = checked_u32(row_vec.len(), TableKind::Nonzeros)?;
+                let col_pos = checked_u32(col_vec.len(), TableKind::Nonzeros)?;
                 row_vec.push(RowEntry {
                     col,
                     coeff,

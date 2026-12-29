@@ -1,19 +1,29 @@
 //! Unit and property tests for standard-form conversion, AMD ordering, sparse `LDL^T` + dense
 //! SMW accuracy, HSD convergence on optimal/infeasible/unbounded/edge LPs, and determinism.
 
-use milp_core::clock::{DetClock, FamilyWeights, Work};
+use milp_core::clock::{Deadline, DetClock, FamilyWeights, Work, WorkMark};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
+use milp_core::units::Peak;
+use milp_core::util::f64_max;
+use milp_exact::dyadic::mul_pow2;
 
-use super::cholesky::{CholeskyWork, FactorStatus, NumericFactor};
-use super::hsd::space::apply_normal_op;
-use super::ordering::{DenseSplit, Ordering};
+use super::cholesky::{
+    CholeskySolver, CholeskyWork, FactorCtx, FactorParams, FactorStatus, NumericFactor,
+};
+use super::hsd::space::{HsdPoint, HsdResiduals, apply_normal_op};
+use super::hsd::step::StepState;
+use super::hsd::step_dir::{StepDirection, apply_step, max_step_lengths};
+use super::ordering::amf::compute_amf_ordering;
+use super::ordering::cost::{estimate_ordering_cost, postorder_tree, select_best_ordering};
+use super::ordering::nd::compute_nd_ordering;
+use super::ordering::{Adjacency, DenseSplit, Ordering, compute_amd_ordering};
 use super::point::{BarrierOutcome, BarrierPoint};
 use super::solve_barrier;
 use super::standard::{StandardForm, StandardResult};
 use super::symbolic::SymbolicFactor;
 use crate::lp::{Model, ScaledLp, Scaling, WorkingView};
-use crate::types::{Col, Policy, RunControl, RunLimits, StopKind};
+use crate::types::{Col, Error, LpCol, Policy, RunControl, RunLimits, ScalingMode, StopKind};
 
 fn is_valid_ordering(ordering: &Ordering, dim: usize) -> bool {
     let perm = ordering.perm();
@@ -37,7 +47,7 @@ fn unscaled_min_obj(lp: &ScaledLp, scaling: &Scaling, pt: &BarrierPoint) -> f64 
         let x = *pt.primal().get(col).expect("primal");
         scaled_obj += c * x;
     }
-    milp_exact::dyadic::mul_pow2(scaled_obj, -i32::from(scaling.cost_exp()))
+    mul_pow2(scaled_obj, -i32::from(scaling.cost_exp()))
 }
 
 fn iv(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
@@ -101,7 +111,7 @@ fn dense_column_lp(rows: usize) -> Model {
     b.build().expect("model")
 }
 
-fn std_from_scaled(lp: &crate::lp::ScaledLp, tol: f64) -> StandardResult {
+fn std_from_scaled(lp: &ScaledLp, tol: f64) -> StandardResult {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     StandardForm::from_scaled_metered(lp, tol, &mut ctrl).expect("std")
@@ -214,11 +224,11 @@ fn amd_ordering_and_sparse_ldlt_solve_accurate_with_dense_smw() {
     let reg_d = 1e-8;
     let status = numeric
         .factorize(
-            super::cholesky::FactorCtx {
+            FactorCtx {
                 std_lp: &std_lp,
                 symbolic: &symbolic,
             },
-            super::cholesky::FactorParams {
+            FactorParams {
                 diag_d: &diag_d,
                 reg_d,
                 pivot_floor: 1e-13,
@@ -239,7 +249,7 @@ fn amd_ordering_and_sparse_ldlt_solve_accurate_with_dense_smw() {
 
     let mut check = vec![0.0_f64; std_lp.row_count];
     apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
-    let mut max_err = milp_core::units::Peak::ZERO;
+    let mut max_err = Peak::ZERO;
     for (&a, &b) in check.iter().zip(&rhs) {
         max_err.raise((a - b).abs());
     }
@@ -355,9 +365,7 @@ fn handles_empty_rows_empty_cols_and_budget_stops() {
     let mut clock = make_clock();
     let limits = RunLimits::unbounded()
         .with_iter_limit(1)
-        .with_budget_deadline(milp_core::clock::Deadline::at(
-            milp_core::clock::WorkMark::new(Work::new(100_000).get()),
-        ));
+        .with_budget_deadline(Deadline::at(WorkMark::new(Work::new(100_000).get())));
     let mut ctrl = RunControl::new(&mut clock, limits);
     let outcome = solve_barrier(&dense_lp, &policy, &mut ctrl).expect("limited");
     assert!(matches!(
@@ -450,11 +458,11 @@ fn sparse_ldlt_handles_etree_ancestor_chains_with_pattern_len_gt_1() {
     let reg_d = 1e-6;
     let status = numeric
         .factorize(
-            super::cholesky::FactorCtx {
+            FactorCtx {
                 std_lp: &std_lp,
                 symbolic: &symbolic,
             },
-            super::cholesky::FactorParams {
+            FactorParams {
                 diag_d: &diag_d,
                 reg_d,
                 pivot_floor: 1e-13,
@@ -505,8 +513,8 @@ fn handles_redundant_zero_equality_row_and_zero_pivot_guard() {
     match solve_barrier(&lp, &policy, &mut ctrl).expect("solve") {
         BarrierOutcome::Converged(pt) => {
             let x_scaled = pt.primal().get(Col::new(0)).copied().expect("x");
-            let col_exp = i32::from(scaling.col_exp(crate::types::LpCol::new(0)).expect("exp"));
-            let x_unscaled = milp_exact::dyadic::mul_pow2(x_scaled, col_exp);
+            let col_exp = i32::from(scaling.col_exp(LpCol::new(0)).expect("exp"));
+            let x_unscaled = mul_pow2(x_scaled, col_exp);
             assert!((x_unscaled - 2.0).abs() < 1e-5, "x_unscaled={x_unscaled}");
         }
         other @ (BarrierOutcome::PrimalInfeasible { .. }
@@ -528,11 +536,11 @@ fn handles_redundant_zero_equality_row_and_zero_pivot_guard() {
     let diag_d = vec![1.0; std_lp.col_count()];
     let status = numeric
         .factorize(
-            super::cholesky::FactorCtx {
+            FactorCtx {
                 std_lp: &std_lp,
                 symbolic: &symbolic,
             },
-            super::cholesky::FactorParams {
+            FactorParams {
                 diag_d: &diag_d,
                 reg_d: 0.0,
                 pivot_floor: 0.0,
@@ -581,7 +589,7 @@ fn barrier_point_rejects_invalid_inputs() {
     assert!(BarrierPoint::new(ok_p, ok_d, ok_rc, 0.0, 0.0, f64::INFINITY).is_err());
 }
 
-fn build_csr(dim: usize, edges: &[(usize, usize)]) -> super::ordering::Adjacency {
+fn build_csr(dim: usize, edges: &[(usize, usize)]) -> Adjacency {
     let mut lists = vec![Vec::<usize>::new(); dim];
     for &(u, v) in edges {
         if u != v {
@@ -598,10 +606,10 @@ fn build_csr(dim: usize, edges: &[(usize, usize)]) -> super::ordering::Adjacency
         idx.extend_from_slice(list);
         ptr.push(idx.len());
     }
-    super::ordering::Adjacency::new(ptr, idx).expect("valid csr")
+    Adjacency::new(ptr, idx).expect("valid csr")
 }
 
-fn grid_2d_adj(side: usize) -> super::ordering::Adjacency {
+fn grid_2d_adj(side: usize) -> Adjacency {
     let mut edges = Vec::new();
     for r in 0..side {
         for c in 0..side {
@@ -617,17 +625,17 @@ fn grid_2d_adj(side: usize) -> super::ordering::Adjacency {
     build_csr(side * side, &edges)
 }
 
-fn star_adj(leaves: usize) -> super::ordering::Adjacency {
+fn star_adj(leaves: usize) -> Adjacency {
     let edges: Vec<(usize, usize)> = (1..=leaves).map(|v| (0, v)).collect();
     build_csr(leaves + 1, &edges)
 }
 
-fn path_adj(len: usize) -> super::ordering::Adjacency {
+fn path_adj(len: usize) -> Adjacency {
     let edges: Vec<(usize, usize)> = (0..len.saturating_sub(1)).map(|u| (u, u + 1)).collect();
     build_csr(len, &edges)
 }
 
-fn disconnected_adj() -> super::ordering::Adjacency {
+fn disconnected_adj() -> Adjacency {
     let mut edges = Vec::new();
     // Component 1: path 0..20; Component 2: clique 20..28; Component 3: grid 4x4 at 30..46;
     // isolated nodes 28, 29, 46..50.
@@ -670,7 +678,7 @@ fn quotient_amd_handles_star_grid_hub_over_128_without_postponing() {
     let adj = build_csr(dim, &edges);
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    let ord = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
+    let ord = compute_amd_ordering(&adj, &mut ctrl).expect("amd");
     assert!(is_valid_ordering(&ord, dim));
 
     // All 140 leaves have degree 1 and must be eliminated before hub 0, which ends in the
@@ -688,7 +696,7 @@ fn quotient_amd_handles_star_grid_hub_over_128_without_postponing() {
             .all(|&v| (1..=140).contains(&v)),
         "expected all 140 leaves first"
     );
-    let cost = super::ordering::cost::estimate_ordering_cost(&adj, &ord, &mut ctrl).expect("cost");
+    let cost = estimate_ordering_cost(&adj, &ord, &mut ctrl).expect("cost");
     assert!(
         cost.l_nnz <= 200,
         "unexpected fill on star+path: {}",
@@ -708,15 +716,15 @@ fn amf_and_nd_are_valid_bijections_and_deterministic_across_topologies() {
         let dim = adj.dim();
         let mut c1 = make_clock();
         let mut ct1 = RunControl::new(&mut c1, RunLimits::unbounded());
-        let amf1 = super::ordering::amf::compute_amf_ordering(&adj, &mut ct1).expect("amf1");
-        let nd1 = super::ordering::nd::compute_nd_ordering(&adj, &mut ct1).expect("nd1");
+        let amf1 = compute_amf_ordering(&adj, &mut ct1).expect("amf1");
+        let nd1 = compute_nd_ordering(&adj, &mut ct1).expect("nd1");
         assert!(is_valid_ordering(&amf1, dim), "amf invalid on {name}");
         assert!(is_valid_ordering(&nd1, dim), "nd invalid on {name}");
 
         let mut c2 = make_clock();
         let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
-        let amf2 = super::ordering::amf::compute_amf_ordering(&adj, &mut ct2).expect("amf2");
-        let nd2 = super::ordering::nd::compute_nd_ordering(&adj, &mut ct2).expect("nd2");
+        let amf2 = compute_amf_ordering(&adj, &mut ct2).expect("amf2");
+        let nd2 = compute_nd_ordering(&adj, &mut ct2).expect("nd2");
         assert_eq!(amf1, amf2, "amf nondeterministic on {name}");
         assert_eq!(nd1, nd2, "nd nondeterministic on {name}");
     }
@@ -730,20 +738,16 @@ fn ordering_tournament_and_column_count_estimator_match_symbolic_and_beat_identi
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
 
     let id = Ordering::identity(dim);
-    let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
-    let amf = super::ordering::amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
-    let nd = super::ordering::nd::compute_nd_ordering(&adj, &mut ctrl).expect("nd");
-    let best = super::ordering::cost::select_best_ordering(&adj, &mut ctrl).expect("tournament");
+    let amd = compute_amd_ordering(&adj, &mut ctrl).expect("amd");
+    let amf = compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+    let nd = compute_nd_ordering(&adj, &mut ctrl).expect("nd");
+    let best = select_best_ordering(&adj, &mut ctrl).expect("tournament");
 
-    let cost_id = super::ordering::cost::estimate_ordering_cost(&adj, &id, &mut ctrl).expect("id");
-    let cost_deg =
-        super::ordering::cost::estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("amd");
-    let cost_fill =
-        super::ordering::cost::estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("amf");
-    let cost_dissect =
-        super::ordering::cost::estimate_ordering_cost(&adj, &nd, &mut ctrl).expect("nd");
-    let cost_best =
-        super::ordering::cost::estimate_ordering_cost(&adj, &best, &mut ctrl).expect("best");
+    let cost_id = estimate_ordering_cost(&adj, &id, &mut ctrl).expect("id");
+    let cost_deg = estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("amd");
+    let cost_fill = estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("amf");
+    let cost_dissect = estimate_ordering_cost(&adj, &nd, &mut ctrl).expect("nd");
+    let cost_best = estimate_ordering_cost(&adj, &best, &mut ctrl).expect("best");
 
     assert!(cost_best.flop_count <= cost_id.flop_count);
     assert!(cost_best.flop_count <= cost_deg.flop_count);
@@ -914,7 +918,7 @@ fn barrier_solves_sparse_grid_lp_and_dense_column_lp() {
     assert!((dobj - (-200.0)).abs() < 1e-4, "dense obj={dobj}");
 }
 
-fn complete_adj(n: usize) -> super::ordering::Adjacency {
+fn complete_adj(n: usize) -> Adjacency {
     let mut edges = Vec::with_capacity(n * n.saturating_sub(1) / 2);
     for u in 0..n {
         for v in (u + 1)..n {
@@ -924,7 +928,7 @@ fn complete_adj(n: usize) -> super::ordering::Adjacency {
     build_csr(n, &edges)
 }
 
-fn bipartite_adj(m: usize) -> super::ordering::Adjacency {
+fn bipartite_adj(m: usize) -> Adjacency {
     let mut edges = Vec::with_capacity(m * m);
     for u in 0..m {
         for v in 0..m {
@@ -934,7 +938,7 @@ fn bipartite_adj(m: usize) -> super::ordering::Adjacency {
     build_csr(2 * m, &edges)
 }
 
-fn graph_to_standard_form(dim: usize, adj: &super::ordering::Adjacency) -> StandardForm {
+fn graph_to_standard_form(dim: usize, adj: &Adjacency) -> StandardForm {
     let mut b = Model::builder().with_sense(ObjSense::Minimize);
     let mut row_entries = vec![Vec::new(); dim];
     for u in 0..dim {
@@ -983,7 +987,7 @@ fn postorder_tree_first_matches_min_subtree_postorder() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     let mut ops_acc = 0_u64;
-    let po = super::ordering::cost::postorder_tree(&parent, &mut ops_acc, &mut ctrl).expect("po");
+    let po = postorder_tree(&parent, &mut ops_acc, &mut ctrl).expect("po");
     let dim = parent.len();
     assert_eq!(po.order.len(), dim);
     assert_eq!(po.inv.len(), dim);
@@ -1025,18 +1029,18 @@ fn complete_and_bipartite_topologies_valid_for_amd_amf_nd() {
         let dim = adj.dim();
         let mut c1 = make_clock();
         let mut ct1 = RunControl::new(&mut c1, RunLimits::unbounded());
-        let amd1 = super::ordering::compute_amd_ordering(&adj, &mut ct1).expect("amd1");
-        let fill1 = super::ordering::amf::compute_amf_ordering(&adj, &mut ct1).expect("amf1");
-        let nd1 = super::ordering::nd::compute_nd_ordering(&adj, &mut ct1).expect("nd1");
+        let amd1 = compute_amd_ordering(&adj, &mut ct1).expect("amd1");
+        let fill1 = compute_amf_ordering(&adj, &mut ct1).expect("amf1");
+        let nd1 = compute_nd_ordering(&adj, &mut ct1).expect("nd1");
         assert!(is_valid_ordering(&amd1, dim), "amd invalid on {name}");
         assert!(is_valid_ordering(&fill1, dim), "amf invalid on {name}");
         assert!(is_valid_ordering(&nd1, dim), "nd invalid on {name}");
 
         let mut c2 = make_clock();
         let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
-        let amd2 = super::ordering::compute_amd_ordering(&adj, &mut ct2).expect("amd2");
-        let fill2 = super::ordering::amf::compute_amf_ordering(&adj, &mut ct2).expect("amf2");
-        let nd2 = super::ordering::nd::compute_nd_ordering(&adj, &mut ct2).expect("nd2");
+        let amd2 = compute_amd_ordering(&adj, &mut ct2).expect("amd2");
+        let fill2 = compute_amf_ordering(&adj, &mut ct2).expect("amf2");
+        let nd2 = compute_nd_ordering(&adj, &mut ct2).expect("nd2");
         assert_eq!(amd1, amd2, "amd nondeterministic on {name}");
         assert_eq!(fill1, fill2, "amf nondeterministic on {name}");
         assert_eq!(nd1, nd2, "nd nondeterministic on {name}");
@@ -1057,14 +1061,12 @@ fn quotient_graph_compaction_with_isolated_vertices() {
     let adj = build_csr(total, &edges);
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
-    let amf = super::ordering::amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+    let amd = compute_amd_ordering(&adj, &mut ctrl).expect("amd");
+    let amf = compute_amf_ordering(&adj, &mut ctrl).expect("amf");
     assert!(is_valid_ordering(&amd, total));
     assert!(is_valid_ordering(&amf, total));
-    let c_amd =
-        super::ordering::cost::estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("c_amd");
-    let c_fill =
-        super::ordering::cost::estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("c_amf");
+    let c_amd = estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("c_amd");
+    let c_fill = estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("c_amf");
     let k = clique_nodes.len();
     let expected_nnz = k * (k - 1) / 2;
     assert_eq!(c_amd.l_nnz, expected_nnz);
@@ -1102,12 +1104,11 @@ fn estimate_ordering_cost_matches_symbolic_across_topologies() {
         let std_lp = graph_to_standard_form(adj.dim(), &adj);
         let empty_dense = DenseSplit::empty(u32::try_from(std_lp.col_count()).expect("u32"));
         let id = Ordering::identity(adj.dim());
-        let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
-        let amf = super::ordering::amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
-        let nd = super::ordering::nd::compute_nd_ordering(&adj, &mut ctrl).expect("nd");
+        let amd = compute_amd_ordering(&adj, &mut ctrl).expect("amd");
+        let amf = compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+        let nd = compute_nd_ordering(&adj, &mut ctrl).expect("nd");
         for (ord_name, ord) in [("id", id), ("amd", amd), ("amf", amf), ("nd", nd)] {
-            let est = super::ordering::cost::estimate_ordering_cost(&adj, &ord, &mut ctrl)
-                .expect("estimate");
+            let est = estimate_ordering_cost(&adj, &ord, &mut ctrl).expect("estimate");
             let sym = SymbolicFactor::from_ordering(&std_lp, ord, empty_dense.clone(), &mut ctrl)
                 .expect("sym");
             assert_eq!(est.l_nnz, sym_l_nnz(&sym), "mismatch on {name}/{ord_name}");
@@ -1120,20 +1121,19 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
     // Use a 15x15 2D grid (dim = 225, max degree = 4 < dense_hub_threshold) so AMD, AMF, and ND
     // all perform real elimination/BFS work under a tight budget.
     let adj = grid_2d_adj(15);
-    let tight_limits = RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
-        milp_core::clock::WorkMark::new(Work::new(100).get()),
-    ));
+    let tight_limits = RunLimits::unbounded()
+        .with_budget_deadline(Deadline::at(WorkMark::new(Work::new(100).get())));
 
     for label in ["amd", "amf", "nd"] {
         let mut clock = make_clock();
         let mut ctrl = RunControl::new(&mut clock, tight_limits);
         let res = match label {
-            "amd" => super::ordering::compute_amd_ordering(&adj, &mut ctrl),
-            "amf" => super::ordering::amf::compute_amf_ordering(&adj, &mut ctrl),
-            _ => super::ordering::nd::compute_nd_ordering(&adj, &mut ctrl),
+            "amd" => compute_amd_ordering(&adj, &mut ctrl),
+            "amf" => compute_amf_ordering(&adj, &mut ctrl),
+            _ => compute_nd_ordering(&adj, &mut ctrl),
         };
         assert!(
-            matches!(res, Err(crate::types::Error::LimitReached(_))),
+            matches!(res, Err(Error::LimitReached(_))),
             "expected LimitReached for {label}, got {res:?}"
         );
     }
@@ -1176,16 +1176,15 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
     let mut lim_clock = make_clock();
     let mut lim_ctrl = RunControl::new(
         &mut lim_clock,
-        RunLimits::unbounded().with_budget_deadline(milp_core::clock::Deadline::at(
-            milp_core::clock::WorkMark::new(Work::new(20).get()),
-        )),
+        RunLimits::unbounded()
+            .with_budget_deadline(Deadline::at(WorkMark::new(Work::new(20).get()))),
     );
     let err = numeric.factorize(
-        super::cholesky::FactorCtx {
+        FactorCtx {
             std_lp: &std_lp,
             symbolic: &sym,
         },
-        super::cholesky::FactorParams {
+        FactorParams {
             diag_d: &diag_d,
             reg_d: 1e-8,
             pivot_floor: 1e-13,
@@ -1193,7 +1192,7 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
         &mut work,
         &mut lim_ctrl,
     );
-    assert!(matches!(err, Err(crate::types::Error::LimitReached(_))));
+    assert!(matches!(err, Err(Error::LimitReached(_))));
 }
 
 #[test]
@@ -1235,11 +1234,11 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
     let reg_d = 1e-8;
     let status = numeric
         .factorize(
-            super::cholesky::FactorCtx {
+            FactorCtx {
                 std_lp: &std_lp,
                 symbolic: &sym,
             },
-            super::cholesky::FactorParams {
+            FactorParams {
                 diag_d: &diag_d,
                 reg_d,
                 pivot_floor: 1e-13,
@@ -1259,7 +1258,7 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
         .expect("solve");
     let mut check = vec![0.0_f64; std_lp.row_count];
     apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
-    let mut max_err = milp_core::units::Peak::ZERO;
+    let mut max_err = Peak::ZERO;
     for (&a_val, &b_val) in check.iter().zip(&rhs) {
         max_err.raise((a_val - b_val).abs());
     }
@@ -1275,11 +1274,11 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
     *bad_d.get_mut(d_col).expect("slot") = 0.0;
     let bad_status = numeric
         .factorize(
-            super::cholesky::FactorCtx {
+            FactorCtx {
                 std_lp: &std_lp,
                 symbolic: &sym,
             },
-            super::cholesky::FactorParams {
+            FactorParams {
                 diag_d: &bad_d,
                 reg_d,
                 pivot_floor: 1e-13,
@@ -1300,7 +1299,7 @@ fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
         .add_row_with_entries(iv(Some(1), Some(1)), &[(x, 1)])
         .expect("eq");
     let model = b.build().expect("model");
-    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let policy = Policy::new().with_scaling(ScalingMode::Off);
     let lp = build_scaled(&model, &policy);
     let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
@@ -1310,8 +1309,8 @@ fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     let symbolic = SymbolicFactor::build(&std_lp, &mut ctrl).expect("symbolic");
-    let mut solver = super::cholesky::CholeskySolver::new(&symbolic);
-    let mut pt = super::hsd::space::HsdPoint {
+    let mut solver = CholeskySolver::new(&symbolic);
+    let mut pt = HsdPoint {
         x: vec![0.5],
         w: vec![1.5],
         y: vec![0.0],
@@ -1320,13 +1319,13 @@ fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
         tau: 1.0,
         kappa: 1.0,
     };
-    let mut res = super::hsd::space::HsdResiduals::new(&std_lp);
+    let mut res = HsdResiduals::new(&std_lp);
     res.evaluate(&std_lp, &pt).expect("res");
 
-    let mut step = super::hsd::step::StepState::new(&std_lp);
+    let mut step = StepState::new(&std_lp);
     let ok = step
         .compute_and_apply(
-            super::cholesky::FactorCtx {
+            FactorCtx {
                 std_lp: &std_lp,
                 symbolic: &symbolic,
             },
@@ -1353,7 +1352,7 @@ fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
         .expect("eq");
     let lp2 = build_scaled(
         &b2.build().expect("m2"),
-        &Policy::new().with_scaling(crate::types::ScalingMode::Off),
+        &Policy::new().with_scaling(ScalingMode::Off),
     );
     let mut ctrl2 = RunControl::new(&mut clock, RunLimits::unbounded());
     let BarrierOutcome::Converged(sol) =
@@ -1380,14 +1379,14 @@ fn hsd_applies_split_step_lengths_preserving_positivity() {
         .expect("eq");
     let lp = build_scaled(
         &b.build().expect("m"),
-        &Policy::new().with_scaling(crate::types::ScalingMode::Off),
+        &Policy::new().with_scaling(ScalingMode::Off),
     );
     let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
 
-    let mut pt = super::hsd::space::HsdPoint {
+    let mut pt = HsdPoint {
         x: vec![0.5],
         w: vec![1.5],
         y: vec![0.0],
@@ -1396,7 +1395,7 @@ fn hsd_applies_split_step_lengths_preserving_positivity() {
         tau: 1.0,
         kappa: 1.0,
     };
-    let dir = super::hsd::step_dir::StepDirection {
+    let dir = StepDirection {
         dx: vec![-1.0], // ap_raw = 0.5
         dw: vec![0.0],
         dy: vec![0.0],
@@ -1405,10 +1404,10 @@ fn hsd_applies_split_step_lengths_preserving_positivity() {
         dtau: -0.5,
         dkappa: -0.5,
     };
-    let (ap, ad) = super::hsd::step_dir::max_step_lengths(&std_lp, &pt, &dir, 0.99);
+    let (ap, ad) = max_step_lengths(&std_lp, &pt, &dir, 0.99);
     assert!((ap - 0.495).abs() < 1e-12);
     assert!((ad - 0.099).abs() < 1e-12);
-    super::hsd::step_dir::apply_step(&std_lp, &mut pt, &dir, ap, ad).expect("apply");
+    apply_step(&std_lp, &mut pt, &dir, ap, ad).expect("apply");
     assert!((pt.x.first().copied().expect("x0") - (0.5 - ap)).abs() < 1e-12);
     assert!((pt.z.first().copied().expect("z0") - (1.0 - 10.0 * ad)).abs() < 1e-12);
     assert!(pt.tau > 0.0 && pt.kappa > 0.0);
@@ -1435,7 +1434,7 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
         .expect("r2");
     let lp = build_scaled(
         &b.build().expect("m"),
-        &Policy::new().with_scaling(crate::types::ScalingMode::Off),
+        &Policy::new().with_scaling(ScalingMode::Off),
     );
     let std_lp = match std_from_scaled(&lp, 1e-9) {
         StandardResult::Ready(s) => s,
@@ -1459,11 +1458,11 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
     let reg_d = 1e-4;
     let status = numeric
         .factorize(
-            super::cholesky::FactorCtx {
+            FactorCtx {
                 std_lp: &std_lp,
                 symbolic: &sym,
             },
-            super::cholesky::FactorParams {
+            FactorParams {
                 diag_d: &diag_d,
                 reg_d,
                 pivot_floor: 1e-13,
@@ -1494,10 +1493,7 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
 #[test]
 fn supernodal_ldlt_residual_matches_1e12_across_sparse_dense_and_branching_trees() {
     let check_case = |label: &str, model: &Model, use_dense: bool| {
-        let lp = build_scaled(
-            model,
-            &Policy::new().with_scaling(crate::types::ScalingMode::Off),
-        );
+        let lp = build_scaled(model, &Policy::new().with_scaling(ScalingMode::Off));
         let std_lp = match std_from_scaled(&lp, 1e-9) {
             StandardResult::Ready(s) => s,
             StandardResult::PrimalInfeasible { .. } => panic!("{label}: expected ready"),
@@ -1519,11 +1515,11 @@ fn supernodal_ldlt_residual_matches_1e12_across_sparse_dense_and_branching_trees
         let reg_d = 1e-6;
         let status = numeric
             .factorize(
-                super::cholesky::FactorCtx {
+                FactorCtx {
                     std_lp: &std_lp,
                     symbolic: &sym,
                 },
-                super::cholesky::FactorParams {
+                FactorParams {
                     diag_d: &diag_d,
                     reg_d,
                     pivot_floor: 1e-13,
@@ -1542,12 +1538,11 @@ fn supernodal_ldlt_residual_matches_1e12_across_sparse_dense_and_branching_trees
             .expect("solve");
         let mut check = vec![0.0_f64; sym.dim];
         apply_normal_op(&std_lp, &diag_d, reg_d, &sol, &mut check).expect("op");
-        let rhs_norm = rhs
+        let rhs_norm = rhs.iter().fold(1.0_f64, |acc, v| f64_max(acc, v.abs()));
+        let max_err = check
             .iter()
-            .fold(1.0_f64, |acc, v| milp_core::util::f64_max(acc, v.abs()));
-        let max_err = check.iter().zip(&rhs).fold(0.0_f64, |acc, (a, r)| {
-            milp_core::util::f64_max(acc, (a - r).abs())
-        });
+            .zip(&rhs)
+            .fold(0.0_f64, |acc, (a, r)| f64_max(acc, (a - r).abs()));
         assert!(
             max_err / rhs_norm < 1e-12,
             "{label}: rel residual = {:e} (sup_count={}, max_w={})",

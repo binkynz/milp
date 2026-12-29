@@ -1,13 +1,14 @@
 //! Scale-invariant optimality and HSD infeasibility/unboundedness certificate detection.
 
+use milp_core::index::TableKind;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
 use super::space::{HsdPoint, HsdResiduals};
 use crate::barrier::point::BarrierOutcome;
-use crate::barrier::standard::StandardForm;
+use crate::barrier::standard::{StandardForm, VarKind};
 use crate::lp::ScaledLp;
-use crate::types::{ColumnKind, Error, LpCol, LpRow, Policy, classify_col};
+use crate::types::{ColumnKind, Error, LpCol, LpRow, Policy, checked_u32, classify_col};
 
 const RAY_ZERO_TOL: f64 = 1e-10;
 const INFEAS_REL_TOL: f64 = 1e-7;
@@ -87,7 +88,7 @@ fn dual_ray_residual(std_lp: &StandardForm, pt: &HsdPoint) -> Result<f64, Error>
     let mut peak = Peak::ZERO;
     for (j, (&zj, &kind)) in pt.z.iter().zip(&std_lp.kinds).enumerate() {
         let mut val = -zj;
-        if let crate::barrier::standard::VarKind::Boxed { box_idx, .. } = kind {
+        if let VarKind::Boxed { box_idx, .. } = kind {
             val += *pt.v.get(box_idx).ok_or(Error::DimensionMismatch)?;
         }
         let (rows, coeffs) = std_lp.col(j)?;
@@ -138,7 +139,7 @@ fn build_dual_ray_hint(y: &[f64]) -> Result<Option<Vec<(LpRow, f64)>>, Error> {
     for (idx, &v) in y.iter().enumerate() {
         let s = v / norm;
         if s.abs().total_cmp(&RAY_ZERO_TOL).is_gt() {
-            let raw = crate::types::checked_u32(idx, milp_core::index::TableKind::IndexTable)?;
+            let raw = checked_u32(idx, TableKind::IndexTable)?;
             ray.push((LpRow::new(raw), s));
         }
     }

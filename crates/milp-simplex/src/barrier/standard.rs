@@ -3,14 +3,14 @@
 //! to [`BarrierPoint`] in `ScaledLp` extended `(Col, LpRow)` space.
 
 use milp_core::clock::{CounterFamily, Ops};
-use milp_core::index::{IndexVec, define_index_id};
+use milp_core::index::{IndexVec, TableKind, define_index_id};
 use milp_core::sparse::Lines;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, usize_to_u64};
 
 use super::point::BarrierPoint;
-use crate::lp::ScaledLp;
-use crate::types::{Col, Error, LpCol, LpRow, RunControl, Stage, logical_col};
+use crate::lp::{ScaledLp, ScaledRange};
+use crate::types::{Col, Error, LpCol, LpRow, RunControl, Stage, checked_u32, logical_col};
 
 define_index_id! {
     /// Column index inside the internal barrier [`StandardForm`].
@@ -107,10 +107,7 @@ impl StandardForm {
         let mut obj_offset = 0.0_f64;
 
         for var_idx in 0..var_count {
-            let lp_col = LpCol::new(crate::types::checked_u32(
-                var_idx,
-                milp_core::index::TableKind::Columns,
-            )?);
+            let lp_col = LpCol::new(checked_u32(var_idx, TableKind::Columns)?);
             let col = Col::new(lp_col.get());
             let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
             let cost = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
@@ -153,10 +150,7 @@ impl StandardForm {
         }
 
         for row_idx in 0..row_count {
-            let lp_row = LpRow::new(crate::types::checked_u32(
-                row_idx,
-                milp_core::index::TableKind::Rows,
-            )?);
+            let lp_row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
             let col = logical_col(var_count, lp_row)?;
             let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
 
@@ -194,10 +188,7 @@ impl StandardForm {
         let by_row = by_col.transpose::<StdCol>()?;
 
         for row_idx in 0..row_count {
-            let lp_row = LpRow::new(crate::types::checked_u32(
-                row_idx,
-                milp_core::index::TableKind::Rows,
-            )?);
+            let lp_row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
             let (cols, _) = by_row.line(lp_row.get()).ok_or(Error::DimensionMismatch)?;
             if cols.is_empty() {
                 let b = *rhs.get(row_idx).ok_or(Error::DimensionMismatch)?;
@@ -246,13 +237,13 @@ impl StandardForm {
 
     /// Column slice `(rows, vals)` for internal column index `idx`.
     pub(super) fn col(&self, idx: usize) -> Result<(&[LpRow], &[f64]), Error> {
-        let raw = crate::types::checked_u32(idx, milp_core::index::TableKind::IndexTable)?;
+        let raw = checked_u32(idx, TableKind::IndexTable)?;
         self.by_col.line(raw).ok_or(Error::DimensionMismatch)
     }
 
     /// Row slice `(cols, vals)` for constraint row `row`.
     pub(super) fn row(&self, row: usize) -> Result<(&[StdCol], &[f64]), Error> {
-        let raw = crate::types::checked_u32(row, milp_core::index::TableKind::Rows)?;
+        let raw = checked_u32(row, TableKind::Rows)?;
         self.by_row.line(raw).ok_or(Error::DimensionMismatch)
     }
 
@@ -318,10 +309,7 @@ impl StandardForm {
         let mut dual_peak = Peak::ZERO;
 
         for var_idx in 0..var_count {
-            let lp_col = LpCol::new(crate::types::checked_u32(
-                var_idx,
-                milp_core::index::TableKind::Columns,
-            )?);
+            let lp_col = LpCol::new(checked_u32(var_idx, TableKind::Columns)?);
             let col = Col::new(lp_col.get());
             let c = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
             let (rows, vals) = lp.col(lp_col).ok_or(Error::DimensionMismatch)?;
@@ -338,10 +326,7 @@ impl StandardForm {
 
         let mut d_obj = 0.0_f64;
         for row_idx in 0..self.row_count {
-            let lp_row = LpRow::new(crate::types::checked_u32(
-                row_idx,
-                milp_core::index::TableKind::Rows,
-            )?);
+            let lp_row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
             let col = logical_col(var_count, lp_row)?;
             let yr = *dual.get(lp_row).ok_or(Error::DimensionMismatch)?;
             *reduced_costs.get_mut(col).ok_or(Error::DimensionMismatch)? = yr;
@@ -357,10 +342,7 @@ impl StandardForm {
         }
         // Add structural bound contribution to dual objective.
         for var_idx in 0..var_count {
-            let col = Col::new(crate::types::checked_u32(
-                var_idx,
-                milp_core::index::TableKind::Columns,
-            )?);
+            let col = Col::new(checked_u32(var_idx, TableKind::Columns)?);
             let rc = *reduced_costs.get(col).ok_or(Error::DimensionMismatch)?;
             let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
             if rc.total_cmp(&0.0).is_gt() && range.is_lower_finite() {
@@ -372,10 +354,7 @@ impl StandardForm {
 
         let mut primal_peak = Peak::ZERO;
         for row_idx in 0..self.row_count {
-            let lp_row = LpRow::new(crate::types::checked_u32(
-                row_idx,
-                milp_core::index::TableKind::Rows,
-            )?);
+            let lp_row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
             let (cols, vals) = lp.row(lp_row).ok_or(Error::DimensionMismatch)?;
             let log_col = logical_col(var_count, lp_row)?;
             let slack = *primal.get(log_col).ok_or(Error::DimensionMismatch)?;
@@ -426,7 +405,7 @@ impl StandardForm {
 }
 
 fn classify_range(
-    range: crate::lp::ScaledRange,
+    range: ScaledRange,
     std_idx: usize,
     boxed_cols: &mut Vec<usize>,
     boxed_upper: &mut Vec<f64>,
@@ -451,7 +430,7 @@ fn classify_range(
     }
 }
 
-fn dual_slack_violation(range: crate::lp::ScaledRange, rc: f64) -> f64 {
+fn dual_slack_violation(range: ScaledRange, rc: f64) -> f64 {
     match (range.is_lower_finite(), range.is_upper_finite()) {
         (true, true) => 0.0,
         (true, false) => f64_max(-rc, 0.0),

@@ -4,7 +4,7 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::BoundSide;
 use milp_core::sparse::Scattered;
-use milp_core::util::{f64_max, f64_min, i64_to_f64, usize_to_u64};
+use milp_core::util::{f64_max, f64_min, i64_to_f64, u32_to_usize, usize_to_u64};
 use milp_exact::dyadic::mul_pow2;
 
 use crate::basis::{Partition, Status};
@@ -77,9 +77,7 @@ pub(crate) fn price_row_transpose(
         .checked_add(row_count)
         .ok_or(Error::DimensionMismatch)?;
     let var_u32 = u32::try_from(var_count).map_err(|_| Error::DimensionMismatch)?;
-    if milp_core::util::u32_to_usize(rho.len()) != row_count
-        || milp_core::util::u32_to_usize(out.len()) < total_cols
-    {
+    if u32_to_usize(rho.len()) != row_count || u32_to_usize(out.len()) < total_cols {
         return Err(Error::DimensionMismatch);
     }
     let mut visited = rho.touched_count();

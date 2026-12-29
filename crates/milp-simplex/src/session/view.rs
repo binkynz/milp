@@ -8,7 +8,9 @@ use crate::basis::{BasisSnapshot, SolveScratch, Status};
 use crate::cert::{CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
 use crate::lp::{ScaledLp, SharedLpCore, TrailMark};
 use crate::simplex::{EdgeWeightEngine, EngineState, Iterate};
-use crate::types::{Col, Error, LpCol, LpRow, Policy, Position, RunControl, StopKind};
+use crate::types::{
+    Col, Error, LpCol, LpRow, Policy, Position, RunControl, StopKind, structural_col,
+};
 
 /// Terminal or cooperatively stopped outcome returned by [`super::Session::solve`] and [`super::solve`].
 #[derive(Clone, Debug)]
@@ -216,7 +218,7 @@ impl TableauView<'_> {
             .state
             .iterate
             .primal
-            .get(crate::types::structural_col(col))
+            .get(structural_col(col))
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         self.core

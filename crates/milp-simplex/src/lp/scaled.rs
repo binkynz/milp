@@ -3,6 +3,7 @@
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::sparse::Lines;
+use milp_core::util::u32_to_usize;
 
 use super::{Scaling, WorkingView};
 use crate::types::{BoundError, Coeff, Col, Error, LpCol, LpRow, Stage, canonical_zero};
@@ -137,7 +138,7 @@ impl ScaledLp {
     /// Number of structural variables in the scaled matrix.
     #[must_use]
     pub(crate) fn var_count(&self) -> usize {
-        milp_core::util::u32_to_usize(self.by_col.line_count())
+        u32_to_usize(self.by_col.line_count())
     }
     /// Number of structural variables as `u32`.
     #[must_use]
@@ -147,7 +148,7 @@ impl ScaledLp {
     /// Number of constraint rows in the scaled matrix.
     #[must_use]
     pub(crate) fn row_count(&self) -> usize {
-        milp_core::util::u32_to_usize(self.by_row.line_count())
+        u32_to_usize(self.by_row.line_count())
     }
     /// Number of constraint rows as `u32`.
     #[must_use]

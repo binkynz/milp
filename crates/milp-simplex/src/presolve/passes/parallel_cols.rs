@@ -5,13 +5,14 @@ use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{Endpoint, Interval};
+use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 
 use super::parallel_rows::{gcd_u128, normalize_line_sig};
 use crate::presolve::ops::RecoveryOp;
 use crate::presolve::state::PresolveState;
 use crate::presolve::{PassStats, PresolvePass, PresolveTerminal};
-use crate::types::{Coeff, Error, LpCol, LpRow, RunControl};
+use crate::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Merges proportional columns whose costs scale identically, preserving unboxed endpoints.
 #[derive(Clone, Copy, Debug, Default)]
@@ -42,10 +43,7 @@ impl PresolvePass for ParallelCols {
             if let Some(stop) = control.check_stop() {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let col = LpCol::new(crate::types::checked_u32(
-                idx,
-                milp_core::index::TableKind::Columns,
-            )?);
+            let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
             if !state.is_col_active(col) {
                 continue;
             }

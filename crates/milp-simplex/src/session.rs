@@ -28,7 +28,7 @@ use crate::basis::BasisSnapshot;
 use crate::crossover::{CrossoverCleanup, CrossoverOutcome, crossover_from_barrier};
 use crate::lp::{Model, TrailMark, WorkingView};
 use crate::simplex::{PhaseOutcome, SimplexWorkspace, SolveContext};
-use crate::types::{CutId, Error, LpCol, LpRow, Policy, RunControl, Stage};
+use crate::types::{CutId, Error, LpCol, LpRow, Policy, PresolveMode, RunControl, Stage};
 
 /// Persistent warm-start LP solver session owning an `ActiveProblem`, encapsulated
 /// `WarmEngine`, reusable scratch workspace, and immutable [`Policy`].
@@ -415,7 +415,7 @@ pub fn solve(
     exec: &Execution,
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
-    if matches!(policy.presolve(), crate::types::PresolveMode::Standard)
+    if matches!(policy.presolve(), PresolveMode::Standard)
         && let Some(outcome) = presolve_run::solve_with_presolve(model, policy, exec, control)?
     {
         return Ok(outcome);

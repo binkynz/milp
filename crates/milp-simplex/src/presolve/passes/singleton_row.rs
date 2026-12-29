@@ -4,6 +4,7 @@ use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
+use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
@@ -11,7 +12,7 @@ use crate::presolve::activity::exact_div_i128_coeff;
 use crate::presolve::ops::RecoveryOp;
 use crate::presolve::state::PresolveState;
 use crate::presolve::{PassStats, PresolvePass, PresolveTerminal};
-use crate::types::{Coeff, Error, LpRow, RunControl};
+use crate::types::{Coeff, Error, LpRow, RunControl, checked_u32};
 
 /// Eliminates empty rows and exact-divisible singleton rows.
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,10 +34,7 @@ impl PresolvePass for SingletonRow {
             if let Some(stop) = control.check_stop() {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let row = LpRow::new(crate::types::checked_u32(
-                idx,
-                milp_core::index::TableKind::Rows,
-            )?);
+            let row = LpRow::new(checked_u32(idx, TableKind::Rows)?);
             if !state.is_row_active(row) {
                 continue;
             }

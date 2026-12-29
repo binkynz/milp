@@ -1,13 +1,14 @@
 //! Direction storage, step-length ratio tests, complementarity projection, and single-layer
 //! outer KKT iterative refinement helpers for [`super::step::StepState`].
 
+use milp_core::index::TableKind;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use super::space::{HsdPoint, apply_normal_op};
 use crate::barrier::cholesky::{CholeskySolver, FactorCtx, charge_factor_flops};
 use crate::barrier::standard::{StandardForm, VarKind};
-use crate::types::{Error, RunControl, Stage};
+use crate::types::{Error, RunControl, Stage, checked_u32};
 
 const MAX_REFINE_ITERS: usize = 3;
 const REFINE_REL_TOL: f64 = 1e-12;
@@ -310,11 +311,7 @@ pub(in crate::barrier) fn projected_mu(
         sum += f64_max(wk + ap * dwk, 0.0) * f64_max(vk + ad * dvk, 0.0);
     }
     let count = HsdPoint::comp_count(std_lp);
-    Ok(sum
-        / f64::from(crate::types::checked_u32(
-            count,
-            milp_core::index::TableKind::IndexTable,
-        )?))
+    Ok(sum / f64::from(checked_u32(count, TableKind::IndexTable)?))
 }
 
 pub(in crate::barrier) fn apply_step(

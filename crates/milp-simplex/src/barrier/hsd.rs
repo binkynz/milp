@@ -5,7 +5,7 @@ pub(super) mod step;
 pub(super) mod step_dir;
 mod terminate;
 
-use milp_core::index::IndexVec;
+use milp_core::index::{IndexVec, TableKind};
 use milp_core::units::Peak;
 use milp_core::util::f64_max;
 
@@ -17,7 +17,7 @@ use super::point::{BarrierOutcome, BarrierPoint};
 use super::standard::{StandardForm, StandardResult};
 use super::symbolic::SymbolicFactor;
 use crate::lp::ScaledLp;
-use crate::types::{Col, Error, LpCol, Policy, RayHint, RunControl, Stage};
+use crate::types::{Col, Error, LpCol, Policy, RayHint, RunControl, Stage, checked_u32};
 
 const MAX_IPM_ITERS: usize = 1_000;
 
@@ -123,10 +123,7 @@ fn solve_empty_rows(lp: &ScaledLp, policy: &Policy) -> Result<BarrierOutcome, Er
     let mut c_peak = Peak::ZERO;
 
     for idx in 0..var_count {
-        let lp_col = LpCol::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::Columns,
-        )?);
+        let lp_col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
         let col = Col::new(lp_col.get());
         let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
         let cost = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;

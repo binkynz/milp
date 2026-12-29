@@ -45,7 +45,8 @@ pub use self::solve::SolveScratch;
 use self::solve_sweep::extract_tableau_row_impl;
 use crate::lp::{ScaledLp, WorkingView};
 use crate::types::{
-    Col, ColumnKind, Error, LpRow, Policy, Position, RunControl, Stage, classify_col,
+    Col, ColumnKind, Error, LpRow, Policy, Position, RunControl, Stage, charge_factor_flops,
+    classify_col,
 };
 
 const MAX_REPAIR_ROUNDS: usize = 4;
@@ -392,7 +393,7 @@ impl Basis {
         control.tallies_mut().refactorizations =
             control.tallies().refactorizations.saturating_add(1);
         let base_flops = usize_to_u64(lu_work.basis_nnz().max(dim));
-        crate::types::charge_factor_flops(base_flops, control)?;
+        charge_factor_flops(base_flops, control)?;
         let mut meta = factorize_basis_tiered(
             dim,
             policy,

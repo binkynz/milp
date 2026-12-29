@@ -2,6 +2,7 @@
 //! factor-rebuild helpers.
 
 use milp_core::clock::{CounterFamily, Ops};
+use milp_core::index::TableKind;
 use milp_core::util::f64_max;
 
 use super::bounds::{
@@ -14,7 +15,7 @@ use crate::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
 use crate::simplex::schedule::{LoopSchedule, PricingRule, ShiftState};
 use crate::simplex::weights::EdgeWeightEngine;
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
-use crate::types::{Col, Error, Position, RunControl};
+use crate::types::{Col, Error, Position, RunControl, checked_u32};
 
 const PERTURB_ESCALATE_STEP: f64 = 3.0;
 const MIN_TOL_DENOM: f64 = 1e-12;
@@ -160,10 +161,7 @@ pub(in crate::simplex) fn enqueue_all_infeasible(
     row_heap.clear();
     let floor = weights.floor();
     for idx in 0..row_count {
-        let pos = Position::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::IndexTable,
-        )?);
+        let pos = Position::new(checked_u32(idx, TableKind::IndexTable)?);
         if row_heap.is_rejected(pos) {
             continue;
         }
@@ -432,10 +430,7 @@ pub(in crate::simplex) fn shift_dual_violations(
     let base_cap = PerturbOverlay::max_cost_shift_cap(cost_norm);
     let col_count = state.basis.partition().col_count();
     for idx in 0..col_count {
-        let col = Col::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::IndexTable,
-        )?);
+        let col = Col::new(checked_u32(idx, TableKind::IndexTable)?);
         let status = state
             .basis
             .partition()

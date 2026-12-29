@@ -6,7 +6,7 @@ use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
 use milp_exact::dyadic::mul_pow2;
 
-use super::certify::nonbasic_exact_value;
+use super::certify::{nonbasic_exact_value, reconstruct_vec, unscale_dual_vec};
 use crate::basis::{Partition, Status};
 use crate::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
@@ -15,7 +15,8 @@ use crate::cert::{
 use crate::lp::{Scaling, WorkingView};
 use crate::simplex::EngineState;
 use crate::types::{
-    Coeff, ColumnKind, Error, LpCol, LpRow, RunControl, StopKind, classify_col, structural_col,
+    Coeff, ColumnKind, Error, LpCol, LpRow, RunControl, StopKind, classify_col, logical_col,
+    structural_col,
 };
 
 const MAX_FARKAS_BASIS_CANDIDATES: usize = 8;
@@ -242,7 +243,7 @@ fn probe_logical_unbounded(
     let (var_count, row_count) = (view.model().var_count(), view.model().row_count());
     let mut probes = Vec::new();
     for row in view.model().all_row_bounds().keys() {
-        let log_col = crate::types::logical_col(var_count, row)?;
+        let log_col = logical_col(var_count, row)?;
         let Some(status) = partition.status(log_col) else {
             continue;
         };
@@ -301,8 +302,8 @@ pub(super) fn try_exact_dual_bound(
     if view.model().row_count() == 0 {
         return Ok(None);
     }
-    if let Some(d_f64) = super::certify::unscale_dual_vec(scaling, state)
-        && let Some(dual) = super::certify::reconstruct_vec(&d_f64, ReconMode::Rational)
+    if let Some(d_f64) = unscale_dual_vec(scaling, state)
+        && let Some(dual) = reconstruct_vec(&d_f64, ReconMode::Rational)
         && let Some(bound) = exact_valid_dual_bound(view, &dual)?
     {
         return Ok(Some(bound));

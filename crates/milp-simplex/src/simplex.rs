@@ -20,7 +20,7 @@ mod tests;
 mod weights;
 mod weights_init;
 
-use milp_core::index::Worklist;
+use milp_core::index::{CapacityError, TableKind, Worklist};
 use milp_core::sparse::Scattered;
 use milp_core::util::f64_max;
 
@@ -189,12 +189,8 @@ impl SimplexWorkspace {
     /// # Errors
     /// Returns [`Error::Capacity`] if `col_count` overflows `u32`.
     pub fn ensure_dims(&mut self, row_count: u32, col_count: usize) -> Result<(), Error> {
-        let col_u32 = u32::try_from(col_count).map_err(|_| {
-            milp_core::index::CapacityError::u32_overflow(
-                milp_core::index::TableKind::Columns,
-                col_count,
-            )
-        })?;
+        let col_u32 = u32::try_from(col_count)
+            .map_err(|_| CapacityError::u32_overflow(TableKind::Columns, col_count))?;
         self.work_col.ensure_len(row_count);
         self.rho.ensure_len(row_count);
         self.flip_rhs.ensure_len(row_count);

@@ -3,7 +3,7 @@
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::BoundSide;
-use milp_core::index::{BitSet, IndexVec};
+use milp_core::index::{BitSet, IndexVec, TableKind};
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
 use super::phase::PrimalPhase;
@@ -15,7 +15,7 @@ use crate::simplex::schedule::PricingRule;
 use crate::simplex::weights::EdgeWeightEngine;
 use crate::simplex::{EngineState, SimplexWorkspace};
 use crate::types::{
-    Col, ColumnKind, Error, LpCol, Policy, Position, RunControl, Stage, classify_col,
+    Col, ColumnKind, Error, LpCol, Policy, Position, RunControl, Stage, checked_u32, classify_col,
 };
 
 const HARRIS_SLACK_FRACTION: f64 = 0.5;
@@ -104,10 +104,7 @@ pub(in crate::simplex) fn select_entering(
         if status.is_basic() {
             continue;
         }
-        let col = Col::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::Columns,
-        )?);
+        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
         if rejected.contains(col) {
             continue;
         }

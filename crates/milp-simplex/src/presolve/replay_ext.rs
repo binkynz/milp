@@ -3,7 +3,7 @@
 
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::IndexVec;
-use milp_core::util::i64_to_f64;
+use milp_core::util::{f64_max, f64_min, i64_to_f64};
 
 use super::ops::RecoveryOp;
 use super::replay::{DualMode, recover_substituted_primal, reduced_cost_of};
@@ -353,11 +353,11 @@ pub(super) fn apply_f64_primal_all(
                     Endpoint::Unbounded => None,
                 };
                 let lo_t = match (lo2, lo1) {
-                    (Some(lhs), Some(rhs)) => Some(milp_core::util::f64_max(lhs, rhs)),
+                    (Some(lhs), Some(rhs)) => Some(f64_max(lhs, rhs)),
                     (lhs, rhs) => lhs.or(rhs),
                 };
                 let hi_t = match (hi2, hi1) {
-                    (Some(lhs), Some(rhs)) => Some(milp_core::util::f64_min(lhs, rhs)),
+                    (Some(lhs), Some(rhs)) => Some(f64_min(lhs, rhs)),
                     (lhs, rhs) => lhs.or(rhs),
                 };
                 let split_t = lo_t.or(hi_t).unwrap_or(0.0);

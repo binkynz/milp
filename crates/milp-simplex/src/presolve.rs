@@ -19,7 +19,7 @@ mod tests;
 
 use std::ops::ControlFlow;
 
-use milp_core::clock::{CounterFamily, Ops};
+use milp_core::clock::{CounterFamily, DetClock, Ops};
 use milp_core::index::IndexVec;
 use milp_core::util::usize_to_u64;
 
@@ -37,7 +37,7 @@ pub use self::postsolve::{Postsolve, PrimalDualPair, UnboundedPair};
 pub use self::state::PresolveState;
 use crate::cert::CertValue;
 use crate::lp::Model;
-use crate::types::{Error, LpCol, LpRow, RunControl, StopKind};
+use crate::types::{Error, LpCol, LpRow, RunControl, RunLimits, StopKind};
 
 /// High safety cap on fixed-point presolve rounds; normal termination is governed by
 /// fixed-point convergence and the `DetClock` soft work budget.
@@ -336,10 +336,8 @@ pub(super) fn presolve_primal(
     }
 
     let (reduced_model, postsolve) = if stopped_early.is_some() {
-        let mut finish_clock =
-            milp_core::clock::DetClock::new(control.clock().worker(), control.clock().weights());
-        let mut finish_ctrl =
-            RunControl::new(&mut finish_clock, crate::types::RunLimits::unbounded());
+        let mut finish_clock = DetClock::new(control.clock().worker(), control.clock().weights());
+        let mut finish_ctrl = RunControl::new(&mut finish_clock, RunLimits::unbounded());
         let res = state.into_reduced_model_metered(&mut finish_ctrl)?;
         let _ = control.charge_work(CounterFamily::Scan, finish_ctrl.into_tallies().work);
         res

@@ -10,12 +10,13 @@ use core::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use milp_core::clock::{CounterFamily, Ops};
-use milp_core::index::BitSet;
+use milp_core::index::{BitSet, TableKind};
 use milp_core::util::usize_to_u64;
 
 use self::graph::{QuotientGraph, QuotientScratch};
+use super::cholesky::FACTOR_BLOCK_FLOPS;
 use super::standard::{StandardForm, StdCol};
-use crate::types::{Error, RunControl};
+use crate::types::{Error, RunControl, checked_u32};
 
 const DEFAULT_MIN_ROWS_FOR_SPLIT: usize = 32;
 const DEFAULT_MIN_COL_NNZ_FLOOR: usize = 20;
@@ -64,7 +65,7 @@ pub(super) fn flush_ops(
     let charge = *ops_acc;
     *ops_acc = 0;
     let scaled = if matches!(family, CounterFamily::Factorisation) {
-        charge.div_ceil(super::cholesky::FACTOR_BLOCK_FLOPS).max(1)
+        charge.div_ceil(FACTOR_BLOCK_FLOPS).max(1)
     } else {
         charge
     };
@@ -220,8 +221,7 @@ impl DenseSplit {
         std_lp: &StandardForm,
         mut control: Option<&mut RunControl<'_>>,
     ) -> Result<Self, Error> {
-        let col_u32 =
-            crate::types::checked_u32(std_lp.col_count(), milp_core::index::TableKind::Columns)?;
+        let col_u32 = checked_u32(std_lp.col_count(), TableKind::Columns)?;
         let rows_m = std_lp.row_count;
         if rows_m < DEFAULT_MIN_ROWS_FOR_SPLIT {
             return Ok(Self::empty(col_u32));
@@ -285,7 +285,7 @@ impl DenseSplit {
         cols.dedup();
         let mut mask = BitSet::new(col_count);
         for &idx in &cols {
-            let raw = crate::types::checked_u32(idx, milp_core::index::TableKind::Columns)?;
+            let raw = checked_u32(idx, TableKind::Columns)?;
             let _ = mask.insert(StdCol::new(raw));
         }
         Ok(Self { cols, mask })
@@ -421,7 +421,7 @@ pub(super) fn run_quotient_ordering(
         ops_acc = ops_acc.saturating_add(ops);
         step = step.saturating_add(1);
         if ops_acc >= 4096 || step.trailing_zeros() >= 5 {
-            let charge = ops_acc.div_ceil(super::cholesky::FACTOR_BLOCK_FLOPS).max(1);
+            let charge = ops_acc.div_ceil(FACTOR_BLOCK_FLOPS).max(1);
             ops_acc = 0;
             control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(charge))?;
         }

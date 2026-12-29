@@ -2,6 +2,8 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
+#[cfg(feature = "bigint")]
+use milp_exact::Rational;
 use milp_exact::dyadic::Dyadic;
 use milp_exact::value::Value;
 
@@ -82,7 +84,7 @@ pub fn reconstruct_f64_cert(value: f64, mode: ReconMode) -> Option<CertValue> {
     }
     #[cfg(feature = "bigint")]
     {
-        reconstruct_f64::<milp_exact::Rational>(value, mode).map(CertValue::from_rational)
+        reconstruct_f64::<Rational>(value, mode).map(CertValue::from_rational)
     }
     #[cfg(not(feature = "bigint"))]
     {
@@ -94,12 +96,11 @@ pub fn reconstruct_f64_cert(value: f64, mode: ReconMode) -> Option<CertValue> {
 /// [`milp_exact::Rational`].
 #[cfg(feature = "bigint")]
 pub(super) fn bigint_convergent_exact(
-    target: &milp_exact::Rational,
+    target: &Rational,
     max_denom: NonZeroU64,
-    abs_tol: &milp_exact::Rational,
+    abs_tol: &Rational,
     max_steps: NonZeroU32,
-) -> Option<milp_exact::Rational> {
-    use milp_exact::Rational;
+) -> Option<Rational> {
     use milp_exact::integer::Integer;
 
     if abs_tol.is_negative() {

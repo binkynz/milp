@@ -1,6 +1,8 @@
 //! Encapsulated warm-start simplex state enforcing synchronized status sanitization and
 //! edge-weight invalidation across every basis/bound transition.
 
+use milp_core::index::TableKind;
+
 use super::dispatch::SimplexEngine;
 use crate::basis::{
     Basis, BasisSnapshot, CrashMode, FactorPrecision, Partition, build_crash_basis_metered,
@@ -10,7 +12,7 @@ use crate::simplex::{
     EdgeWeightEngine, EngineState, Iterate, PhaseOutcome, SimplexWorkspace, SolveContext,
     solve_dual, solve_primal,
 };
-use crate::types::{Col, Error, Policy, Position, RunControl};
+use crate::types::{Col, Error, Policy, Position, RunControl, checked_u32};
 
 /// Single-owner warm-start engine bundle hiding `EngineState` and both edge-weight engines so
 /// basis/bound transitions can never leave stale nonbasic statuses or stale edge weights behind.
@@ -280,7 +282,7 @@ fn fresh_weights(
     col_count: usize,
     policy: &Policy,
 ) -> Result<(EdgeWeightEngine<Position>, EdgeWeightEngine<Col>), Error> {
-    let col_u32 = crate::types::checked_u32(col_count, milp_core::index::TableKind::Columns)?;
+    let col_u32 = checked_u32(col_count, TableKind::Columns)?;
     let floor = policy.min_edge_weight_checked();
     Ok((
         EdgeWeightEngine::new(policy.pricing(), row_count, col_u32, floor)?,
@@ -290,10 +292,7 @@ fn fresh_weights(
 
 pub(super) fn sanitize_partition(partition: &mut Partition, lp: &ScaledLp) -> Result<(), Error> {
     for (idx, &range) in lp.bounds().as_slice().iter().enumerate() {
-        let col = Col::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::Columns,
-        )?);
+        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
         if let Some(status) = partition.status(col)
             && status.is_nonbasic()
         {
@@ -308,10 +307,7 @@ pub(super) fn sanitize_partition(partition: &mut Partition, lp: &ScaledLp) -> Re
 
 fn sanitize_basis_statuses(basis: &mut Basis, lp: &ScaledLp) -> Result<(), Error> {
     for (idx, &range) in lp.bounds().as_slice().iter().enumerate() {
-        let col = Col::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::Columns,
-        )?);
+        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
         if let Some(status) = basis.partition().status(col)
             && status.is_nonbasic()
         {

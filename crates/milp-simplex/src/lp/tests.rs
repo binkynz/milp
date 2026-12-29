@@ -4,6 +4,7 @@ use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 use proptest::prelude::*;
 
+use super::overlay::CutRow;
 use super::{
     BoundOverlay, CutRows, LpDeltas, Model, ScaledLp, ScaledRange, Scaling, SharedLpCore,
     WorkingView,
@@ -257,16 +258,13 @@ fn cut_rows_lifecycle_and_signed_zero_scaled_range() {
     ) else {
         panic!("cut id1");
     };
-    assert_eq!(
-        cuts.row(id1).map(super::overlay::CutRow::cols),
-        Some(&[LpCol::new(1)][..])
-    );
+    assert_eq!(cuts.row(id1).map(CutRow::cols), Some(&[LpCol::new(1)][..]));
     let Ok(id2) = cuts.add_row(Interval::point(4), &[(LpCol::new(0), 7)]) else {
         panic!("cut id2");
     };
     assert_eq!(cuts.active_count(), 3);
     assert_eq!(
-        cuts.row(id0).map(super::overlay::CutRow::cols),
+        cuts.row(id0).map(CutRow::cols),
         Some(&[LpCol::new(0), LpCol::new(1)][..])
     );
     assert_eq!(cuts.deactivate_row(id1), Ok(true));

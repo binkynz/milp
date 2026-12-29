@@ -1,11 +1,12 @@
 //! Homogeneous self-dual (HSD) iterate vectors, residual computation, complementarity `mu`,
 //! and single-pass normal-equations RHS assembly.
 
+use milp_core::index::TableKind;
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
 use crate::barrier::standard::{StandardForm, VarKind};
-use crate::types::{Error, Stage};
+use crate::types::{Error, Stage, checked_u32};
 
 /// Strictly interior HSD primal/dual/homogenizing state.
 #[derive(Clone, Debug)]
@@ -96,11 +97,7 @@ impl HsdPoint {
             sum += wk * vk;
         }
         let count = Self::comp_count(std_lp);
-        let mu = sum
-            / f64::from(crate::types::checked_u32(
-                count,
-                milp_core::index::TableKind::IndexTable,
-            )?);
+        let mu = sum / f64::from(checked_u32(count, TableKind::IndexTable)?);
         if !mu.is_finite() || mu.total_cmp(&0.0).is_lt() {
             return Err(Error::NumericalFailure {
                 stage: Stage::Barrier,

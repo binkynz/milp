@@ -5,16 +5,18 @@ use milp_core::clock::{DetClock, FamilyWeights};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
+use milp_exact::dyadic::mul_pow2;
 
+use super::push::primal_push;
 use super::{CrossoverCleanup, CrossoverOutcome, crossover_from_barrier};
 use crate::barrier::BarrierPoint;
-use crate::basis::Status;
+use crate::basis::{RepairMode, Status};
 use crate::lp::{Model, ScaledLp, ScaledRange, Scaling, WorkingView};
 use crate::simplex::{
     EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual,
     solve_primal,
 };
-use crate::types::{Col, LpCol, LpRow, Policy, Position, RunControl, RunLimits};
+use crate::types::{Col, LpCol, LpRow, Policy, Position, RunControl, RunLimits, ScalingMode};
 
 fn iv(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
     let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
@@ -78,7 +80,7 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
         .map(|(i, &x)| {
             let col = LpCol::new(u32::try_from(i).expect("u32"));
             let exp = i32::from(scaling.col_exp(col).expect("exp"));
-            milp_exact::dyadic::mul_pow2(x, -exp)
+            mul_pow2(x, -exp)
         })
         .collect();
     let scaled_y: Vec<f64> = y_dual
@@ -88,7 +90,7 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
             let row = LpRow::new(u32::try_from(r).expect("u32"));
             let r_exp = i32::from(scaling.row_exp(row).expect("r_exp"));
             let c_exp = i32::from(scaling.cost_exp());
-            milp_exact::dyadic::mul_pow2(y, c_exp - r_exp)
+            mul_pow2(y, c_exp - r_exp)
         })
         .collect();
     let pt = build_interior_point(&lp, &scaled_x, &scaled_y);
@@ -142,7 +144,7 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
             c * x
         })
         .sum();
-    let obj = milp_exact::dyadic::mul_pow2(scaled_obj, -i32::from(scaling.cost_exp()));
+    let obj = mul_pow2(scaled_obj, -i32::from(scaling.cost_exp()));
     (phase, obj)
 }
 
@@ -216,7 +218,7 @@ fn crossover_repairs_singular_basis_without_leaving_superbasics() {
 
 #[test]
 fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
-    let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
+    let policy = Policy::new().with_scaling(ScalingMode::Off);
 
     // (a) Intermediate refresh_state preserves SuperBasic x = 150.0 on [100, 200].
     let mut b = Model::builder().with_sense(ObjSense::Minimize);
@@ -243,7 +245,7 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
         ctx,
         &mut state,
         &mut ws,
-        crate::basis::RepairMode::EjectToSuperBasic,
+        RepairMode::EjectToSuperBasic,
         &mut ctrl,
     )
     .expect("refresh");
@@ -306,8 +308,7 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
             &mut ctrl,
         )
         .expect("duals");
-    let stop =
-        super::push::primal_push(ctx_free, &mut free_state, &mut ws_free, &mut ctrl).expect("push");
+    let stop = primal_push(ctx_free, &mut free_state, &mut ws_free, &mut ctrl).expect("push");
     assert!(stop.is_none());
     assert!(
         free_state.basis.partition().is_basic(Col::new(xf.get())),

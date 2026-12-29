@@ -5,7 +5,9 @@ use milp_core::domain::BoundSide;
 use milp_core::util::f64_max;
 
 use super::pricing::{apply_dual_step, pivots_agree};
-use crate::basis::{PivotOutcome as BasisPivotOutcome, PivotSpec, RefactorReason, Status};
+use crate::basis::{
+    FloorPivot, PivotOutcome as BasisPivotOutcome, PivotSpec, RefactorReason, Status,
+};
 use crate::lp::ScaledLp;
 use crate::simplex::{EngineState, SimplexWorkspace};
 use crate::types::{Col, Error, Policy, Position, RunControl};
@@ -127,7 +129,7 @@ pub(crate) fn apply_pivot_tx(
 
     let basis_outcome = state.basis.pivot_with_floor(
         lp,
-        crate::basis::FloorPivot {
+        FloorPivot {
             spec: PivotSpec {
                 leaving: req.leaving,
                 entering: req.entering,

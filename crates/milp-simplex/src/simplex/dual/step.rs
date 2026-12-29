@@ -2,11 +2,12 @@
 //! post-pivot queue/weight updates.
 
 use milp_core::domain::BoundSide;
+use milp_core::index::TableKind;
 use milp_core::util::{f64_max, f64_min};
 
 use super::bounds::{BoxBounds, LeavingRow, active_range, inspect_leaving_row};
 use super::restore::enqueue_all_infeasible;
-use crate::basis::{RefactorReason, Status};
+use crate::basis::{Basis, PivotFtranIo, RefactorReason, Status};
 use crate::simplex::overlay::PerturbOverlay;
 use crate::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
 use crate::simplex::pricing::{
@@ -17,7 +18,7 @@ use crate::simplex::row_heap::{InfeasibleRowHeap, dual_row_score};
 use crate::simplex::schedule::{LoopSchedule, PricingRule};
 use crate::simplex::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
-use crate::types::{Error, Position, RunControl, Stage};
+use crate::types::{Error, Position, RunControl, Stage, checked_u32};
 
 const ACTIVITY_ROUNDOFF: f64 = 1e-11;
 
@@ -38,16 +39,13 @@ pub(in crate::simplex) fn is_pivot_row_consistent(
 ) -> Result<bool, Error> {
     let basic_count = state.basis.partition().row_count();
     for pos_idx in 0..basic_count {
-        let pos = Position::new(crate::types::checked_u32(
-            pos_idx,
-            milp_core::index::TableKind::IndexTable,
-        )?);
+        let pos = Position::new(checked_u32(pos_idx, TableKind::IndexTable)?);
         let col = state
             .basis
             .partition()
             .basic_col(pos)
             .ok_or(Error::DimensionMismatch)?;
-        crate::basis::Basis::extract_col_scaled(ctx.lp, col, &mut ws.work_col)?;
+        Basis::extract_col_scaled(ctx.lp, col, &mut ws.work_col)?;
         let mut error = if pos == leaving.position { -1.0 } else { 0.0 };
         let mut magnitude = 1.0;
         for &row in ws.work_col.touched() {
@@ -263,7 +261,7 @@ pub(in crate::simplex) fn prepare_dual_pivot(
         ctx.lp,
         entering.col,
         ctx.policy,
-        crate::basis::PivotFtranIo {
+        PivotFtranIo {
             out: &mut ws.alpha,
             scratch: &mut ws.solve,
         },
@@ -289,8 +287,7 @@ pub(in crate::simplex) fn prepare_dual_pivot(
                 BoundSide::Upper => width,
                 BoundSide::Lower => -width,
             };
-            if let Err(err) = crate::basis::Basis::extract_col_scaled(ctx.lp, col, &mut ws.work_col)
-            {
+            if let Err(err) = Basis::extract_col_scaled(ctx.lp, col, &mut ws.work_col) {
                 ws.solve.invalidate_spike();
                 return Err(err);
             }

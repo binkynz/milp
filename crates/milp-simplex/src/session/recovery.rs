@@ -2,15 +2,16 @@
 //! and numerical breakdowns using [`ProblemFrame`] and [`RecoveryRunner`].
 
 use milp_core::units::FiniteF64;
+use milp_core::util::{f64_max, f64_min};
 
 use super::LpOutcome;
-use super::certify::{CertResolution, certify_phase_outcome};
+use super::certify::{CertResolution, certify_phase_outcome, unscale_primal_vec};
 use super::dispatch::SimplexEngine;
 use super::recovery_diag::diagnose_scaling_mismatch;
 use super::warm::WarmEngine;
 use crate::basis::{Basis, FactorPrecision, Partition};
 use crate::lp::{ScaledLp, Scaling};
-use crate::simplex::{SimplexWorkspace, SolveContext};
+use crate::simplex::{PhaseOutcome, SimplexWorkspace, SolveContext};
 use crate::types::{Error, Policy, RunControl, Stage};
 
 const DUAL_TOL_TIGHT: FiniteF64 = match FiniteF64::new(1e-9) {
@@ -220,7 +221,7 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
                     return Ok(LpOutcome::stopped(
                         stop,
                         None,
-                        super::certify::unscale_primal_vec(self.frame.scaling, self.warm.engine()),
+                        unscale_primal_vec(self.frame.scaling, self.warm.engine()),
                     ));
                 }
                 Err(err) => return Err(err),
@@ -235,17 +236,17 @@ impl<'a, 'c> RecoveryRunner<'a, 'c> {
                 return Ok(LpOutcome::stopped(
                     stop,
                     None,
-                    super::certify::unscale_primal_vec(self.frame.scaling, self.warm.engine()),
+                    unscale_primal_vec(self.frame.scaling, self.warm.engine()),
                 ));
             }
             let outcome = match rung {
                 RecoveryRung::TightenDualTol(tol) => {
-                    let target = milp_core::util::f64_min(active_policy.dual_tol(), tol.get());
+                    let target = f64_min(active_policy.dual_tol(), tol.get());
                     active_policy = active_policy.with_dual_tol(target)?;
                     self.run_certified(active_engine, &active_policy)?
                 }
                 RecoveryRung::EscalateMarkowitz(tol) => {
-                    let target = milp_core::util::f64_max(active_policy.markowitz_tol(), tol.get());
+                    let target = f64_max(active_policy.markowitz_tol(), tol.get());
                     active_policy = active_policy.with_markowitz_tol(target)?;
                     self.run_escalated_markowitz(active_engine, &active_policy)?
                 }
@@ -382,7 +383,7 @@ pub(super) fn run_engine(
     warm: &mut WarmEngine,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
-) -> Result<crate::simplex::PhaseOutcome, Error> {
+) -> Result<PhaseOutcome, Error> {
     match engine {
         SimplexEngine::Dual => warm.run_dual(ctx, ws, control),
         SimplexEngine::Primal => warm.run_primal(ctx, ws, control),

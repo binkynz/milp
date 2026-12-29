@@ -28,7 +28,7 @@ use super::{
     EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, build_dual_ray_hint, classify_error,
     handle_empty_rows,
 };
-use crate::basis::RefactorReason;
+use crate::basis::{PivotFtranIo, RefactorReason};
 use crate::types::{Col, Error, Position, RunControl, Stage};
 
 const PRIMAL_PERTURB_SEED: u64 = 0x7072_696D;
@@ -156,7 +156,7 @@ impl PrimalDriver<'_> {
             self.ctx.lp,
             cand.col,
             self.ctx.policy,
-            crate::basis::PivotFtranIo {
+            PivotFtranIo {
                 out: &mut self.ws.alpha,
                 scratch: &mut self.ws.solve,
             },

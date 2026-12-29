@@ -1,13 +1,23 @@
 //! Unit and property tests for `cert` (`CertValue`, verification, reconstruction, basis solves).
 
+#[cfg(feature = "bigint")]
+use milp_core::clock::{BudgetCap, CounterFamily, StopCap, Work};
 use milp_core::clock::{DetClock, FamilyWeights};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
-use milp_core::index::IndexVec;
+use milp_core::index::{IndexVec, Key};
+use milp_core::util::i64_to_f64;
+#[cfg(feature = "bigint")]
+use milp_exact::integer::Integer;
+#[cfg(feature = "bigint")]
+use milp_exact::linear::{self, SquareSystem};
 use milp_exact::value::Value;
+use milp_exact::wide::Wide;
 use proptest::prelude::*;
 
 use super::recon::reconstruct_f64;
+#[cfg(feature = "bigint")]
+use super::solve::run_bounded_exact;
 use super::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
     reconstruct_f64_cert, solve_basis_exact, solve_basis_pair, solve_farkas_basis,
@@ -25,7 +35,7 @@ fn interval(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
     Interval::new(l, h).unwrap_or_else(|_| Interval::unbounded())
 }
 
-fn make_vec<K: milp_core::index::Key>(vals: &[CertValue]) -> IndexVec<K, CertValue> {
+fn make_vec<K: Key>(vals: &[CertValue]) -> IndexVec<K, CertValue> {
     let mut out = IndexVec::with_capacity(vals.len());
     for v in vals {
         assert!(out.push(v.clone()).is_ok());
@@ -218,23 +228,11 @@ fn basis_solve_pair_and_non_unit_farkas_rhs() {
 #[test]
 fn cf_reconstruction_and_dyadic_fallback() {
     let third = reconstruct_f64::<Value>(1.0 / 3.0, ReconMode::Rational);
-    assert_eq!(
-        third,
-        Value::new(
-            milp_exact::wide::Wide::ONE,
-            milp_exact::wide::Wide::from_i64(3)
-        )
-    );
+    assert_eq!(third, Value::new(Wide::ONE, Wide::from_i64(3)));
     let zero = reconstruct_f64_cert(1e-16, ReconMode::Rational);
     assert_eq!(zero, Some(CertValue::ZERO));
     let dyadic = reconstruct_f64::<Value>(0.375, ReconMode::Dyadic);
-    assert_eq!(
-        dyadic,
-        Value::new(
-            milp_exact::wide::Wide::from_i64(3),
-            milp_exact::wide::Wide::from_i64(8)
-        )
-    );
+    assert_eq!(dyadic, Value::new(Wide::from_i64(3), Wide::from_i64(8)));
     assert_eq!(reconstruct_f64_cert(f64::NAN, ReconMode::Rational), None);
     assert_eq!(reconstruct_f64_cert(f64::INFINITY, ReconMode::Dyadic), None);
     assert_eq!(
@@ -313,7 +311,7 @@ fn overflow_without_bigint_reports_exact_overflow() {
     let Ok(m) = b.build() else {
         panic!("build");
     };
-    let Some(w_min) = Value::new(milp_exact::wide::Wide::MIN, milp_exact::wide::Wide::ONE) else {
+    let Some(w_min) = Value::new(Wide::MIN, Wide::ONE) else {
         panic!("w_min");
     };
     let p = make_vec::<LpCol>(&[CertValue::from_value(w_min)]);
@@ -348,7 +346,7 @@ fn exact_objective_max_wide_min_escalates_and_hash_matches_eq() {
     let Ok(m) = mb.build() else {
         panic!("build");
     };
-    let Some(w_min) = Value::new(milp_exact::wide::Wide::MIN, milp_exact::wide::Wide::ONE) else {
+    let Some(w_min) = Value::new(Wide::MIN, Wide::ONE) else {
         panic!("w_min");
     };
     let p = make_vec::<LpCol>(&[CertValue::from_value(w_min)]);
@@ -423,11 +421,11 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
     );
     let rem = ctrl.remaining_factor_ops().expect("rem");
     let err = ctrl.with_exact_ops::<(), _>(
-        milp_core::clock::CounterFamily::Factorisation,
-        |e| matches!(e, milp_exact::linear::Error::LimitReached),
+        CounterFamily::Factorisation,
+        |e| matches!(e, linear::Error::LimitReached),
         |_rem, counter| {
             counter(3);
-            Err(milp_exact::linear::Error::LimitReached)
+            Err(linear::Error::LimitReached)
         },
         |_e, stop| Error::LimitReached(stop),
     );
@@ -443,9 +441,9 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
     );
     let _rem_b = ctrl_b.remaining_factor_ops().expect("rem_b");
     let err_b = ctrl_b.with_exact_ops::<(), _>(
-        milp_core::clock::CounterFamily::Factorisation,
-        |e| matches!(e, milp_exact::linear::Error::LimitReached),
-        |_rem, _counter| Err(milp_exact::linear::Error::LimitReached),
+        CounterFamily::Factorisation,
+        |e| matches!(e, linear::Error::LimitReached),
+        |_rem, _counter| Err(linear::Error::LimitReached),
         |_e, stop| Error::LimitReached(stop),
     );
     assert_eq!(err_b, Err(Error::LimitReached(StopKind::WorkBudget)));
@@ -456,21 +454,13 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
     // Forgetting the RAII guard releases the exclusive borrow while leaving the frame pushed
     // inside the clock's stack Vec (freed when the clock drops).
     let mut clock_f = make_clock();
-    std::mem::forget(clock_f.push_budget_with_stop(
-        milp_core::clock::BudgetCap::new(milp_core::clock::Work::new(200)),
-        milp_core::clock::StopCap::new(milp_core::clock::Work::new(100)),
-    ));
+    std::mem::forget(
+        clock_f.push_budget_with_stop(BudgetCap::new(Work::new(200)), StopCap::new(Work::new(100))),
+    );
     let ctrl_f = RunControl::new(&mut clock_f, RunLimits::unbounded());
-    let rate = u64::from(
-        ctrl_f
-            .clock()
-            .weights()
-            .rate(milp_core::clock::CounterFamily::Factorisation),
-    )
-    .max(1);
+    let rate = u64::from(ctrl_f.clock().weights().rate(CounterFamily::Factorisation)).max(1);
     assert_eq!(ctrl_f.remaining_factor_ops(), Some(100_u64.div_ceil(rate)));
-    let zero_weights =
-        FamilyWeights::default().with_rate(milp_core::clock::CounterFamily::Factorisation, 0);
+    let zero_weights = FamilyWeights::default().with_rate(CounterFamily::Factorisation, 0);
     let mut clock_z = DetClock::new(WorkerId::MAIN, zero_weights);
     let ctrl_z = RunControl::new(
         &mut clock_z,
@@ -482,11 +472,11 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
     let mut clock_s = make_clock();
     let mut ctrl_s = RunControl::new(&mut clock_s, RunLimits::unbounded());
     let err_s = ctrl_s.with_exact_ops::<(), _>(
-        milp_core::clock::CounterFamily::Factorisation,
-        |e| matches!(e, milp_exact::linear::Error::LimitReached),
+        CounterFamily::Factorisation,
+        |e| matches!(e, linear::Error::LimitReached),
         |_rem, counter| {
             counter(17);
-            Err(milp_exact::linear::Error::Singular)
+            Err(linear::Error::Singular)
         },
         |_e, _stop| Error::SingularBasis,
     );
@@ -506,9 +496,7 @@ fn bounded_exact_trips_work_stop_on_spend_overflow() {
         &mut clock,
         RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(1_000))),
     );
-    let err = super::solve::run_bounded_exact::<()>(&mut ctrl, |_opts| {
-        Err(milp_exact::linear::Error::Cancelled)
-    });
+    let err = run_bounded_exact::<()>(&mut ctrl, |_opts| Err(linear::Error::Cancelled));
     assert_eq!(err, Err(Error::LimitReached(StopKind::Cancelled)));
 
     let mut clock_w = make_clock();
@@ -522,9 +510,9 @@ fn bounded_exact_trips_work_stop_on_spend_overflow() {
         vec![(1, 1), (2, 3), (3, 1)],
         vec![(2, 1), (3, 3)],
     ];
-    let rhs = [1_i64, 2, 3, 4].map(milp_exact::integer::Integer::from_i64);
-    let sys = milp_exact::linear::SquareSystem::<i64>::new(4, &rows, &rhs).expect("sys");
-    let err_w = super::solve::run_bounded_exact(&mut ctrl_w, |opts| sys.solve_scaled(opts));
+    let rhs = [1_i64, 2, 3, 4].map(Integer::from_i64);
+    let sys = SquareSystem::<i64>::new(4, &rows, &rhs).expect("sys");
+    let err_w = run_bounded_exact(&mut ctrl_w, |opts| sys.solve_scaled(opts));
     assert_eq!(err_w, Err(Error::LimitReached(StopKind::WorkStop)));
     assert_eq!(ctrl_w.stop_reason(), Some(StopKind::WorkStop));
 }
@@ -542,7 +530,7 @@ proptest! {
         };
         prop_assert_eq!(back, a);
 
-        let approx = milp_core::util::i64_to_f64(num) / milp_core::util::i64_to_f64(den);
+        let approx = i64_to_f64(num) / i64_to_f64(den);
         let recon = reconstruct_f64_cert(approx, ReconMode::Rational);
         prop_assert!(recon.is_some());
     }

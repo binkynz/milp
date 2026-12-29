@@ -18,7 +18,7 @@ use milp_core::clock::{
     ClockDelta, CounterFamily, DetClock, FamilyWeights, GlobalClock, UnweightedStats, Work,
 };
 use milp_core::coord::WorkerId;
-use milp_core::exec::{Execution, WorkerCount};
+use milp_core::exec::{self, Execution, WorkerCount};
 
 use super::dispatch::{EngineChoice, SimplexEngine};
 use super::warm::WarmEngine;
@@ -112,7 +112,7 @@ pub(super) fn solve_concurrent(
         }
     }) {
         Ok(reports) => reports,
-        Err(milp_core::exec::Error::Cancelled { .. }) => {
+        Err(exec::Error::Cancelled { .. }) => {
             return Ok(LpOutcome::stopped(StopKind::Cancelled, None, None));
         }
         Err(_) => {

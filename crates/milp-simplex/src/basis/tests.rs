@@ -2,7 +2,7 @@
 //! basis, sparse and dense-trailing LU residuals, Forrest-Tomlin updates, hyper-sparse solves,
 //! tableau row extraction, singular-slot repair, and 5-tier Markowitz escalation.
 
-use milp_core::clock::{Deadline, DetClock, FamilyWeights};
+use milp_core::clock::{Deadline, DetClock, FamilyWeights, WorkMark};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::IndexVec;
@@ -11,11 +11,14 @@ use milp_core::util::{f64_max, u32_to_usize};
 use proptest::prelude::*;
 
 use super::api::check_refactor_trigger;
+use super::dd_refine::refine_ftran;
 use super::degree::DegreeList;
-use super::dense::DenseTrailingLu;
-use super::eta::EtaArena;
+use super::dense::{DenseLimits, DenseSink, DenseStats, DenseTrailingLu};
+use super::eta::{EtaArena, push_update};
 use super::lu::active::{Active, LoadScratch};
+use super::lu::build::RawLines;
 use super::lu::{FactorResult, Factorization, LuWork, factorize_basis_tiered};
+use super::solve::ftran_sparse;
 
 fn factorize_basis(
     dim: usize,
@@ -1765,7 +1768,7 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
     bad_sol.set(Position::new(0), f64::INFINITY).expect("inf");
     let factor = basis.factor.as_ref().expect("factor");
     assert!(matches!(
-        super::dd_refine::refine_ftran(
+        refine_ftran(
             factor,
             &rhs,
             &mut bad_sol,
@@ -1782,7 +1785,7 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
     let mut bad_rhs = Scattered::<LpRow, f64>::new(n_u32);
     bad_rhs.set(LpRow::new(0), f64::NAN).expect("nan");
     assert!(matches!(
-        super::dd_refine::refine_ftran(
+        refine_ftran(
             factor,
             &bad_rhs,
             &mut x,
@@ -1810,7 +1813,7 @@ fn dd_pivot_tableau_snapshot_and_early_exit_metering() {
         .expect("dd")
         .replace_col(Position::new(0), &corrupt_col)
         .expect("replace");
-    super::dd_refine::refine_ftran(
+    refine_ftran(
         &corrupted,
         &rhs,
         &mut exact_sol,
@@ -1929,8 +1932,7 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     rhs.set(LpRow::new(1), 1e-4).expect("r1");
     let mut sol = Scattered::new(2);
     let mut scratch = SolveScratch::new();
-    super::solve::ftran_sparse(&factor, &rhs, &mut sol, policy.zero_tol(), &mut scratch)
-        .expect("ftran");
+    ftran_sparse(&factor, &rhs, &mut sol, policy.zero_tol(), &mut scratch).expect("ftran");
     let x0 = sol.get(Position::new(0)).unwrap_or(0.0);
     let x1 = sol.get(Position::new(1)).unwrap_or(0.0);
     assert!((x0 - 1000.0).abs() < 1e-6, "x0={x0}");
@@ -1941,8 +1943,7 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     rhs2.set(LpRow::new(0), 1.0).expect("r0");
     rhs2.set(LpRow::new(1), 2.0).expect("r1");
     let mut sol2 = Scattered::new(2);
-    super::solve::ftran_sparse(&factor, &rhs2, &mut sol2, policy.zero_tol(), &mut scratch)
-        .expect("ftran2");
+    ftran_sparse(&factor, &rhs2, &mut sol2, policy.zero_tol(), &mut scratch).expect("ftran2");
     let y0 = sol2.get(Position::new(0)).unwrap_or(0.0);
     let y1 = sol2.get(Position::new(1)).unwrap_or(0.0);
     assert!((1e6 * y0 + 1e9 * y1 - 1.0).abs() < 1e-3);
@@ -1958,8 +1959,8 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     dense
         .load_from_active(&active, &mut load.col_map)
         .expect("dense load");
-    let mut raw_l = super::lu::build::RawLines::default();
-    let mut raw_u = super::lu::build::RawLines::default();
+    let mut raw_l = RawLines::default();
+    let mut raw_u = RawLines::default();
     raw_l.reset(2, 4);
     raw_u.reset(2, 4);
     let mut pivots = Vec::new();
@@ -1970,18 +1971,18 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     let sing = dense
         .factorize_and_emit(
             0,
-            super::dense::DenseLimits {
+            DenseLimits {
                 pivot_tol: policy.pivot_tol(),
                 zero_tol: policy.zero_tol(),
                 max_initial: 1e9,
                 growth_limit: policy.growth_limit(),
             },
-            super::dense::DenseStats {
+            DenseStats {
                 max_seen: &mut 1e9,
                 pending_flops: &mut 0_u64,
             },
             &mut RunControl::new(&mut make_clock(), RunLimits::unbounded()),
-            super::dense::DenseSink {
+            DenseSink {
                 raw_lower: &mut raw_l,
                 raw_upper: &mut raw_u,
                 record_pivot: &mut rec,
@@ -2002,7 +2003,7 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     let mut spike = Scattered::new(2);
     spike.set(LpRow::new(0), 1e9).expect("s0");
     spike.set(LpRow::new(1), 1.0).expect("s1");
-    super::eta::push_update(
+    push_update(
         &mut ft_factor,
         Position::new(1),
         &spike,
@@ -2012,7 +2013,7 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     )
     .expect("ft update");
     let mut ft_sol = Scattered::new(2);
-    super::solve::ftran_sparse(
+    ftran_sparse(
         &ft_factor,
         &rhs,
         &mut ft_sol,
@@ -2044,7 +2045,7 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     let mut tiny_spike = Scattered::new(2);
     tiny_spike.set(LpRow::new(0), 2.0).expect("ts0");
     tiny_spike.set(LpRow::new(1), 1.0).expect("ts1");
-    super::eta::push_update(
+    push_update(
         &mut ft_tiny,
         Position::new(1),
         &tiny_spike,
@@ -2057,7 +2058,7 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     tiny_rhs.set(LpRow::new(0), 1.0).expect("tr0");
     tiny_rhs.set(LpRow::new(1), 0.0).expect("tr1");
     let mut tiny_sol = Scattered::new(2);
-    super::solve::ftran_sparse(
+    ftran_sparse(
         &ft_tiny,
         &tiny_rhs,
         &mut tiny_sol,
@@ -2134,9 +2135,7 @@ fn crash_basis_metered_improves_structural_count_and_respects_stop() {
 
     // Verify cooperative stop via zero deadline stops cleanly.
     let mut stopped_clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
-    let limits = RunLimits::unbounded().with_stop_deadline(milp_core::clock::Deadline::at(
-        milp_core::clock::WorkMark::ZERO,
-    ));
+    let limits = RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::ZERO));
     let mut stopped_ctrl = RunControl::new(&mut stopped_clock, limits);
     let err = super::build_crash_basis_metered(&lp, CrashMode::Primal, &mut stopped_ctrl)
         .expect_err("expected LimitReached");

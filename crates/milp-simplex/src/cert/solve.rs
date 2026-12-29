@@ -6,8 +6,15 @@
 //! escalate to [`milp_exact::linear::SquareSystem`] with deterministic step limits derived from
 //! [`RunControl::remaining_factor_ops`].
 
+#[cfg(feature = "bigint")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use milp_core::clock::{CounterFamily, Ops};
+#[cfg(feature = "bigint")]
+use milp_exact::Rational;
 use milp_exact::elim::{self, ColIdx};
+#[cfg(feature = "bigint")]
+use milp_exact::linear::{self, DixonPolicy, Limit, Options, ScaledSolution};
 use milp_exact::value::Value;
 
 use super::CertValue;
@@ -208,8 +215,7 @@ fn solve_elim_value(
 }
 
 #[cfg(feature = "bigint")]
-fn common_denom_bigint(rhs: &[CertValue]) -> Result<milp_exact::Rational, Error> {
-    use milp_exact::Rational;
+fn common_denom_bigint(rhs: &[CertValue]) -> Result<Rational, Error> {
     use milp_exact::integer::Integer;
 
     let mut lcm = Rational::ONE.denominator().into_owned();
@@ -226,10 +232,7 @@ fn common_denom_bigint(rhs: &[CertValue]) -> Result<milp_exact::Rational, Error>
 }
 
 #[cfg(feature = "bigint")]
-fn unscale_solution(
-    sol: &milp_exact::linear::ScaledSolution,
-    rhs_denom: &milp_exact::Rational,
-) -> Result<Vec<CertValue>, Error> {
+fn unscale_solution(sol: &ScaledSolution, rhs_denom: &Rational) -> Result<Vec<CertValue>, Error> {
     sol.to_rationals()
         .into_iter()
         .map(|v| {
@@ -245,18 +248,12 @@ fn unscale_solution(
     clippy::wildcard_enum_match_arm,
     reason = "milp_exact::linear::Error is #[non_exhaustive]"
 )]
-fn map_linear_err_with_budget(
-    err: milp_exact::linear::Error,
-    stop: StopKind,
-    budget_tripped: bool,
-) -> Error {
+fn map_linear_err_with_budget(err: linear::Error, stop: StopKind, budget_tripped: bool) -> Error {
     match err {
-        milp_exact::linear::Error::Singular => Error::SingularBasis,
-        milp_exact::linear::Error::LimitReached => Error::LimitReached(stop),
-        milp_exact::linear::Error::Cancelled if budget_tripped => {
-            Error::LimitReached(StopKind::WorkStop)
-        }
-        milp_exact::linear::Error::Cancelled => Error::LimitReached(StopKind::Cancelled),
+        linear::Error::Singular => Error::SingularBasis,
+        linear::Error::LimitReached => Error::LimitReached(stop),
+        linear::Error::Cancelled if budget_tripped => Error::LimitReached(StopKind::WorkStop),
+        linear::Error::Cancelled => Error::LimitReached(StopKind::Cancelled),
         _ => Error::DimensionMismatch,
     }
 }
@@ -264,11 +261,9 @@ fn map_linear_err_with_budget(
 #[cfg(feature = "bigint")]
 fn make_linear_options<'a>(
     counter: &'a mut dyn FnMut(u64),
-    cancel: &'a std::sync::atomic::AtomicBool,
+    cancel: &'a AtomicBool,
     rem_ops: Option<u64>,
-) -> milp_exact::linear::Options<'a> {
-    use milp_exact::linear::{DixonPolicy, Limit, Options};
-
+) -> Options<'a> {
     let opts = Options::new()
         .with_work_counter(counter)
         .with_cancel(cancel);
@@ -283,10 +278,8 @@ fn make_linear_options<'a>(
 #[cfg(feature = "bigint")]
 pub(super) fn run_bounded_exact<T>(
     control: &mut RunControl<'_>,
-    run: impl FnOnce(milp_exact::linear::Options<'_>) -> Result<T, milp_exact::linear::Error>,
+    run: impl FnOnce(Options<'_>) -> Result<T, linear::Error>,
 ) -> Result<T, Error> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     if let Some(stop) = control.check_stop() {
         return Err(Error::LimitReached(stop));
     }
@@ -303,7 +296,7 @@ pub(super) fn run_bounded_exact<T>(
     };
     let res = run(make_linear_options(&mut counter, &cancel, rem_ops));
     let budget_tripped = cancel.load(Ordering::Relaxed);
-    let hit_limit = budget_tripped || matches!(res, Err(milp_exact::linear::Error::LimitReached));
+    let hit_limit = budget_tripped || matches!(res, Err(linear::Error::LimitReached));
     let charged = match (hit_limit, rem_ops) {
         (true, Some(limit)) => ops.max(limit),
         _ => ops,

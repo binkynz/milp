@@ -6,14 +6,14 @@ pub(super) mod active;
 pub(super) mod build;
 mod select;
 
-use milp_core::index::{CapacityError, IndexVec, TableKind};
+use milp_core::index::{CapacityError, IndexVec, Key, TableKind};
 use milp_core::sparse::Lines;
 use milp_core::util::u32_to_usize;
 
 use self::active::{Active, LoadScratch, SchurLimits};
 use self::build::{PivotState, RawLines, build_lower_factor, build_upper_core, run_sparse_pivot};
 use super::dd_refine::DdBasis;
-use super::dense::{DenseLimits, DenseSink, DenseTrailingLu, growth_abs_limit};
+use super::dense::{DenseLimits, DenseSink, DenseStats, DenseTrailingLu, growth_abs_limit};
 use super::eta::EtaArena;
 use super::peer::PeerMatrix;
 use super::solve_sweep::{ProbeBufs, check_probe_residual};
@@ -38,7 +38,7 @@ pub(super) struct PermPair<K> {
     pub(super) inv: IndexVec<K, Position>,
 }
 
-impl<K: milp_core::index::Key> Default for PermPair<K> {
+impl<K: Key> Default for PermPair<K> {
     fn default() -> Self {
         Self {
             fwd: IndexVec::new(),
@@ -374,7 +374,7 @@ fn factorize_single_tier(
             if let Some(info) = work.dense.factorize_and_emit(
                 step,
                 limits,
-                super::dense::DenseStats {
+                DenseStats {
                     max_seen: &mut work.active.growth.max_seen,
                     pending_flops,
                 },

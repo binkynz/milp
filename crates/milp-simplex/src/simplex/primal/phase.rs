@@ -2,14 +2,18 @@
 //! perturbation, and steepest-edge dot-product helpers.
 
 use milp_core::domain::BoundSide;
-use milp_core::index::IndexVec;
+use milp_core::index::{IndexVec, TableKind};
 
 use super::pricing::EnteringCol;
-use crate::basis::Status;
+use crate::basis::{RepairMode, Status};
 use crate::simplex::overlay::PerturbOverlay;
-use crate::simplex::pricing::{apply_dual_step, effective_primal_tol, price_row_transpose};
+use crate::simplex::pricing::{
+    apply_dual_step, effective_primal_tol, pivots_agree, price_row_transpose,
+};
+use crate::simplex::ratio::PrimalBreakpoint;
+use crate::simplex::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
-use crate::types::{Error, Position, RunControl};
+use crate::types::{Col, Error, Position, RunControl, checked_u32};
 
 const PERTURB_ESCALATE_STEP: f64 = 3.0;
 const RANK1_FLIP_THRESHOLD: usize = 8;
@@ -192,10 +196,7 @@ pub(in crate::simplex) fn apply_bound_perturbation(
     let base_tol = ctx.policy.primal_tol();
     let row_count = state.basis.partition().row_count();
     for pos_idx in 0..row_count {
-        let pos = Position::new(crate::types::checked_u32(
-            pos_idx,
-            milp_core::index::TableKind::IndexTable,
-        )?);
+        let pos = Position::new(checked_u32(pos_idx, TableKind::IndexTable)?);
         let bcol = state
             .basis
             .partition()
@@ -279,10 +280,7 @@ pub(in crate::simplex) fn restore_nonbasic_bounds(
     overlay.clear();
     let col_count = state.basis.partition().col_count();
     for idx in 0..col_count {
-        let col = crate::types::Col::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::IndexTable,
-        )?);
+        let col = Col::new(checked_u32(idx, TableKind::IndexTable)?);
         let status = state
             .basis
             .partition()
@@ -305,7 +303,7 @@ pub(in crate::simplex) fn restore_nonbasic_bounds(
 pub(in crate::simplex) fn rebuild_primal_factor(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
-    weights: &mut crate::simplex::weights::EdgeWeightEngine<crate::types::Col>,
+    weights: &mut EdgeWeightEngine<Col>,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<bool, Error> {
@@ -313,7 +311,7 @@ pub(in crate::simplex) fn rebuild_primal_factor(
         ctx.lp,
         ctx.view,
         ctx.policy,
-        crate::basis::RepairMode::RestingBound,
+        RepairMode::RestingBound,
         &mut ws.lu,
         control,
     )?;
@@ -328,14 +326,14 @@ pub(in crate::simplex) fn rebuild_primal_factor(
 pub(in crate::simplex) fn finish_primal_weights(
     ctx: SolveContext<'_>,
     state: &EngineState,
-    weights: &mut crate::simplex::weights::EdgeWeightEngine<crate::types::Col>,
-    pivot: crate::simplex::weights::WeightPivot<crate::types::Col>,
+    weights: &mut EdgeWeightEngine<Col>,
+    pivot: WeightPivot<Col>,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<(), Error> {
     let w_out = weights.update_primal(pivot, &ws.work_row, &ws.edge_dots)?;
     weights.note_devex_entering(pivot.entering);
-    if matches!(w_out, crate::simplex::weights::WeightOutcome::ResetRequired) {
+    if matches!(w_out, WeightOutcome::ResetRequired) {
         if control.is_stopped() {
             weights.invalidate();
             return Ok(());
@@ -349,8 +347,7 @@ pub(in crate::simplex) fn finish_primal_weights(
 #[derive(Clone, Copy)]
 pub(in crate::simplex) struct PrimalPivotEnv<'a> {
     pub(in crate::simplex) overlay: &'a PerturbOverlay,
-    pub(in crate::simplex) weights:
-        &'a crate::simplex::weights::EdgeWeightEngine<crate::types::Col>,
+    pub(in crate::simplex) weights: &'a EdgeWeightEngine<Col>,
 }
 
 /// Verified pivot data returned by [`prepare_primal_pivot`].
@@ -368,7 +365,7 @@ pub(in crate::simplex) fn prepare_primal_pivot(
     ctx: SolveContext<'_>,
     state: &EngineState,
     env: PrimalPivotEnv<'_>,
-    pair: (EnteringCol, crate::simplex::ratio::PrimalBreakpoint),
+    pair: (EnteringCol, PrimalBreakpoint),
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<Option<PreparedPrimalPivot>, Error> {
@@ -385,15 +382,13 @@ pub(in crate::simplex) fn prepare_primal_pivot(
         .work_row
         .get(entering.col)
         .ok_or(Error::DimensionMismatch)?;
-    if !crate::simplex::pricing::pivots_agree(pivot_alpha, expected) {
+    if !pivots_agree(pivot_alpha, expected) {
         ws.solve.invalidate_spike();
         return Ok(None);
     }
     let ref_norm_sq = primal_ref_norm_sq(ws)?;
-    if matches!(
-        weights.state(),
-        crate::simplex::weights::WeightState::SteepestEdge { .. }
-    ) && let Err(err) = compute_primal_edge_dots(ctx, state, ws, control)
+    if matches!(weights.state(), WeightState::SteepestEdge { .. })
+        && let Err(err) = compute_primal_edge_dots(ctx, state, ws, control)
     {
         ws.solve.invalidate_spike();
         return Err(err);

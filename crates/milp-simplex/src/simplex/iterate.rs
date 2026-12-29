@@ -1,7 +1,7 @@
 //! Scaled primal, dual, and reduced-cost iterate vectors and residual/objective evaluators.
 
 use milp_core::clock::{CounterFamily, Ops};
-use milp_core::index::IndexVec;
+use milp_core::index::{IndexVec, TableKind};
 use milp_core::units::Peak;
 use milp_core::util::usize_to_u64;
 use milp_exact::dyadic::mul_pow2;
@@ -11,8 +11,8 @@ use super::pricing::resting_value;
 use crate::basis::{Basis, Partition, Status};
 use crate::lp::{ScaledLp, Scaling};
 use crate::types::{
-    Col, ColumnKind, Error, LpCol, LpRow, Policy, RunControl, Stage, classify_col, logical_col,
-    structural_col,
+    Col, ColumnKind, Error, LpCol, LpRow, Policy, RunControl, Stage, checked_u32, classify_col,
+    logical_col, structural_col,
 };
 
 /// Scaled floating-point primal, dual, and reduced-cost iterate vectors.
@@ -72,10 +72,7 @@ impl Iterate {
             .zip(dst.dual.as_mut_slice())
             .enumerate()
         {
-            let row = LpRow::new(crate::types::checked_u32(
-                lp_row,
-                milp_core::index::TableKind::Rows,
-            )?);
+            let row = LpRow::new(checked_u32(lp_row, TableKind::Rows)?);
             let r_exp = i32::from(scaling.row_exp(row).ok_or(Error::DimensionMismatch)?);
             *dst_y = mul_pow2(src_y, sign * (cost_exp - r_exp));
         }
@@ -92,10 +89,7 @@ impl Iterate {
             )
             .enumerate()
         {
-            let col = Col::new(crate::types::checked_u32(
-                idx,
-                milp_core::index::TableKind::IndexTable,
-            )?);
+            let col = Col::new(checked_u32(idx, TableKind::IndexTable)?);
             let (x_exp, rc_exp) = match classify_col(var_count, row_count, col)
                 .ok_or(Error::DimensionMismatch)?
             {
@@ -240,10 +234,7 @@ impl Iterate {
         basis.btran_with(&ws.unit, &mut ws.rho, policy, &mut ws.solve, control)?;
 
         for row_idx in 0..row_count {
-            let row = LpRow::new(crate::types::checked_u32(
-                row_idx,
-                milp_core::index::TableKind::Rows,
-            )?);
+            let row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
             let y = ws.rho.get(row).ok_or(Error::DimensionMismatch)?;
             if !y.is_finite() {
                 return Err(Error::NumericalFailure {
@@ -256,7 +247,7 @@ impl Iterate {
         let var_count = lp.var_count();
         let mut visited = 0_usize;
         for col_idx in 0..var_count {
-            let raw = crate::types::checked_u32(col_idx, milp_core::index::TableKind::Columns)?;
+            let raw = checked_u32(col_idx, TableKind::Columns)?;
             let lp_col = LpCol::new(raw);
             let col = structural_col(lp_col);
             let rc = if partition.is_basic(col) {
@@ -281,10 +272,7 @@ impl Iterate {
                 .ok_or(Error::DimensionMismatch)? = rc;
         }
         for row_idx in 0..row_count {
-            let row = LpRow::new(crate::types::checked_u32(
-                row_idx,
-                milp_core::index::TableKind::Rows,
-            )?);
+            let row = LpRow::new(checked_u32(row_idx, TableKind::Rows)?);
             let col = logical_col(var_count, row)?;
             let rc = if partition.is_basic(col) {
                 0.0

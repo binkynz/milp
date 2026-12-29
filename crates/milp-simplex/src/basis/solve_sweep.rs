@@ -9,13 +9,15 @@ use milp_core::util::{f64_max, usize_to_u64};
 
 use super::api::FactorPrecision;
 use super::dd_refine::refine_btran;
+use super::lu::build::RawLines;
 use super::lu::{Factorization, ORDER_TOMBSTONE};
 use super::partition::Partition;
 use super::peer::PeerMatrix;
 use super::solve::{SolveScratch, btran_core};
 use crate::lp::ScaledLp;
 use crate::types::{
-    Col, Error, Position, RunControl, Stage, charge_factor_flops, logical_col, structural_col,
+    Col, Error, LpRow, Position, RunControl, Stage, charge_factor_flops, logical_col,
+    structural_col,
 };
 
 pub(super) trait Adjacency {
@@ -109,7 +111,7 @@ pub(super) struct ProbeBufs<'a> {
 /// bases.
 pub(super) fn check_probe_residual(
     dim: usize,
-    basis_cols: &super::lu::build::RawLines<crate::types::LpRow>,
+    basis_cols: &RawLines<LpRow>,
     factor: &Factorization,
     max_initial: f64,
     bufs: ProbeBufs<'_>,
@@ -134,9 +136,9 @@ pub(super) fn check_probe_residual(
         let inv_raw = factor
             .row_perm
             .inv
-            .get(crate::types::LpRow::new(u32::try_from(r).map_err(
-                |_| CapacityError::u32_overflow(TableKind::Rows, r),
-            )?))
+            .get(LpRow::new(u32::try_from(r).map_err(|_| {
+                CapacityError::u32_overflow(TableKind::Rows, r)
+            })?))
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         *probe.get_mut(inv_raw).ok_or(Error::DimensionMismatch)? = sign;

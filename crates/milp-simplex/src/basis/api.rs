@@ -6,13 +6,16 @@ use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
 use super::Basis;
+use super::dd_refine::refine_ftran;
+use super::eta::{push_update, push_update_cached};
 use super::lu::build::RawLines;
 use super::lu::{Factorization, SingularInfo};
 use super::partition::{Partition, Status};
-use super::solve::SolveScratch;
+use super::solve::{SolveScratch, ftran_for_pivot_sparse, ftran_sparse, ftran_tau_sparse};
 use crate::lp::{ScaledLp, WorkingView};
 use crate::types::{
-    Col, ColumnKind, Error, LpRow, Policy, Position, RunControl, Stage, classify_col, logical_col,
+    Col, ColumnKind, Error, LpRow, ModelError, Policy, Position, RunControl, Stage, classify_col,
+    logical_col,
 };
 
 /// Floating-point precision tier used by basis factorization.
@@ -178,9 +181,9 @@ impl Basis {
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
-        super::solve::ftran_tau_sparse(factor, rhs, out, policy.zero_tol(), scratch)?;
+        ftran_tau_sparse(factor, rhs, out, policy.zero_tol(), scratch)?;
         if self.precision == FactorPrecision::Dd {
-            super::dd_refine::refine_ftran(factor, rhs, out, policy.zero_tol(), scratch, control)?;
+            refine_ftran(factor, rhs, out, policy.zero_tol(), scratch, control)?;
         }
         Self::charge_solve(control, out.touched_count())
     }
@@ -201,7 +204,7 @@ impl Basis {
         let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
         let res = Self::extract_col_scaled(lp, entering, &mut spike).and_then(|()| {
             if self.precision == FactorPrecision::F64 {
-                super::solve::ftran_for_pivot_sparse(
+                ftran_for_pivot_sparse(
                     factor,
                     &spike,
                     out,
@@ -210,15 +213,8 @@ impl Basis {
                     scratch,
                 )
             } else {
-                super::solve::ftran_sparse(factor, &spike, out, policy.zero_tol(), scratch)?;
-                super::dd_refine::refine_ftran(
-                    factor,
-                    &spike,
-                    out,
-                    policy.zero_tol(),
-                    scratch,
-                    control,
-                )
+                ftran_sparse(factor, &spike, out, policy.zero_tol(), scratch)?;
+                refine_ftran(factor, &spike, out, policy.zero_tol(), scratch, control)
             }
         });
         spike.clear();
@@ -274,7 +270,7 @@ impl Basis {
                 stage: Stage::Factorization,
             })?;
             let nnz = scratch.cached_spike.touched().len();
-            let res = super::eta::push_update_cached(
+            let res = push_update_cached(
                 factor,
                 spec.leaving,
                 &scratch.cached_spike,
@@ -289,7 +285,7 @@ impl Basis {
                 let factor = self.factor.as_mut().ok_or(Error::NumericalFailure {
                     stage: Stage::Factorization,
                 })?;
-                super::eta::push_update(
+                push_update(
                     factor,
                     spec.leaving,
                     &spike,
@@ -417,17 +413,13 @@ pub(super) fn repair_singular_slots(
 
 pub(super) fn validate_pivot_spec(partition: &Partition, spec: PivotSpec) -> Result<(), Error> {
     if spec.leaving_status.is_basic() {
-        return Err(Error::InvalidModel(
-            crate::types::ModelError::ExpectedNonbasicStatus,
-        ));
+        return Err(Error::InvalidModel(ModelError::ExpectedNonbasicStatus));
     }
     let entering = partition
         .status(spec.entering)
         .ok_or(Error::DimensionMismatch)?;
     if entering.is_basic() {
-        return Err(Error::InvalidModel(
-            crate::types::ModelError::ColumnAlreadyBasic,
-        ));
+        return Err(Error::InvalidModel(ModelError::ColumnAlreadyBasic));
     }
     if partition.basic_col(spec.leaving).is_none() {
         return Err(Error::DimensionMismatch);

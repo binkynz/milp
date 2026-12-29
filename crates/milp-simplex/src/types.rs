@@ -8,6 +8,8 @@ mod slot;
 #[cfg(test)]
 mod tests;
 
+use milp_core::clock::{CounterFamily, Ops};
+
 pub use self::coeff::Coeff;
 pub(crate) use self::control::canonical_zero;
 pub use self::control::{ChildLimits, RunControl, RunLimits, StopKind, Tallies};
@@ -34,7 +36,7 @@ pub(crate) fn charge_factor_flops(flops: u64, control: &mut RunControl<'_>) -> R
         return Ok(());
     }
     control.charge_ops_or_stop(
-        milp_core::clock::CounterFamily::Factorisation,
-        milp_core::clock::Ops::new(flops.div_ceil(FACTOR_BLOCK_FLOPS).max(1)),
+        CounterFamily::Factorisation,
+        Ops::new(flops.div_ceil(FACTOR_BLOCK_FLOPS).max(1)),
     )
 }

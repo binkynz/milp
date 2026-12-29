@@ -13,14 +13,17 @@
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{Endpoint, Interval, ObjSense};
-use milp_core::index::{BitSet, IndexVec};
+use milp_core::index::{BitSet, IndexVec, TableKind};
 
 use super::{
     Orientation, PresolveResult, PresolvedLp, PrimalDualPair, RawFarkas, RawRay, RawSolution,
 };
 use crate::cert::{CertScalar, CertValue};
 use crate::lp::Model;
-use crate::types::{Coeff, Error, LpCol, LpRow, Policy, RunControl, SolveStrategy, StopKind};
+use crate::types::{
+    BoundError, CertError, Coeff, Error, LpCol, LpRow, ModelError, Policy, RunControl,
+    SolveStrategy, StopKind, checked_u32,
+};
 
 /// Exact dual formulation paired with its implied original primal dimensions for uncrushing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,7 +128,7 @@ fn uncrush_farkas_pairs<T: Clone>(
     dual_ray: &[(LpCol, T)],
     is_zero: impl Fn(&T) -> bool,
 ) -> Result<Vec<(LpRow, T)>, Error> {
-    let row_u32 = crate::types::checked_u32(orig_row_count, milp_core::index::TableKind::Rows)?;
+    let row_u32 = checked_u32(orig_row_count, TableKind::Rows)?;
     let mut seen = BitSet::new(row_u32);
     let mut out = Vec::with_capacity(dual_ray.len());
     for (dual_col, val) in dual_ray {
@@ -134,9 +137,7 @@ fn uncrush_farkas_pairs<T: Clone>(
         }
         let orig_row = LpRow::new(dual_col.get());
         if !seen.insert(orig_row) {
-            return Err(Error::InvalidCertificate(
-                crate::types::CertError::DuplicateRow,
-            ));
+            return Err(Error::InvalidCertificate(CertError::DuplicateRow));
         }
         if !is_zero(val) {
             out.push((orig_row, val.clone()));
@@ -317,9 +318,7 @@ pub fn try_dualize_model(model: &Model) -> Result<Option<DualizedModel>, Error> 
     match build_dual_model_inner(model, None)? {
         DualBuild::Built(dualized) => Ok(Some(*dualized)),
         DualBuild::Unsupported => Ok(None),
-        DualBuild::Stopped(_) => Err(Error::InvalidModel(
-            crate::types::ModelError::DualizationStopped,
-        )),
+        DualBuild::Stopped(_) => Err(Error::InvalidModel(ModelError::DualizationStopped)),
     }
 }
 
@@ -387,8 +386,7 @@ fn build_dual_model_inner(
 }
 
 fn half_bounded(lower: Endpoint<Coeff>, upper: Endpoint<Coeff>) -> Result<Interval<Coeff>, Error> {
-    Interval::new(lower, upper)
-        .map_err(|_| Error::InvalidBound(crate::types::BoundError::InvalidHalfBounded))
+    Interval::new(lower, upper).map_err(|_| Error::InvalidBound(BoundError::InvalidHalfBounded))
 }
 
 fn dual_var_spec(row_iv: Interval<Coeff>) -> Result<Option<(Interval<Coeff>, Coeff)>, Error> {

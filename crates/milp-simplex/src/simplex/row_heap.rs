@@ -2,7 +2,7 @@
 //! deterministic `(score, Reverse(col))` ordering, zero `BTreeMap` overhead, and a
 //! per-factorization rejected-row skip list.
 
-use milp_core::index::{BitSet, IndexVec};
+use milp_core::index::{BitSet, CapacityError, IndexVec, TableKind};
 use milp_core::util::{f64_max, u32_to_usize};
 
 use crate::types::{Col, Error, Position};
@@ -137,12 +137,8 @@ impl InfeasibleRowHeap {
         let entry = HeapEntry { pos, col, score };
         if existing == ABSENT {
             let idx = self.heap.len();
-            let raw = u32::try_from(idx).map_err(|_| {
-                milp_core::index::CapacityError::u32_overflow(
-                    milp_core::index::TableKind::Rows,
-                    idx,
-                )
-            })?;
+            let raw = u32::try_from(idx)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, idx))?;
             self.heap.push(entry);
             *self.slot_of.get_mut(pos).ok_or(Error::DimensionMismatch)? = raw;
             self.sift_up(idx);

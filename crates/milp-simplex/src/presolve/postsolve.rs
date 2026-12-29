@@ -2,15 +2,15 @@
 //! (`Value` first, widening to `Rational` under `feature = "bigint"`), with optional outermost
 //! [`DualizedModel`] uncrushing.
 
-use milp_core::index::{BitSet, IndexVec};
+use milp_core::index::{BitSet, IndexVec, TableKind};
 
 use super::basis_map::BasisMap;
 use super::dualize::DualizedModel;
 use super::ops::RecoveryOp;
-use super::replay::{apply_farkas_op, apply_primal_dual_op};
+use super::replay::{apply_farkas_op, apply_primal_dual_op, map_cert_vec};
 use super::replay_ext::{apply_f64_primal_all, apply_unbounded_all};
 use crate::cert::{CertScalar, CertValue};
-use crate::types::{Error, LpCol, LpRow};
+use crate::types::{CertError, Error, LpCol, LpRow, checked_u32};
 
 /// Postsolved exact `(primal, dual)` vector pair.
 pub type PrimalDualPair<S> = (IndexVec<LpCol, S>, IndexVec<LpRow, S>);
@@ -85,14 +85,10 @@ impl Postsolve {
                         CertValue::narrow_vec(red_primal)?,
                         CertValue::narrow_vec(red_dual)?,
                     ) {
-                        (Some(p), Some(d)) => {
-                            Some(self.postsolve_primal_dual(&p, &d).and_then(|(op, od)| {
-                                Ok((
-                                    super::replay::map_cert_vec(&op)?,
-                                    super::replay::map_cert_vec(&od)?,
-                                ))
-                            }))
-                        }
+                        (Some(p), Some(d)) => Some(
+                            self.postsolve_primal_dual(&p, &d)
+                                .and_then(|(op, od)| Ok((map_cert_vec(&op)?, map_cert_vec(&od)?))),
+                        ),
                         _ => None,
                     },
                 )
@@ -103,10 +99,7 @@ impl Postsolve {
                     &CertValue::lift_vec(red_primal)?,
                     &CertValue::lift_vec(red_dual)?,
                 )?;
-                Ok((
-                    super::replay::map_cert_vec(&op)?,
-                    super::replay::map_cert_vec(&od)?,
-                ))
+                Ok((map_cert_vec(&op)?, map_cert_vec(&od)?))
             },
         )
     }
@@ -165,7 +158,7 @@ impl Postsolve {
                         (Some(b), Some(r)) => {
                             Some(self.postsolve_unbounded_ray(&b, &r).and_then(|(ob, oray)| {
                                 Ok((
-                                    super::replay::map_cert_vec(&ob)?,
+                                    map_cert_vec(&ob)?,
                                     oray.into_iter()
                                         .map(|(c, v)| (c, v.to_cert_value()))
                                         .collect(),
@@ -183,7 +176,7 @@ impl Postsolve {
                     &CertValue::lift_pairs(red_ray),
                 )?;
                 Ok((
-                    super::replay::map_cert_vec(&ob)?,
+                    map_cert_vec(&ob)?,
                     oray.into_iter()
                         .map(|(c, v)| (c, v.to_cert_value()))
                         .collect(),
@@ -237,16 +230,13 @@ impl Postsolve {
         &self,
         red_ray: &[(LpRow, S)],
     ) -> Result<Vec<(LpRow, S)>, Error> {
-        let row_u32 =
-            crate::types::checked_u32(self.map.orig_row_count, milp_core::index::TableKind::Rows)?;
+        let row_u32 = checked_u32(self.map.orig_row_count, TableKind::Rows)?;
         let mut seen = BitSet::new(row_u32);
         let mut dual = IndexVec::try_constant(self.map.orig_row_count, S::zero())?;
         for (red_r, val) in red_ray {
             let orig_r = self.map.orig_row(*red_r).ok_or(Error::DimensionMismatch)?;
             if !seen.insert(orig_r) {
-                return Err(Error::InvalidCertificate(
-                    crate::types::CertError::DuplicateRow,
-                ));
+                return Err(Error::InvalidCertificate(CertError::DuplicateRow));
             }
             *dual.get_mut(orig_r).ok_or(Error::DimensionMismatch)? = val.clone();
         }
@@ -271,18 +261,13 @@ impl Postsolve {
             let orig_c = self.map.orig_col(red_c).ok_or(Error::DimensionMismatch)?;
             *base.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val.clone();
         }
-        let var_u32 = crate::types::checked_u32(
-            self.map.orig_var_count,
-            milp_core::index::TableKind::Columns,
-        )?;
+        let var_u32 = checked_u32(self.map.orig_var_count, TableKind::Columns)?;
         let mut seen = BitSet::new(var_u32);
         let mut ray = IndexVec::try_constant(self.map.orig_var_count, S::zero())?;
         for (red_c, val) in red_ray {
             let orig_c = self.map.orig_col(*red_c).ok_or(Error::DimensionMismatch)?;
             if !seen.insert(orig_c) {
-                return Err(Error::InvalidCertificate(
-                    crate::types::CertError::DuplicateCol,
-                ));
+                return Err(Error::InvalidCertificate(CertError::DuplicateCol));
             }
             *ray.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val.clone();
         }

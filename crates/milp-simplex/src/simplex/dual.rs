@@ -19,7 +19,7 @@ use self::step::{
     is_pivot_row_consistent, is_primal_consistent, prepare_dual_pivot, select_dual_with_retry,
 };
 use super::overlay::PerturbOverlay;
-use super::pricing::price_row_transpose;
+use super::pricing::{effective_dual_tol, price_row_transpose};
 use super::row_heap::InfeasibleRowHeap;
 use super::schedule::{DualProgress, LoopAction, LoopSchedule, PivotObs, ShiftState};
 use super::weights::{EdgeWeightEngine, WeightPivot};
@@ -212,7 +212,7 @@ impl DualDriver<'_> {
             .lp
             .min_cost(sel.entering.col)
             .ok_or(Error::DimensionMismatch)?;
-        let ent_tol = super::pricing::effective_dual_tol(self.ctx.policy.dual_tol(), ent_cost);
+        let ent_tol = effective_dual_tol(self.ctx.policy.dual_tol(), ent_cost);
         let rc_above_tol = sel.entering.rc_mag.total_cmp(&ent_tol).is_gt();
         let commit_req = DualCommitReq {
             aux_bounds,

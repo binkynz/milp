@@ -8,6 +8,7 @@ mod push;
 mod tests;
 
 use milp_core::clock::{CounterFamily, Ops};
+use milp_core::index::TableKind;
 use milp_core::util::{f64_max, usize_to_u64};
 
 use self::dual::{dual_push, swap_fixed_logicals};
@@ -17,7 +18,7 @@ use crate::basis::{Basis, Partition, RepairMode, Status};
 use crate::lp::ScaledRange;
 use crate::simplex::pricing::resting_value;
 use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
-use crate::types::{Col, Error, RunControl, Stage, StopKind};
+use crate::types::{Col, Error, RunControl, Stage, StopKind, checked_u32};
 
 const BOUND_PUSH_REL: f64 = 1e-5;
 const COMP_NEAR_CAP: f64 = 1e-2;
@@ -196,10 +197,7 @@ fn init_partition_and_iterate(
 
     let mut statuses = Vec::with_capacity(var_count);
     for idx in 0..var_count {
-        let col = Col::new(crate::types::checked_u32(
-            idx,
-            milp_core::index::TableKind::Columns,
-        )?);
+        let col = Col::new(checked_u32(idx, TableKind::Columns)?);
         let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
         let x = *point.primal().get(col).ok_or(Error::DimensionMismatch)?;
         let rc = *point

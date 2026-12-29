@@ -3,11 +3,12 @@
 use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
+use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 
 use crate::presolve::state::PresolveState;
 use crate::presolve::{PassStats, PresolvePass, PresolveTerminal};
-use crate::types::{Error, LpCol, RunControl};
+use crate::types::{Error, LpCol, RunControl, checked_u32};
 
 /// Fixes variables whose cost and every incident row agree that leaving a bound is never helpful.
 #[derive(Clone, Copy, Debug, Default)]
@@ -29,10 +30,7 @@ impl PresolvePass for DualFix {
             if let Some(stop) = control.check_stop() {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let col = LpCol::new(crate::types::checked_u32(
-                idx,
-                milp_core::index::TableKind::Columns,
-            )?);
+            let col = LpCol::new(checked_u32(idx, TableKind::Columns)?);
             if !state.is_col_active(col) || state.col_degree(col)? == 0 {
                 continue;
             }

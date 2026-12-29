@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::{BoundSide, Endpoint, Interval};
-use milp_core::index::BitSet;
+use milp_core::index::{BitSet, TableKind};
 use milp_core::util::usize_to_u64;
 use milp_exact::wide::Wide;
 
@@ -17,7 +17,7 @@ use crate::presolve::activity::{RowActivity, cmp_wide_coeff};
 use crate::presolve::ops::{ForcedVar, RecoveryOp};
 use crate::presolve::state::PresolveState;
 use crate::presolve::{PassStats, PresolvePass, PresolveTerminal};
-use crate::types::{Coeff, Error, LpCol, LpRow, RunControl};
+use crate::types::{BoundError, Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 struct ShiftScratch {
     sums: Vec<i128>,
@@ -68,7 +68,7 @@ impl PresolvePass for ForcingRow {
     ) -> Result<ControlFlow<PresolveTerminal, PassStats>, Error> {
         let mut tallies = PassStats::default();
         let row_count = state.orig_row_count();
-        let row_u32 = crate::types::checked_u32(row_count, milp_core::index::TableKind::Rows)?;
+        let row_u32 = checked_u32(row_count, TableKind::Rows)?;
         let mut dirty = Vec::new();
         state.drain_dirty_rows(&mut dirty);
         dirty.sort_unstable();
@@ -291,7 +291,7 @@ fn try_apply_forcing_row(
     for fv in &forced_vars {
         state.deactivate_col(fv.col)?;
         let fixed = Interval::new(Endpoint::Finite(fv.value), Endpoint::Finite(fv.value))
-            .map_err(|_| Error::InvalidBound(crate::types::BoundError::Inverted))?;
+            .map_err(|_| Error::InvalidBound(BoundError::Inverted))?;
         state.set_var_bounds(fv.col, fixed)?;
     }
     tallies.rows_removed = tallies.rows_removed.saturating_add(1);

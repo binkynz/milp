@@ -1,16 +1,22 @@
-use milp_core::clock::{DetClock, FamilyWeights};
+use milp_core::clock::{CounterFamily, Deadline, DetClock, FamilyWeights, WorkMark};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::exec::Execution;
 use milp_core::index::IndexVec;
 use milp_exact::value::Value;
+#[cfg(feature = "bigint")]
+use milp_exact::wide::Wide;
 use proptest::prelude::*;
 
+use super::passes::{Dominance, Doubleton, ForcingRow, ParallelCols, ParallelRows};
 use super::{Orientation, PresolvePass, PresolveResult, PresolveState, presolve};
-use crate::basis::Partition;
-use crate::lp::Model;
-use crate::session::{LpOutcome, solve};
-use crate::types::{Policy, PresolveMode, RunControl, RunLimits};
+use crate::basis::{Partition, Status};
+use crate::cert::{CertValue, FarkasCertificate, OptimalityCertificate};
+use crate::lp::{Model, WorkingView};
+use crate::session::{LpOutcome, Session, solve};
+use crate::types::{
+    CertError, Error, LpCol, LpRow, Policy, PresolveMode, RunControl, RunLimits, structural_col,
+};
 
 fn clock() -> DetClock {
     DetClock::new(WorkerId::MAIN, FamilyWeights::default())
@@ -430,7 +436,7 @@ fn finalize_empty_rows_overflow_falls_back_cleanly() {
     let mut ctrl = RunControl::new(&mut c, RunLimits::unbounded());
     assert_eq!(
         presolve(&model, Orientation::Primal, &mut ctrl).unwrap_err(),
-        crate::types::Error::ExactOverflow
+        Error::ExactOverflow
     );
 
     // session::solve catches ExactOverflow from presolve and falls back cleanly.
@@ -470,10 +476,7 @@ fn uncrush_basis_sanitizes_status_for_loosened_original_bounds() {
     .unwrap();
     let red_x = red.postsolve.basis_map().red_col(x).unwrap();
     red_part
-        .set_nonbasic_status(
-            crate::types::structural_col(red_x),
-            crate::basis::Status::AtLower,
-        )
+        .set_nonbasic_status(structural_col(red_x), Status::AtLower)
         .unwrap();
     let uncrushed = red
         .postsolve
@@ -481,13 +484,10 @@ fn uncrush_basis_sanitizes_status_for_loosened_original_bounds() {
         .uncrush_basis(&red_part.snapshot(), &model)
         .unwrap();
     assert_eq!(
-        uncrushed
-            .col_status()
-            .get(crate::types::structural_col(x))
-            .copied(),
-        Some(crate::basis::Status::Free)
+        uncrushed.col_status().get(structural_col(x)).copied(),
+        Some(Status::Free)
     );
-    let mut session = crate::session::Session::new(model, Policy::new()).unwrap();
+    let mut session = Session::new(model, Policy::new()).unwrap();
     session.restore_basis(&uncrushed).unwrap();
     let mut c2 = clock();
     let mut ctrl2 = RunControl::new(&mut c2, RunLimits::unbounded());
@@ -507,7 +507,7 @@ fn uncrush_basis_sanitizes_status_for_loosened_original_bounds() {
             IndexVec::new(),
         )
         .unwrap_err(),
-        crate::types::Error::DimensionMismatch
+        Error::DimensionMismatch
     );
 }
 
@@ -611,20 +611,20 @@ fn farkas_and_unbounded_postsolve_reject_duplicates_and_certify() {
     else {
         panic!("expected reduced LP");
     };
-    let r0 = crate::types::LpRow::new(0);
-    let col0 = crate::types::LpCol::new(0);
+    let r0 = LpRow::new(0);
+    let col0 = LpCol::new(0);
     assert_eq!(
         red.postsolve
             .postsolve_farkas(&[(r0, Value::ONE), (r0, Value::ONE)])
             .unwrap_err(),
-        crate::types::Error::InvalidCertificate(crate::types::CertError::DuplicateRow)
+        Error::InvalidCertificate(CertError::DuplicateRow)
     );
     let base = IndexVec::try_constant(red.model.var_count(), Value::ZERO).unwrap();
     assert_eq!(
         red.postsolve
             .postsolve_unbounded_ray(&base, &[(col0, Value::ONE), (col0, Value::ONE)])
             .unwrap_err(),
-        crate::types::Error::InvalidCertificate(crate::types::CertError::DuplicateCol)
+        Error::InvalidCertificate(CertError::DuplicateCol)
     );
 }
 
@@ -677,9 +677,7 @@ fn presolve_respects_cancel_and_postsolve_f64_primal() {
     let model = builder.build().unwrap();
 
     let mut c_stop = clock();
-    let stop_limits = RunLimits::unbounded().with_stop_deadline(milp_core::clock::Deadline::at(
-        milp_core::clock::WorkMark::new(0),
-    ));
+    let stop_limits = RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(0)));
     let mut ctrl_stop = RunControl::new(&mut c_stop, stop_limits);
     assert!(matches!(
         presolve(&model, Orientation::Primal, &mut ctrl_stop).unwrap(),
@@ -720,7 +718,7 @@ fn forcing_row_skips_non_fixing_implied_bounds() {
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
     let mut ps = PresolveState::from_model(&model).unwrap();
-    let pass_stats = match super::passes::ForcingRow.run(&mut ps, &mut ctrl).unwrap() {
+    let pass_stats = match ForcingRow.run(&mut ps, &mut ctrl).unwrap() {
         std::ops::ControlFlow::Continue(s) => s,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
@@ -779,50 +777,35 @@ fn check_dualize_exact_roundtrip(model: &Model) {
         panic!("expected optimal dual LP");
     };
 
-    let red_p = crate::cert::CertValue::narrow_vec(dual_cert.primal())
-        .unwrap()
-        .unwrap();
-    let red_d = crate::cert::CertValue::narrow_vec(dual_cert.dual())
-        .unwrap()
-        .unwrap();
+    let red_p = CertValue::narrow_vec(dual_cert.primal()).unwrap().unwrap();
+    let red_d = CertValue::narrow_vec(dual_cert.dual()).unwrap().unwrap();
     let (uncrushed_p, uncrushed_d) = dualized
         .uncrush_primal_dual::<Value>(&red_p, &red_d)
         .unwrap();
     let mut cert_p = IndexVec::with_capacity(uncrushed_p.len());
     for (_, &v) in uncrushed_p.iter() {
-        let _ = cert_p.push(crate::cert::CertValue::from_value(v)).unwrap();
+        let _ = cert_p.push(CertValue::from_value(v)).unwrap();
     }
     let mut cert_d = IndexVec::with_capacity(uncrushed_d.len());
     for (_, &v) in uncrushed_d.iter() {
-        let _ = cert_d.push(crate::cert::CertValue::from_value(v)).unwrap();
+        let _ = cert_d.push(CertValue::from_value(v)).unwrap();
     }
-    let verified = crate::cert::OptimalityCertificate::verify(
-        crate::lp::WorkingView::from_model(model),
-        cert_p,
-        cert_d,
-    )
-    .unwrap();
+    let verified =
+        OptimalityCertificate::verify(WorkingView::from_model(model), cert_p, cert_d).unwrap();
     assert_eq!(verified.objective(), orig_cert.objective());
 }
 
-fn verify_raw_solution_on_model(
-    model: &Model,
-    raw: &super::RawSolution,
-) -> crate::cert::OptimalityCertificate {
-    crate::cert::OptimalityCertificate::verify(
-        crate::lp::WorkingView::from_model(model),
+fn verify_raw_solution_on_model(model: &Model, raw: &super::RawSolution) -> OptimalityCertificate {
+    OptimalityCertificate::verify(
+        WorkingView::from_model(model),
         raw.primal.clone(),
         raw.dual.clone(),
     )
     .unwrap()
 }
 
-fn verify_raw_farkas_on_model(
-    model: &Model,
-    raw: super::RawFarkas,
-) -> crate::cert::FarkasCertificate {
-    crate::cert::FarkasCertificate::verify(crate::lp::WorkingView::from_model(model), raw.dual_ray)
-        .unwrap()
+fn verify_raw_farkas_on_model(model: &Model, raw: super::RawFarkas) -> FarkasCertificate {
+    FarkasCertificate::verify(WorkingView::from_model(model), raw.dual_ray).unwrap()
 }
 
 fn solve_and_verify_reduced_dualized(model: &Model, dp: &super::PresolvedLp) {
@@ -848,32 +831,25 @@ fn solve_and_verify_reduced_dualized(model: &Model, dp: &super::PresolvedLp) {
                 .postsolve
                 .postsolve_cert_primal_dual(red_cert.primal(), red_cert.dual())
                 .unwrap();
-            let verified = crate::cert::OptimalityCertificate::verify(
-                crate::lp::WorkingView::from_model(model),
-                orig_p,
-                orig_d,
-            )
-            .unwrap();
+            let verified =
+                OptimalityCertificate::verify(WorkingView::from_model(model), orig_p, orig_d)
+                    .unwrap();
             assert_eq!(verified.objective(), orig_cert.objective());
         }
         (LpOutcome::Infeasible(_), LpOutcome::Unbounded(red_unb)) => {
-            let red_base = crate::cert::CertValue::narrow_vec(red_unb.base_point())
+            let red_base = CertValue::narrow_vec(red_unb.base_point())
                 .unwrap()
                 .unwrap();
-            let red_ray = crate::cert::CertValue::narrow_pairs(red_unb.ray()).unwrap();
+            let red_ray = CertValue::narrow_pairs(red_unb.ray()).unwrap();
             let farkas = dp
                 .postsolve
                 .uncrush_unbounded_to_farkas::<Value>(&red_base, &red_ray)
                 .unwrap();
             let cert_farkas: Vec<_> = farkas
                 .into_iter()
-                .map(|(r, v)| (r, crate::cert::CertValue::from_value(v)))
+                .map(|(r, v)| (r, CertValue::from_value(v)))
                 .collect();
-            let _ = crate::cert::FarkasCertificate::verify(
-                crate::lp::WorkingView::from_model(model),
-                cert_farkas,
-            )
-            .unwrap();
+            let _ = FarkasCertificate::verify(WorkingView::from_model(model), cert_farkas).unwrap();
         }
         (o, r) => panic!("unexpected (orig, reduced-dual) outcomes: ({o:?}, {r:?})"),
     }
@@ -966,21 +942,14 @@ fn dualize_reduced_infeasible_uncrushes_farkas_and_respects_work_budget() {
 
     // Cooperative stopping during dual model construction itself.
     let mut c_stop = clock();
-    let stop_limits = RunLimits::unbounded().with_stop_deadline(milp_core::clock::Deadline::at(
-        milp_core::clock::WorkMark::new(2),
-    ));
+    let stop_limits = RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(2)));
     let mut ctrl_stop = RunControl::new(&mut c_stop, stop_limits);
     assert!(matches!(
         presolve(&m_inf, Orientation::Dualized, &mut ctrl_stop).unwrap(),
         PresolveResult::Stopped(_)
     ));
     assert!(
-        c_stop
-            .stack()
-            .stats()
-            .get(milp_core::clock::CounterFamily::Scan)
-            .get()
-            > 0,
+        c_stop.stack().stats().get(CounterFamily::Scan).get() > 0,
         "dualize must meter CounterFamily::Scan ops"
     );
 }
@@ -999,7 +968,7 @@ fn dualize_maximize_empty_rows_cols_and_extreme_offsets() {
     match presolve(&m_sol, Orientation::Dualized, &mut ctrl).unwrap() {
         PresolveResult::Solved(raw) => {
             let cert = verify_raw_solution_on_model(&m_sol, &raw);
-            assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(-11));
+            assert_eq!(cert.objective(), &CertValue::from_i64(-11));
         }
         PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
             solve_and_verify_reduced_dualized(&m_sol, &dp);
@@ -1063,7 +1032,7 @@ fn dualize_maximize_empty_rows_cols_and_extreme_offsets() {
     match presolve(&m_empty, Orientation::Dualized, &mut ctrl).unwrap() {
         PresolveResult::Solved(raw) => {
             let cert = verify_raw_solution_on_model(&m_empty, &raw);
-            assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(0));
+            assert_eq!(cert.objective(), &CertValue::from_i64(0));
         }
         PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
             solve_and_verify_reduced_dualized(&m_empty, &dp);
@@ -1104,7 +1073,7 @@ fn dualize_maximize_empty_rows_cols_and_extreme_offsets() {
         match presolve(&model, Orientation::Dualized, &mut ctrl).unwrap() {
             PresolveResult::Solved(raw) => {
                 let cert = verify_raw_solution_on_model(&model, &raw);
-                assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(offset));
+                assert_eq!(cert.objective(), &CertValue::from_i64(offset));
             }
             PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
                 solve_and_verify_reduced_dualized(&model, &dp);
@@ -1224,13 +1193,9 @@ fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
     let ray: Vec<_> = raw_farkas
         .dual_ray
         .into_iter()
-        .map(|(r, v)| (r, crate::cert::CertValue::from_value(v.to_value().unwrap())))
+        .map(|(r, v)| (r, CertValue::from_value(v.to_value().unwrap())))
         .collect();
-    let _ = crate::cert::FarkasCertificate::verify(
-        crate::lp::WorkingView::from_model(&m_empty_inf),
-        ray,
-    )
-    .unwrap();
+    let _ = FarkasCertificate::verify(WorkingView::from_model(&m_empty_inf), ray).unwrap();
 
     // Non-empty infeasible LP -> solving dualized model yields unbounded ray uncrushed to Farkas.
     let mut b_inf = Model::builder();
@@ -1250,17 +1215,13 @@ fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
     .unwrap() else {
         panic!("expected dual of infeasible LP to be unbounded");
     };
-    let ray_vals = crate::cert::CertValue::narrow_pairs(dual_unb.ray()).unwrap();
+    let ray_vals = CertValue::narrow_pairs(dual_unb.ray()).unwrap();
     let orig_farkas = d_inf.uncrush_farkas::<Value>(&ray_vals).unwrap();
     let cert_farkas: Vec<_> = orig_farkas
         .into_iter()
-        .map(|(r, v)| (r, crate::cert::CertValue::from_value(v)))
+        .map(|(r, v)| (r, CertValue::from_value(v)))
         .collect();
-    let _ = crate::cert::FarkasCertificate::verify(
-        crate::lp::WorkingView::from_model(&m_inf),
-        cert_farkas,
-    )
-    .unwrap();
+    let _ = FarkasCertificate::verify(WorkingView::from_model(&m_inf), cert_farkas).unwrap();
 
     // Dual solved directly -> primal solved with verified optimality cert on original model.
     let mut b_sol = Model::builder();
@@ -1279,22 +1240,17 @@ fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
     let mut cp = IndexVec::with_capacity(raw_sol.primal.len());
     for (_, v) in raw_sol.primal.iter() {
         let _ = cp
-            .push(crate::cert::CertValue::from_value(v.to_value().unwrap()))
+            .push(CertValue::from_value(v.to_value().unwrap()))
             .unwrap();
     }
     let mut cd = IndexVec::with_capacity(raw_sol.dual.len());
     for (_, v) in raw_sol.dual.iter() {
         let _ = cd
-            .push(crate::cert::CertValue::from_value(v.to_value().unwrap()))
+            .push(CertValue::from_value(v.to_value().unwrap()))
             .unwrap();
     }
-    let cert = crate::cert::OptimalityCertificate::verify(
-        crate::lp::WorkingView::from_model(&m_sol),
-        cp,
-        cd,
-    )
-    .unwrap();
-    assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(11));
+    let cert = OptimalityCertificate::verify(WorkingView::from_model(&m_sol), cp, cd).unwrap();
+    assert_eq!(cert.objective(), &CertValue::from_i64(11));
 
     // Primal unbounded (dual infeasible) -> falls back seamlessly to primal presolve.
     let mut b_unb = Model::builder();
@@ -1310,12 +1266,12 @@ fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
     assert!(matches!(res_unb, PresolveResult::Unbounded(_)));
 
     // Duplicate dual column rejected by uncrush_farkas.
-    let col0 = crate::types::LpCol::new(0);
+    let col0 = LpCol::new(0);
     assert_eq!(
         d_inf
             .uncrush_farkas(&[(col0, Value::ONE), (col0, Value::ONE)])
             .unwrap_err(),
-        crate::types::Error::InvalidCertificate(crate::types::CertError::DuplicateRow)
+        Error::InvalidCertificate(CertError::DuplicateRow)
     );
 }
 
@@ -1327,14 +1283,8 @@ fn exact_val_normalization_and_bigint_postsolve_escalation() {
 
     use milp_exact::Rational;
 
-    assert_eq!(
-        crate::cert::CertValue::from_rational(Rational::from(0)),
-        crate::cert::CertValue::ZERO
-    );
-    assert_eq!(
-        crate::cert::CertValue::from_rational(Rational::from(1)),
-        crate::cert::CertValue::ONE
-    );
+    assert_eq!(CertValue::from_rational(Rational::from(0)), CertValue::ZERO);
+    assert_eq!(CertValue::from_rational(Rational::from(1)), CertValue::ONE);
 
     let mut builder = Model::builder();
     let free_var = builder.add_var(free(), 1).unwrap();
@@ -1367,16 +1317,16 @@ fn exact_val_normalization_and_bigint_postsolve_escalation() {
     assert_eq!(op.len(), 2);
 
     // Negating 2^383 (`-Value::MIN`) normalizes back to Small(Value::MIN) with matching Hash/Eq.
-    let hash_of = |val: &crate::cert::CertValue| {
+    let hash_of = |val: &CertValue| {
         let mut hasher = DefaultHasher::new();
         val.hash(&mut hasher);
         hasher.finish()
     };
-    let v_min = Value::new(milp_exact::wide::Wide::MIN, milp_exact::wide::Wide::ONE).unwrap();
-    let pos_min = crate::cert::CertValue::from_rational(-v_min.to_rational());
+    let v_min = Value::new(Wide::MIN, Wide::ONE).unwrap();
+    let pos_min = CertValue::from_rational(-v_min.to_rational());
     assert!(pos_min.to_value().is_none(), "2^383 must be Big");
     let neg = pos_min.checked_neg().unwrap();
-    let expected_min = crate::cert::CertValue::from_value(v_min);
+    let expected_min = CertValue::from_value(v_min);
     assert_eq!(neg.to_value(), Some(v_min));
     assert_eq!(neg, expected_min);
     assert_eq!(hash_of(&neg), hash_of(&expected_min));
@@ -1442,7 +1392,7 @@ fn doubleton_substitutes_and_preserves_unboxed_endpoints() {
     let mut ps = PresolveState::from_model(&m_unb).unwrap();
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let pass_stats = match super::passes::Doubleton.run(&mut ps, &mut ctrl).unwrap() {
+    let pass_stats = match Doubleton.run(&mut ps, &mut ctrl).unwrap() {
         std::ops::ControlFlow::Continue(res) => res,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
@@ -1502,7 +1452,7 @@ fn parallel_rows_merges_tightens_and_certifies_farkas() {
     let mut ps = PresolveState::from_model(&m_opt).unwrap();
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let pass_stats = match super::passes::ParallelRows.run(&mut ps, &mut ctrl).unwrap() {
+    let pass_stats = match ParallelRows.run(&mut ps, &mut ctrl).unwrap() {
         std::ops::ControlFlow::Continue(res) => res,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
@@ -1545,7 +1495,7 @@ fn parallel_cols_merges_sums_bounds_and_splits_solution_and_ray() {
     let mut ps = PresolveState::from_model(&m_opt).unwrap();
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let pass_stats = match super::passes::ParallelCols.run(&mut ps, &mut ctrl).unwrap() {
+    let pass_stats = match ParallelCols.run(&mut ps, &mut ctrl).unwrap() {
         std::ops::ControlFlow::Continue(res) => res,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };
@@ -1585,7 +1535,7 @@ fn dominance_fixes_dominated_column_with_exact_dual_and_farkas() {
     let mut ps = PresolveState::from_model(&model).unwrap();
     let mut clk = clock();
     let mut ctrl = RunControl::new(&mut clk, RunLimits::unbounded());
-    let pass_stats = match super::passes::Dominance.run(&mut ps, &mut ctrl).unwrap() {
+    let pass_stats = match Dominance.run(&mut ps, &mut ctrl).unwrap() {
         std::ops::ControlFlow::Continue(res) => res,
         std::ops::ControlFlow::Break(_) => panic!("unexpected terminal"),
     };

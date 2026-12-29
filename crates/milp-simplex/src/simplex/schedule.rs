@@ -1,9 +1,13 @@
 //! Pure `Copy` sans-IO loop scheduling state machine governing stall detection, perturbation,
 //! Bland anti-cycling fallback, clean-up recomputes, singular-slot retries, and logical resets.
 
+use milp_core::domain::BoundSide;
+use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 
+use super::EngineState;
 use crate::basis::RefactorReason;
+use crate::types::Col;
 
 /// Action emitted by [`LoopSchedule`] transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -267,7 +271,7 @@ impl DualProgress {
     }
 
     /// Re-anchors `cur` from `sum_{j in N} x_j * rc_j` after a fresh dual recompute.
-    pub(in crate::simplex) fn sync_from_state(&mut self, state: &crate::simplex::EngineState) {
+    pub(in crate::simplex) fn sync_from_state(&mut self, state: &EngineState) {
         let mut sum = 0.0_f64;
         for (col, &status) in state.basis.partition().col_status().iter() {
             if status.is_nonbasic()
@@ -290,17 +294,17 @@ impl DualProgress {
     /// mutating `state` (returning `0.0` if non-finite).
     #[must_use]
     pub(in crate::simplex) fn pivot_delta(
-        state: &crate::simplex::EngineState,
+        state: &EngineState,
         leaving_excess: f64,
         dual_step: f64,
-        row_vals: &milp_core::sparse::Scattered<crate::types::Col, f64>,
-        flips: &[(crate::types::Col, milp_core::domain::BoundSide, f64)],
+        row_vals: &Scattered<Col, f64>,
+        flips: &[(Col, BoundSide, f64)],
     ) -> f64 {
         let mut delta = dual_step * leaving_excess;
         for &(col, side, width) in flips {
             let signed_w = match side {
-                milp_core::domain::BoundSide::Upper => width,
-                milp_core::domain::BoundSide::Lower => -width,
+                BoundSide::Upper => width,
+                BoundSide::Lower => -width,
             };
             let rc = state.iterate.reduced_costs.get(col).copied().unwrap_or(0.0);
             let a = row_vals.get(col).unwrap_or(0.0);

@@ -2,10 +2,11 @@
 
 use std::ops::Range;
 
-use milp_core::index::{CapacityError, IndexVec, TableKind};
+use milp_core::index::{BitSet, CapacityError, IndexVec, TableKind};
+use milp_core::sparse::Scattered;
 use milp_core::util::u32_to_usize;
 
-use crate::types::{Error, Position};
+use crate::types::{Col, Error, Position};
 
 /// Read-only view of a single Forrest-Tomlin row eta `x[target] -= sum(mult_i * x[source_i])`.
 #[derive(Clone, Copy, Debug)]
@@ -169,25 +170,25 @@ impl EtaArena {
 /// `eta::push_update_cached` to skip duplicate column extraction and `L^-1`/eta solves.
 #[derive(Clone, Debug)]
 pub(super) struct CachedSpike {
-    col: crate::types::Col,
+    col: Col,
     factor_gen: u64,
     valid: bool,
     is_sparse: bool,
     touched: Vec<Position>,
     work: IndexVec<Position, f64>,
-    marked: milp_core::index::BitSet<Position>,
+    marked: BitSet<Position>,
 }
 
 impl Default for CachedSpike {
     fn default() -> Self {
         Self {
-            col: crate::types::Col::new(0),
+            col: Col::new(0),
             factor_gen: 0,
             valid: false,
             is_sparse: false,
             touched: Vec::new(),
             work: IndexVec::new(),
-            marked: milp_core::index::BitSet::new(0),
+            marked: BitSet::new(0),
         }
     }
 }
@@ -197,7 +198,7 @@ impl CachedSpike {
         self.valid = false;
     }
 
-    pub(super) fn matches(&self, col: crate::types::Col, factor_gen: u64) -> bool {
+    pub(super) fn matches(&self, col: Col, factor_gen: u64) -> bool {
         self.valid && self.col == col && self.factor_gen == factor_gen
     }
 
@@ -223,10 +224,10 @@ impl CachedSpike {
 
     pub(super) fn capture_from(
         &mut self,
-        col: crate::types::Col,
+        col: Col,
         factor_gen: u64,
         is_sparse: bool,
-        marks: &milp_core::sparse::Scattered<Position, f64>,
+        marks: &Scattered<Position, f64>,
         src_work: &IndexVec<Position, f64>,
     ) -> Result<(), Error> {
         let dim = src_work.len();

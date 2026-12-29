@@ -5,11 +5,13 @@
 //! Iterative refinement is deliberately kept out of this module so the outer HSD step owns a
 //! single KKT refinement layer without redundant nested solves.
 
+use milp_core::util::{f64_max, f64_min};
+
 use super::cholesky_smw::{DenseSmw, FactorSlices};
 use super::standard::StandardForm;
 use super::supernode::assemble::{
-    apply_pending_updates, assemble_panel, clear_row_map, link_initial_columns, save_panel_diag,
-    set_row_map, supernode_bounds,
+    PanelArrays, SupernodeGeom, apply_pending_updates, assemble_panel, clear_row_map,
+    link_initial_columns, save_panel_diag, set_row_map, supernode_bounds,
 };
 use super::supernode::{PanelPivotCfg, RHS_BATCH, factor_panel_ldlt, solve_supernodal_single};
 use super::symbolic::SymbolicFactor;
@@ -230,7 +232,7 @@ impl NumericFactor {
                 .w
                 .checked_add(off_rows.len())
                 .ok_or(Error::DimensionMismatch)?;
-            let geom = super::supernode::assemble::SupernodeGeom { ld, ..geom };
+            let geom = SupernodeGeom { ld, ..geom };
 
             set_row_map(&mut work.row_map, geom.c0, geom.w, off_rows)?;
             let flops_asm = assemble_panel(symbolic, diag_d, reg_d, geom, &mut self.l_val, work)?;
@@ -240,7 +242,7 @@ impl NumericFactor {
             apply_pending_updates(
                 symbolic,
                 geom,
-                super::supernode::assemble::PanelArrays {
+                PanelArrays {
                     l_val: &mut self.l_val,
                     d: &self.d,
                 },
@@ -307,9 +309,9 @@ impl NumericFactor {
                     max_diag: s_max_d,
                 } => {
                     cfg.num_shifts = cfg.num_shifts.saturating_add(s_num);
-                    cfg.max_shift = milp_core::util::f64_max(cfg.max_shift, s_max);
-                    cfg.min_diag = milp_core::util::f64_min(cfg.min_diag, s_min);
-                    cfg.max_diag = milp_core::util::f64_max(cfg.max_diag, s_max_d);
+                    cfg.max_shift = f64_max(cfg.max_shift, s_max);
+                    cfg.min_diag = f64_min(cfg.min_diag, s_min);
+                    cfg.max_diag = f64_max(cfg.max_diag, s_max_d);
                 }
                 singular @ FactorStatus::Singular => return Ok(singular),
             }

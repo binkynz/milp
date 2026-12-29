@@ -6,7 +6,7 @@
 
 use milp_core::domain::BoundSide;
 use milp_core::index::IndexVec;
-use milp_core::util::f64_max;
+use milp_core::util::{f64_max, u64_to_f64};
 
 use super::pricing::{effective_primal_tol, endpoint_value};
 use super::schedule::ShiftState;
@@ -27,7 +27,7 @@ fn deterministic_col_scale(seed: u64, col_idx: u32, round: u32) -> f64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
-    let frac = milp_core::util::u64_to_f64(x >> 40) / f64::from(1_u32 << 24);
+    let frac = u64_to_f64(x >> 40) / f64::from(1_u32 << 24);
     0.5 + frac
 }
 

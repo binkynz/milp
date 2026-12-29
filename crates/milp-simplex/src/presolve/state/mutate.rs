@@ -2,7 +2,7 @@
 //! terminalization for [`PresolveState`].
 
 use milp_core::domain::{Endpoint, Interval};
-use milp_core::index::IndexVec;
+use milp_core::index::{IndexVec, TableKind};
 use milp_exact::wide::Wide;
 
 use super::{ColEntry, PresolveState, RowEntry};
@@ -11,15 +11,14 @@ use crate::presolve::activity::term_pair;
 use crate::presolve::basis_map::BasisMap;
 use crate::presolve::ops::RecoveryOp;
 use crate::presolve::postsolve::Postsolve;
-use crate::types::{BoundError, Coeff, Error, LpCol, LpRow};
+use crate::types::{BoundError, Coeff, Error, LpCol, LpRow, checked_u32};
 
 impl PresolveState {
     fn detach_col_entry(&mut self, col: LpCol, col_pos: usize) -> Result<(), Error> {
         let col_vec = self.by_col.get_mut(col).ok_or(Error::DimensionMismatch)?;
         let _removed = col_vec.swap_remove(col_pos);
         if let Some(moved) = col_vec.get(col_pos).copied() {
-            let new_pos =
-                crate::types::checked_u32(col_pos, milp_core::index::TableKind::Nonzeros)?;
+            let new_pos = checked_u32(col_pos, TableKind::Nonzeros)?;
             if let Some(row_slot) = self
                 .by_row
                 .get_mut(moved.row)
@@ -35,8 +34,7 @@ impl PresolveState {
         let row_vec = self.by_row.get_mut(row).ok_or(Error::DimensionMismatch)?;
         let _removed = row_vec.swap_remove(row_pos);
         if let Some(moved) = row_vec.get(row_pos).copied() {
-            let new_pos =
-                crate::types::checked_u32(row_pos, milp_core::index::TableKind::Nonzeros)?;
+            let new_pos = checked_u32(row_pos, TableKind::Nonzeros)?;
             if let Some(col_slot) = self
                 .by_col
                 .get_mut(moved.col)
@@ -155,10 +153,8 @@ impl PresolveState {
         let mut row_vec = Vec::with_capacity(new_entries.len());
         for &(col, coeff) in &new_entries {
             let col_vec = self.by_col.get_mut(col).ok_or(Error::DimensionMismatch)?;
-            let row_pos =
-                crate::types::checked_u32(row_vec.len(), milp_core::index::TableKind::Nonzeros)?;
-            let col_pos =
-                crate::types::checked_u32(col_vec.len(), milp_core::index::TableKind::Nonzeros)?;
+            let row_pos = checked_u32(row_vec.len(), TableKind::Nonzeros)?;
+            let col_pos = checked_u32(col_vec.len(), TableKind::Nonzeros)?;
             row_vec.push(RowEntry {
                 col,
                 coeff,
@@ -186,10 +182,7 @@ impl PresolveState {
         let mut unbounded: Option<(LpCol, i64)> = None;
         let mut active_cols = Vec::with_capacity(self.active_col_count);
         for idx in 0..self.orig_var_count {
-            let col = LpCol::new(crate::types::checked_u32(
-                idx,
-                milp_core::index::TableKind::IndexTable,
-            )?);
+            let col = LpCol::new(checked_u32(idx, TableKind::IndexTable)?);
             if !self.active_cols.contains(col) {
                 continue;
             }

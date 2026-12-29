@@ -4,6 +4,7 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::usize_to_u64;
 
+use super::super::cholesky::FACTOR_BLOCK_FLOPS;
 use super::amf::compute_amf_ordering;
 use super::nd::compute_nd_ordering;
 use super::{Adjacency, Ordering, charge_if_large, compute_amd_ordering};
@@ -127,11 +128,7 @@ pub(in crate::barrier) fn estimate_ordering_cost(
     if ops_acc > 0 {
         control.charge_ops_or_stop(
             CounterFamily::Factorisation,
-            Ops::new(
-                ops_acc
-                    .div_ceil(super::super::cholesky::FACTOR_BLOCK_FLOPS)
-                    .max(1),
-            ),
+            Ops::new(ops_acc.div_ceil(FACTOR_BLOCK_FLOPS).max(1)),
         )?;
     }
 

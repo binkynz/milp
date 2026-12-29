@@ -6,12 +6,13 @@ use std::ops::ControlFlow;
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::domain::BoundSide;
+use milp_core::index::TableKind;
 use milp_core::util::usize_to_u64;
 
 use super::parallel_rows::gcd_u128;
 use crate::presolve::state::PresolveState;
 use crate::presolve::{PassStats, PresolvePass, PresolveTerminal};
-use crate::types::{Coeff, Error, LpCol, LpRow, RunControl};
+use crate::types::{Coeff, Error, LpCol, LpRow, RunControl, checked_u32};
 
 /// Fixes variables strictly dominated by another variable that is unbounded in its compensating
 /// direction, guaranteeing exact dual and Farkas validity without changing multipliers.
@@ -44,10 +45,7 @@ impl PresolvePass for Dominance {
                 state.set_pass_cursor(1, idx);
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let col_d = LpCol::new(crate::types::checked_u32(
-                idx,
-                milp_core::index::TableKind::Columns,
-            )?);
+            let col_d = LpCol::new(checked_u32(idx, TableKind::Columns)?);
             if !state.is_col_active(col_d) || state.col_degree(col_d)? == 0 {
                 continue;
             }

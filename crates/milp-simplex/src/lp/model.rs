@@ -3,10 +3,16 @@
 //! All finite coefficients, offsets, and bounds are validated into [`Coeff`] at builder
 //! boundaries so negation and magnitude extraction are always overflow-free.
 
+#[cfg(feature = "bigint")]
+use milp_core::coord::ObjectiveId;
 use milp_core::domain::{Interval, ObjSense};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
+#[cfg(feature = "bigint")]
+use milp_core::problem::Problem;
 use milp_core::sparse::Lines;
 
+#[cfg(feature = "bigint")]
+use crate::types::BoundError;
 use crate::types::{Coeff, Error, LpCol, LpRow, ModelError};
 
 /// Validates, sorts by column, rejects duplicates (including zero-coeff duplicates), and drops zeros.
@@ -68,10 +74,7 @@ impl Model {
     /// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], or any builder error.
     #[cfg(feature = "bigint")]
     #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
-    pub fn try_from_problem(
-        problem: &milp_core::problem::Problem,
-        obj: milp_core::coord::ObjectiveId,
-    ) -> Result<Self, Error> {
+    pub fn try_from_problem(problem: &Problem, obj: ObjectiveId) -> Result<Self, Error> {
         use std::collections::BTreeMap;
 
         use milp_exact::wide::Wide;
@@ -105,8 +108,8 @@ impl Model {
         }
         for (_, row) in problem.rows().iter() {
             let (lo, hi) = row.kind.sides();
-            let bounds = Interval::new(lo, hi)
-                .map_err(|_| Error::InvalidBound(crate::types::BoundError::Inverted))?;
+            let bounds =
+                Interval::new(lo, hi).map_err(|_| Error::InvalidBound(BoundError::Inverted))?;
             let entries: Vec<_> = row
                 .terms
                 .iter()

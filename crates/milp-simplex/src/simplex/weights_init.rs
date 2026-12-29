@@ -1,6 +1,6 @@
 //! O(nnz) initialization and partial-repair preservation for [`EdgeWeightEngine`].
 
-use milp_core::index::BitSet;
+use milp_core::index::{BitSet, TableKind};
 use milp_core::util::f64_max;
 
 use super::weights::{EdgeWeightEngine, WeightState, clamp_weight};
@@ -8,7 +8,8 @@ use crate::basis::{Basis, Partition, Status};
 use crate::lp::ScaledLp;
 use crate::simplex::SimplexWorkspace;
 use crate::types::{
-    Col, ColumnKind, Error, LpCol, Policy, Position, RunControl, classify_col, structural_col,
+    Col, ColumnKind, Error, LpCol, Policy, Position, RunControl, checked_u32, classify_col,
+    structural_col,
 };
 
 /// Maximum number of nonbasic columns initialized via exact `FTRAN` in primal steepest-edge.
@@ -225,10 +226,7 @@ impl EdgeWeightEngine<Col> {
                 weights.try_fill(partition.col_count(), 1.0)?;
                 if all_logical {
                     for col_idx in 0..var_count {
-                        let lp_col = LpCol::new(crate::types::checked_u32(
-                            col_idx,
-                            milp_core::index::TableKind::Columns,
-                        )?);
+                        let lp_col = LpCol::new(checked_u32(col_idx, TableKind::Columns)?);
                         let norm = match col_norm_sq(lp, lp_col)? {
                             NormSq::Finite(ns) if (1.0 + ns).is_finite() => 1.0 + ns,
                             NormSq::Finite(_) | NormSq::Overflow => OVERFLOW_WEIGHT_CAP,
