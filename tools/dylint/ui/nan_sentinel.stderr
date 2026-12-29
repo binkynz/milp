@@ -1,0 +1,19 @@
+error: `f64::NAN` sentinel is not allowed in production code
+  --> $DIR/nan_sentinel.rs:18:9
+   |
+LL |         f64::NAN
+   |         ^^^^^^^^
+   |
+   = help: represent absence or invalidity with `Option` or an explicit enum instead of `NaN`
+   = note: `#[deny(nan_sentinel)]` on by default
+
+error: `f32::NAN` sentinel is not allowed in production code
+  --> $DIR/nan_sentinel.rs:22:9
+   |
+LL |         f32::NAN
+   |         ^^^^^^^^
+   |
+   = help: represent absence or invalidity with `Option` or an explicit enum instead of `NaN`
+
+error: aborting due to 2 previous errors
+

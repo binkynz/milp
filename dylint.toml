@@ -13,6 +13,20 @@ unsuppressable_dylint_libs = ["milp_dylint"]
 [api_hygiene]
 # Maximum allowed `&mut` fields per struct (4+ are rejected).
 max_mut_borrows = 3
+# Modules allowed to name `f64::NAN` / `f32::NAN` for IEEE propagation primitives or test alphabets.
+nan_allowed_modules = [
+    "milp_core::units",
+    "milp_core::util",
+    "milp_testkit::numeric",
+]
+
+[indexing_slicing_allowlist]
+# Kernel modules allowed to suppress `clippy::indexing_slicing` after explicit bounds checks.
+allowed_modules = [
+    "milp_core::kernel",
+    "milp_simplex::barrier::cholesky",
+    "milp_simplex::barrier::supernode",
+]
 
 # Layer DAG tables: `prefix` separates `root_layers` (`crate::<mod>`) from
 # `<prefix>::<mod>` entries in `layers`. `allow_same_rank` permits lateral

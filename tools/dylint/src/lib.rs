@@ -37,9 +37,12 @@ pub extern "Rust" fn register_lints(
         must_propagate::SWALLOWED_CONVERSION_ERROR,
         test_isolation::CFG_TEST_IN_PROD,
         test_isolation::FORBID_DYLINT_SUPPRESSION,
+        test_isolation::RESTRICTED_PUB_IN_PATH,
+        test_isolation::INDEXING_SLICING_ALLOWLIST,
         api_hygiene::MIXED_FIELD_VISIBILITY,
         api_hygiene::TUPLE_REF_PARAMS,
         api_hygiene::MUT_BORROW_BAG,
+        api_hygiene::NAN_SENTINEL,
         layer_dag::MODULE_LAYERS,
     ]);
 
@@ -65,7 +68,7 @@ pub extern "Rust" fn register_lints(
 fn ui() {
     let default_toml = r#"
 [no_float_zone]
-crates = { exact_zone = ["codec_a", "codec_b"] }
+crates = { exact_zone = ["codec_a", "codec_b", "codec::nested_ok"] }
 
 [must_propagate]
 error_types = ["core_lib::err::Fatal"]
@@ -74,8 +77,12 @@ check_try_conversions = true
 [test_isolation]
 unsuppressable_dylint_libs = ["sample_dylint"]
 
+[indexing_slicing_allowlist]
+allowed_modules = ["idx_check::kernel"]
+
 [api_hygiene]
 max_mut_borrows = 3
+nan_allowed_modules = ["nan_check::allowed"]
 
 [layer_dag.crates.layered_strict]
 prefix = "engine"

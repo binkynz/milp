@@ -13,7 +13,9 @@ use rustc_middle::ty;
 use rustc_span::Span;
 use serde::Deserialize;
 
-use crate::util::{contains_raw_float, def_path_segments, emit_hir_lint, is_in_test_code};
+use crate::util::{
+    contains_raw_float, def_path_segments, emit_hir_lint, is_in_test_code, matches_module_prefix,
+};
 
 declare_lint! {
     /// Rejects raw float literals, floating-point arithmetic, and defining/calling/referencing
@@ -46,9 +48,9 @@ impl NoFloatInExactZone {
 
     fn is_in_exempt_module(&self, cx: &LateContext<'_>, hir_id: HirId, exempt: &[String]) -> bool {
         let mod_id = cx.tcx.parent_module(hir_id).to_def_id();
-        def_path_segments(cx, mod_id)
-            .first()
-            .is_some_and(|seg| exempt.iter().any(|allowed| allowed == seg))
+        let segs = def_path_segments(cx, mod_id);
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        matches_module_prefix(&refs, exempt)
     }
 
     fn check_exempt<'a>(&'a self, cx: &LateContext<'_>, span: Span, hir_id: HirId) -> Option<&'a [String]> {

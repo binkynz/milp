@@ -48,6 +48,15 @@ struct FourBorrowsWrapped<'a> {
     fourth: Box<Option<&'a mut i32>>,
 }
 
+struct TupleFieldBorrows<'a> {
+    pair: (&'a mut i32, &'a mut i32),
+    other: (&'a mut i32, Option<&'a mut i32>),
+}
+
+struct ArrayFieldBorrows<'a> {
+    items: [&'a mut i32; 4],
+}
+
 macro_rules! borrow_bag {
     ($name:ident) => {
         struct $name<'a> {

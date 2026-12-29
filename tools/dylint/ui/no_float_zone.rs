@@ -122,4 +122,18 @@ mod core_math {
     }
 }
 
+mod codec {
+    pub mod nested_ok {
+        pub fn ok_nested(x: f64) -> f64 {
+            x + 1.0
+        }
+    }
+
+    pub mod other {
+        pub fn bad_sibling(x: f64) -> f64 {
+            x + 1.0
+        }
+    }
+}
+
 fn main() {}

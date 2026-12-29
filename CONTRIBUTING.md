@@ -177,7 +177,8 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 | Effort / timeout | `Work` / `WorkMark` / `Deadline` / `BudgetCap` / `StopCap` | `Instant::now` / `SystemTime::now` |
 | Errors | `thiserror::Error` enums | `unwrap()` / `expect()` / `panic!()` |
 | Parallelism | Unified `W = 1..N` pool | `rayon`, `tokio` |
-| Module layout | `foo.rs` + `foo/*.rs` | `foo/mod.rs` (`mod_module_files = "deny"`) |
+| Module layout | `foo.rs` + `foo/*.rs` directly under `src/` (no `api.rs` / `engine.rs` wrappers) | `foo/mod.rs` (`mod_module_files = "deny"`) |
+| Leaf SIMD kernels | `milp_core::kernel` (`--features simd`, verified with `just wasm-simd`) | Ad-hoc unrolled loops or `relaxed-simd` |
 | Exact scalars | `Rational` (`milp-exact`) | Ad-hoc unverified floats |
 
 ## File, Module, Function & Visibility Limits
@@ -195,19 +196,22 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 
 ## Custom Dylint Lints (`tools/dylint`)
 
-Six of the eleven general lints are configured declaratively via `dylint.toml` (the remaining five are always on), and all run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD`, `FORBID_DYLINT_SUPPRESSION`, and `MODULE_LAYERS` also skip test code (`MODULE_LAYERS` skips `#[cfg(test)]` code when checking imports, paths, and unclassified modules).
+Eight of the fourteen general lints are configured declaratively via `dylint.toml` (the remaining six are always on), and all run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD`, `FORBID_DYLINT_SUPPRESSION`, and `MODULE_LAYERS` also skip test code (`MODULE_LAYERS` skips `#[cfg(test)]` code when checking imports, paths, and unclassified modules).
 
 | Lint | Config Table | Rejects |
 | --- | --- | --- |
 | `MIXED_FIELD_VISIBILITY` | *(always on)* | Structs whose fields do not all share one visibility (`pub`, `pub(crate)`, `pub(super)`, or private) |
 | `TUPLE_REF_PARAMS` | *(always on)* | Function parameters, destructured or not, whose type is a tuple with two or more references |
-| `MUT_BORROW_BAG` | `[api_hygiene]` (`max_mut_borrows`) | Structs holding more than `max_mut_borrows` `&mut` fields (currently `3`), looking through `Option` and `Box` |
+| `MUT_BORROW_BAG` | `[api_hygiene]` (`max_mut_borrows`) | Structs holding more than `max_mut_borrows` `&mut` fields (currently `3`), looking through `Option`, `Box`, tuples, and fixed-size arrays |
+| `NAN_SENTINEL` | `[api_hygiene]` (`nan_allowed_modules`) | `f64::NAN` / `f32::NAN` sentinels in production code outside configured module prefixes |
 | `SWALLOWED_MUST_PROPAGATE_ERROR` | `[must_propagate]` (`error_types`) | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or*()`, UFCS `Result::*`, `let Ok(...)`, `let _ = ...`, `_ = ...`) a `Result` whose error type transitively contains a configured error path |
 | `SWALLOWED_CONVERSION_ERROR` | `[must_propagate]` (`check_try_conversions`) | Silently discarding or defaulting (`.unwrap_or*()`, `.map_or*()`, `.ok().unwrap_or*()`, `.ok().map_or*()`, UFCS `Result::*`, `let Ok(...)`, `let _ = ...`, `_ = ...`) a fallible `TryFrom`/`TryInto` result or `Result<_, TryFromIntError>` (infallible `!`/`Infallible` conversions are exempt) |
 | `CFG_TEST_IN_PROD` | *(always on)* | `#[cfg(test)]` (or `#[cfg_attr(test, ...)]`) on statements/expressions in non-test functions, any `#[cfg]`/`#[cfg_attr]` referencing `test` (including `not(test)` and `any(test, ...)`) on production struct/union/enum fields or variants, and `#[cfg_attr(not(test), expect|allow(...))]` (including nested `cfg_attr` and `not(any(test, ...))`) in production code |
 | `FORBID_DYLINT_SUPPRESSION` | `[test_isolation]` (`unsuppressable_dylint_libs`) | `#[cfg_attr(dylint_lib = "<lib>", expect|allow(...))]` (including nested `cfg_attr`) suppressing a configured Dylint library |
-| `NO_FLOAT_IN_EXACT_ZONE` | `[no_float_zone]` (`crates`) | Raw `f64`/`f32` literals, casts, constants, arithmetic/comparisons, closures returning floats, indirect float-returning calls, and defining/calling/referencing float-returning functions outside exempt top-level submodules in configured crates |
-| `MODULE_LAYERS` | `[layer_dag.crates.<name>]` | Imports, inline paths, and unclassified non-test top-level modules violating the crate's configured DAG (coarse 5-tier table with `allow_same_rank = true` for `milp_simplex`) |
+| `RESTRICTED_PUB_IN_PATH` | *(always on)* | `pub(in ...)` restricted visibility syntax in production code (use `pub(crate)`, `pub(super)`, `pub(self)`, or private visibility) |
+| `INDEXING_SLICING_ALLOWLIST` | `[indexing_slicing_allowlist]` (`allowed_modules`) | `#[expect/allow(clippy::indexing_slicing)]` (including nested `cfg_attr`) outside test code and configured module prefixes |
+| `NO_FLOAT_IN_EXACT_ZONE` | `[no_float_zone]` (`crates`) | Raw `f64`/`f32` literals, casts, constants, arithmetic/comparisons, closures returning floats, indirect float-returning calls, and defining/calling/referencing float-returning functions outside exempt module prefixes (`foo` or `foo::bar`) in configured crates |
+| `MODULE_LAYERS` | `[layer_dag.crates.<name>]` | Imports, inline paths, and unclassified non-test top-level modules violating the crate's configured DAG (strict layers for `milp_simplex` and `milp`) |
 | `DERIVED_FLOAT_PARTIAL_EQ` | *(always on)* | `#[derive(PartialEq)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialEq` via `total_cmp`, or omit the derive) |
 | `DERIVED_FLOAT_PARTIAL_ORD` | *(always on)* | `#[derive(PartialOrd)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialOrd` via `total_cmp`, or omit the derive) |
 

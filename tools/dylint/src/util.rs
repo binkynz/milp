@@ -343,6 +343,59 @@ pub fn ast_matching_dylint_suppression<'a>(
     meta_item_matching_dylint_lib(cond, libs)
 }
 
+fn meta_item_is_clippy_indexing_slicing(item: &ast::MetaItemInner) -> bool {
+    let Some(meta) = item.meta_item() else {
+        return false;
+    };
+    let segs = &meta.path.segments;
+    segs.len() == 2
+        && segs[0].ident.name.as_str() == "clippy"
+        && segs[1].ident.name.as_str() == "indexing_slicing"
+}
+
+fn meta_item_suppresses_indexing_slicing(item: &ast::MetaItemInner) -> bool {
+    let Some(meta) = item.meta_item() else {
+        return false;
+    };
+    if (meta.has_name(sym::expect) || meta.has_name(sym::allow))
+        && let Some(list) = meta.meta_item_list()
+    {
+        return list.iter().any(meta_item_is_clippy_indexing_slicing);
+    }
+    if meta.has_name(sym::cfg_attr)
+        && let Some(list) = meta.meta_item_list()
+        && let Some((_cond, targets)) = list.split_first()
+    {
+        return targets.iter().any(meta_item_suppresses_indexing_slicing);
+    }
+    false
+}
+
+/// Returns `true` if `attr` suppresses `clippy::indexing_slicing` via `expect`/`allow`
+/// (including nested inside `cfg_attr`).
+pub fn ast_has_indexing_slicing_suppression(attr: &ast::Attribute) -> bool {
+    if (attr.has_name(sym::expect) || attr.has_name(sym::allow))
+        && let Some(list) = attr.meta_item_list()
+    {
+        return list.iter().any(meta_item_is_clippy_indexing_slicing);
+    }
+    if attr.has_name(sym::cfg_attr)
+        && let Some(list) = attr.meta_item_list()
+        && let Some((_cond, targets)) = list.split_first()
+    {
+        return targets.iter().any(meta_item_suppresses_indexing_slicing);
+    }
+    false
+}
+
+/// Returns `true` if `path` matches any `::`-separated prefix in `prefixes`.
+pub fn matches_module_prefix(path: &[&str], prefixes: &[String]) -> bool {
+    prefixes.iter().any(|allowed| {
+        let allowed_segs: Vec<&str> = allowed.split("::").collect();
+        path.len() >= allowed_segs.len() && path[..allowed_segs.len()] == allowed_segs[..]
+    })
+}
+
 /// Returns the path segments of `def_id` (excluding crate root).
 pub fn def_path_segments(cx: &LateContext<'_>, def_id: rustc_hir::def_id::DefId) -> Vec<String> {
     cx.tcx
