@@ -4,7 +4,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
-use super::Key;
+use super::{Key, u32_to_usize};
 
 /// Dense bitset storing one flag per key in `0..len`.
 pub struct BitSet<K> {
@@ -55,17 +55,6 @@ impl<K: Key> Default for BitSet<K> {
 }
 
 impl<K> BitSet<K> {
-    #[cfg(target_pointer_width = "64")]
-    const fn u32_to_usize(value: u32) -> usize {
-        let [b0, b1, b2, b3] = value.to_le_bytes();
-        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
-
-    #[cfg(target_pointer_width = "32")]
-    const fn u32_to_usize(value: u32) -> usize {
-        usize::from_le_bytes(value.to_le_bytes())
-    }
-
     /// Returns the number of bits tracked by this bitset.
     #[must_use]
     pub const fn len(&self) -> u32 {
@@ -89,6 +78,25 @@ impl<K> BitSet<K> {
         self.words.fill(0);
     }
 
+    /// Counts bits set in both `self` and `other`.
+    #[must_use]
+    pub fn intersection_count(&self, other: &Self) -> u32 {
+        self.words
+            .iter()
+            .zip(&other.words)
+            .map(|(&a, &b)| (a & b).count_ones())
+            .sum()
+    }
+
+    /// Sets every bit in `self` that is set in `other`, preserving `self.len()` and clear tail
+    /// padding bits.
+    pub fn union_with(&mut self, other: &Self) {
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            *dst |= src;
+        }
+        self.mask_tail();
+    }
+
     fn mask_tail(&mut self) {
         let remainder = self.bits % 64;
         if remainder != 0
@@ -103,7 +111,7 @@ impl<K: Key> BitSet<K> {
     /// Creates a bitset covering keys `0..bit_count` with all bits cleared.
     #[must_use]
     pub fn new(bit_count: u32) -> Self {
-        let word_count = Self::u32_to_usize(bit_count.div_ceil(64));
+        let word_count = u32_to_usize(bit_count.div_ceil(64));
         Self {
             words: vec![0; word_count],
             bits: bit_count,
@@ -118,7 +126,7 @@ impl<K: Key> BitSet<K> {
         if slot >= self.bits {
             return false;
         }
-        let word_idx = Self::u32_to_usize(slot / 64);
+        let word_idx = u32_to_usize(slot / 64);
         let bit = slot % 64;
         self.words
             .get(word_idx)
@@ -133,7 +141,7 @@ impl<K: Key> BitSet<K> {
         if slot >= self.bits {
             return false;
         }
-        let word_idx = Self::u32_to_usize(slot / 64);
+        let word_idx = u32_to_usize(slot / 64);
         let mask = 1_u64 << (slot % 64);
         let Some(word) = self.words.get_mut(word_idx) else {
             return false;
@@ -149,7 +157,7 @@ impl<K: Key> BitSet<K> {
         if slot >= self.bits {
             return false;
         }
-        let word_idx = Self::u32_to_usize(slot / 64);
+        let word_idx = u32_to_usize(slot / 64);
         let mask = 1_u64 << (slot % 64);
         let Some(word) = self.words.get_mut(word_idx) else {
             return false;
@@ -167,7 +175,7 @@ impl<K: Key> BitSet<K> {
 
     /// Resizes the bitset to cover `0..bit_count`, clearing any newly added or truncated bits.
     pub fn resize(&mut self, bit_count: u32) {
-        let word_count = Self::u32_to_usize(bit_count.div_ceil(64));
+        let word_count = u32_to_usize(bit_count.div_ceil(64));
         self.words.resize(word_count, 0);
         self.bits = bit_count;
         self.mask_tail();

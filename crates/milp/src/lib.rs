@@ -7,10 +7,10 @@
 //!
 //! # Feature Flags
 //!
-//! - `threads` *(default)*: parallel deterministic tree exploration via `milp-core`.
+//! - `threads` *(default)*: reserves parallel deterministic tree exploration.
 //!   Disable for single-threaded and WebAssembly targets.
-//! - `simd`: enables opt-in safe-SIMD leaf micro-kernels via `milp-core`.
-//! - `tracing`: enables structured diagnostic instrumentation via `milp-core`.
+//! - `simd`: reserves opt-in safe-SIMD leaf micro-kernels.
+//! - `tracing`: reserves structured diagnostic instrumentation.
 
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]

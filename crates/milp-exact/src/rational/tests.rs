@@ -465,3 +465,55 @@ fn lcm_denominators_covers_empty_integers_and_wide_values() {
     let expected = (BigInt::from(1) << 140) * 15;
     assert_eq!(lcm_denominators(&big_vals), expected);
 }
+
+#[test]
+fn from_convergent_exact_recovers_exact_and_large_rationals() {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    let nz64 = |n| NonZeroU64::new(n).unwrap();
+    let nz32 = |n| NonZeroU32::new(n).unwrap();
+
+    let target = ratio(-2, 7);
+    assert_eq!(
+        Rational::from_convergent_exact(&target, nz64(10), &Rational::ZERO, nz32(16)),
+        Some(target)
+    );
+    assert_eq!(
+        Rational::from_convergent_exact(&Rational::ZERO, nz64(10), &Rational::ZERO, nz32(1)),
+        Some(Rational::ZERO)
+    );
+    assert_eq!(
+        Rational::from_convergent_exact(&ratio(1, 1000), nz64(10), &ratio(1, 100), nz32(8)),
+        Some(Rational::ZERO)
+    );
+    assert_eq!(
+        Rational::from_convergent_exact(&ratio(1, 3), nz64(10), &ratio(-1, 100), nz32(8)),
+        None
+    );
+    let pi_approx = ratio(355, 113);
+    assert_eq!(
+        Rational::from_convergent_exact(&pi_approx, nz64(10), &ratio(1, 100), nz32(16)),
+        Some(ratio(22, 7))
+    );
+    assert_eq!(
+        Rational::from_convergent_exact(&pi_approx, nz64(10), &ratio(1, 1000), nz32(16)),
+        None
+    );
+    assert_eq!(
+        Rational::from_convergent_exact(&pi_approx, nz64(10), &ratio(1, 100), nz32(1)),
+        None
+    );
+    // Arbitrary-precision (> 384-bit) numerator and denominator near 1.
+    let big_den = power(512);
+    let near_one = Rational::from_bigints(&big_den - 1, big_den).unwrap();
+    assert_eq!(
+        Rational::from_convergent_exact(&near_one, nz64(10), &ratio(1, 100), nz32(8)),
+        Some(Rational::ONE)
+    );
+    // Matches Value::from_convergent_exact on a negative rational within tolerance.
+    let neg_pi = -&pi_approx;
+    assert_eq!(
+        Rational::from_convergent_exact(&neg_pi, nz64(10), &ratio(1, 100), nz32(16)),
+        Some(ratio(-22, 7))
+    );
+}

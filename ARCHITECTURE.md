@@ -14,7 +14,7 @@ milp-core           (canonical model IR, indices, Work/BudgetCap, scaling)    [i
     │
     ├──────────────────┐
     ▼                  ▼
-milp-format        milp-simplex   (exact-certified LP engine & certs)         [implemented]
+milp-format        milp-lp   (exact-certified LP engine & certs)         [implemented]
 (MPS/.sol/VIPR)        │
     │                  ▼
     │                milp         (MILP engine: presolve/cuts/search/api)     [planned skeleton]
@@ -34,7 +34,7 @@ Supporting unpublished crates and standalone sub-projects:
 Boundary rules enforced by `just check-boundaries`:
 
 - `milp-exact` has zero default dependencies.
-- `milp-core` and default `milp-simplex` do not depend on `num-bigint`, `flate2`, `serde`, or `clap`.
+- `milp-core` and default `milp-lp` do not depend on `num-bigint`, `flate2`, `serde`, or `clap`.
 - `milp` default features exclude `milp-format`, `clap`, `tracing`, `num-bigint`, and `flate2`.
 - Published crates never list `milp-bench` as a normal dependency.
 
@@ -47,7 +47,7 @@ policy -> lp -> domain -> { presolve, cuts, sym, heur, cert } -> search -> api -
 ```
 
 - `policy` — immutable configuration, tolerances, and feature toggles.
-- `lp` — adapter from model/domain views to `milp-simplex`, managing warm starts and exact verification.
+- `lp` — adapter from model/domain views to `milp-lp`, managing warm starts and exact verification.
 - `domain` — single-owner bound storage, activity tracking, propagation queue, and trail rollback.
 - `{ presolve, cuts, sym, heur, cert }` — independent sibling subsystems without lateral imports.
 - `search` — branch-and-bound coordinator, node selection, branching rules, and deterministic worker execution.
@@ -58,10 +58,10 @@ policy -> lp -> domain -> { presolve, cuts, sym, heur, cert } -> search -> api -
 Dylint `MODULE_LAYERS` reads per-crate layer tables from `dylint.toml`, enforces downward module ordering, and rejects unclassified non-test top-level modules across all configured library crates:
 
 - `milp_exact` (same-rank allowed): `{integer, wide, vast, dyadic, value, cert_value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)`.
-- `milp_core` (same-rank allowed): `{invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)`.
+- `milp_core` (same-rank allowed): `{invariant, units, rng, index}(0) <- {util, kernel}(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)`.
 - `milp_format` (strictly downward, zero lateral codec coupling): `error(0) <- limit(1) <- {mps, sol, vipr}(2)`.
 - `milp` (strictly downward): `policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)`.
-- `milp_simplex` (strictly downward 6-tier DAG): `types(0) <- lp(1) <- {basis, cert, barrier}(2) <- {presolve, simplex}(3) <- crossover(4) <- session(5)`.
+- `milp_lp` (strictly downward 7-tier DAG): `error(0) <- policy(1) <- lp(2) <- {basis, cert, barrier}(3) <- {presolve, simplex}(4) <- crossover(5) <- session(6)`.
 
 ## Deterministic Work Accounting
 
@@ -80,7 +80,7 @@ Wall-clock time never controls algorithmic decisions, cut limits, or branching. 
 
 ## `wasm32` Portability Boundary
 
-All five library crates (`milp-exact`, `milp-core`, `milp-format`, `milp-simplex`, `milp`) compile cleanly for `wasm32-unknown-unknown --no-default-features`:
+All five library crates (`milp-exact`, `milp-core`, `milp-format`, `milp-lp`, `milp`) compile cleanly for `wasm32-unknown-unknown --no-default-features`:
 
 - Optional capabilities (`threads`, `fs`, `tracing`, `bigint`) are strictly feature-gated.
 - Long-running loops poll a cooperative `CancelToken` rather than OS signals or background watchdogs.
@@ -93,10 +93,10 @@ Library crates gate structured `tracing` support behind the opt-in `feature = "t
 ## Verification Strategy
 
 - **Unit & property tests:** deterministic `nextest` runs under `profile.ci` with debug assertions and overflow checks enabled (`PROPTEST_CASES` 32 fast / 128 ci / 1024 stress).
-- **Differential oracles:** `milp-exact` / `milp-core` exact-model checks plus `milp-simplex` multi-scale differential tests across all LP methods and presolve modes.
+- **Differential oracles:** `milp-exact` / `milp-core` exact-model checks plus `milp-lp` multi-scale differential tests across all LP methods and presolve modes.
 - **State-machine model checking:** sequential lifecycle models verified with Stateright (`clock_model`, `hold_validity_model`).
 - **Fuzzing:** standalone `fuzz/` workspace targeting MPS parsing/scaling and VIPR proof checking.
-- **Proof certificates:** exact optimality, Farkas, and unbounded ray certificates in `milp-simplex`; unified VIPR 1.0 proof IR and checker in `milp-core` / `milp-format`.
+- **Proof certificates:** exact optimality, Farkas, and unbounded ray certificates in `milp-lp`; unified VIPR 1.0 proof IR and checker in `milp-core` / `milp-format`.
 
 ## Specification Convention
 

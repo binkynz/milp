@@ -1,5 +1,5 @@
 //! Independent exact verification of [`LpOutcome`] certificates against both the compiled
-//! simplex [`WorkingView`] and the unscaled [`milp_core::raw::RawProblem`].
+//! simplex [`milp_lp::Model`] and the unscaled [`milp_core::raw::RawProblem`].
 
 use milp_core::check::{self, Requirement};
 use milp_core::coord::{LpCol, OrigCol, OrigRow};
@@ -7,15 +7,14 @@ use milp_core::domain::ObjSense;
 use milp_core::index::IndexVec;
 use milp_core::proof::{DualBound, Farkas, Ray};
 use milp_exact::Rational;
-use milp_simplex::{
+use milp_lp::{
     CertValue, FarkasCertificate, LpOutcome, OptimalityCertificate, UnboundedRayCertificate,
-    WorkingView,
 };
 
 use super::{Instance, VerifiedOutcome};
 
 impl Instance {
-    /// Independently verifies `outcome` against both the compiled simplex [`WorkingView`] and
+    /// Independently verifies `outcome` against both the compiled simplex [`milp_lp::Model`] and
     /// the original unscaled [`milp_core::raw::RawProblem`].
     ///
     /// # Panics
@@ -23,12 +22,17 @@ impl Instance {
     /// Panics immediately with diagnostic context if any certificate check or unscaling step fails.
     #[must_use]
     pub fn verify(&self, outcome: &LpOutcome) -> VerifiedOutcome {
-        let view = WorkingView::from_model(&self.model);
         match outcome {
-            LpOutcome::Optimal(cert) => self.verify_optimal(view, cert),
-            LpOutcome::Infeasible(cert) => self.verify_infeasible(view, cert),
-            LpOutcome::Unbounded(cert) => self.verify_unbounded(view, cert),
-            LpOutcome::DualInfeasible => VerifiedOutcome::DualInfeasible,
+            LpOutcome::Optimal(cert) => self.verify_optimal(cert),
+            LpOutcome::Infeasible(cert) => self.verify_infeasible(cert),
+            LpOutcome::Unbounded(cert) => self.verify_unbounded(cert),
+            LpOutcome::DualInfeasible(cert) => {
+                Self::must(
+                    cert.verify_against(&self.model),
+                    "scaled dual Farkas certificate failed",
+                );
+                VerifiedOutcome::DualInfeasible
+            }
             LpOutcome::Stopped {
                 kind, dual_bound, ..
             } => {
@@ -50,13 +54,9 @@ impl Instance {
         }
     }
 
-    fn verify_optimal(
-        &self,
-        view: WorkingView<'_>,
-        cert: &OptimalityCertificate,
-    ) -> VerifiedOutcome {
+    fn verify_optimal(&self, cert: &OptimalityCertificate) -> VerifiedOutcome {
         Self::must(
-            cert.verify_against(view),
+            cert.verify_against(&self.model),
             "scaled optimality certificate failed",
         );
         let orig_primal = self.unscale_primal(cert.primal());
@@ -96,13 +96,9 @@ impl Instance {
         }
     }
 
-    fn verify_infeasible(
-        &self,
-        view: WorkingView<'_>,
-        cert: &FarkasCertificate,
-    ) -> VerifiedOutcome {
+    fn verify_infeasible(&self, cert: &FarkasCertificate) -> VerifiedOutcome {
         Self::must(
-            cert.verify_against(view),
+            cert.verify_against(&self.model),
             "scaled Farkas certificate failed",
         );
         let multipliers = self.map_and_unscale_rows(
@@ -118,13 +114,9 @@ impl Instance {
         VerifiedOutcome::Infeasible { margin }
     }
 
-    fn verify_unbounded(
-        &self,
-        view: WorkingView<'_>,
-        cert: &UnboundedRayCertificate,
-    ) -> VerifiedOutcome {
+    fn verify_unbounded(&self, cert: &UnboundedRayCertificate) -> VerifiedOutcome {
         Self::must(
-            cert.verify_against(view),
+            cert.verify_against(&self.model),
             "scaled unbounded ray certificate failed",
         );
         let orig_base = self.unscale_primal(cert.base_point());

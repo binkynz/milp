@@ -4,10 +4,12 @@
 //! through a single internal `line_range` helper built on [`crate::util::u32_to_usize`]. Minor
 //! indices and accumulator keys are sealed [`Key`] types so row and column spaces cannot mix.
 
+mod peer;
 mod scattered;
 
 use std::ops::Range;
 
+pub use self::peer::{PeerMatrix, SlotOffset};
 pub use self::scattered::Scattered;
 use crate::index::{CapacityError, Key, TableKind};
 use crate::util::u32_to_usize;
@@ -30,7 +32,7 @@ pub enum Error {
 }
 
 impl Error {
-    fn checked_u32(kind: TableKind, count: usize) -> Result<u32, Error> {
+    pub(super) fn checked_u32(kind: TableKind, count: usize) -> Result<u32, Error> {
         kind.check_u32(count).map_err(Into::into)
     }
 }

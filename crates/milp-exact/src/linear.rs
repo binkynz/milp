@@ -219,6 +219,75 @@ impl<T: Coefficient> SquareSystem<T> {
 }
 
 impl<T: Coefficient<Constant = BigInt>> SquareSystem<T> {
+    /// Clears denominators of a rational right-hand side and constructs an integer-RHS system
+    /// alongside the positive least common denominator `scale` such that `A (scale * x) = scale * b`.
+    ///
+    /// Divide solved values by `scale` (or use [`ScaledSolution::to_rationals_div`]) to recover
+    /// `x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Empty`], [`Error::NotSquare`], [`Error::ConstantCount`],
+    /// [`Error::ColumnOutOfRange`], or [`Error::DuplicateEntry`] for the first defect found.
+    pub fn from_rational_rhs(
+        unknowns: usize,
+        rows: &[Vec<(usize, T)>],
+        constants: &[Rational],
+    ) -> Result<(Self, BigInt), Error> {
+        check_constants(unknowns, constants.len())?;
+        let (int_constants, denom) = ScaledSolution::from_rationals(constants).into_parts();
+        let system = Self::new(unknowns, rows, &int_constants)?;
+        Ok((system, denom))
+    }
+
+    /// Clears denominators of `constants`, solves `A x = constants`, and returns unscaled exact
+    /// rationals.
+    ///
+    /// # Errors
+    ///
+    /// Returns shape validation errors from [`Self::new`] or [`Error::Singular`],
+    /// [`Error::LimitReached`], or [`Error::Cancelled`].
+    pub fn solve_with_rational_rhs(
+        unknowns: usize,
+        rows: &[Vec<(usize, T)>],
+        constants: &[Rational],
+        options: Options<'_>,
+    ) -> Result<SolveResult<Vec<Rational>>, Error> {
+        let (system, denom) = Self::from_rational_rhs(unknowns, rows, constants)?;
+        let solved = system.solve_scaled(options)?;
+        Ok(SolveResult {
+            solution: unscale_positive(&solved.solution, &denom),
+            markowitz_ops: solved.markowitz_ops,
+        })
+    }
+
+    /// Clears denominators of `primal_rhs` and `dual_rhs`, solves `A x = primal_rhs` and
+    /// `A^T y = dual_rhs` sharing one modular factorization, and returns unscaled exact rationals.
+    ///
+    /// # Errors
+    ///
+    /// Returns shape validation errors from [`Self::new`] or [`Error::Singular`],
+    /// [`Error::LimitReached`], or [`Error::Cancelled`].
+    pub fn solve_pair_with_rational_rhs(
+        unknowns: usize,
+        rows: &[Vec<(usize, T)>],
+        primal_rhs: &[Rational],
+        dual_rhs: &[Rational],
+        options: Options<'_>,
+    ) -> Result<SolveResult<RationalPair>, Error> {
+        let (system, p_denom) = Self::from_rational_rhs(unknowns, rows, primal_rhs)?;
+        check_constants(unknowns, dual_rhs.len())?;
+        let (d_ints, d_denom) = ScaledSolution::from_rationals(dual_rhs).into_parts();
+        let solved = system.solve_pair(&d_ints, options)?;
+        Ok(SolveResult {
+            solution: RationalPair {
+                primal: unscale_positive(&solved.solution.primal, &p_denom),
+                dual: unscale_positive(&solved.solution.dual, &d_denom),
+            },
+            markowitz_ops: solved.markowitz_ops,
+        })
+    }
+
     /// Solves `A x = b` and the transposed system `A^T y = c`, where `c` is `dual_constants`.
     ///
     /// Both share one modular factorization, and one [`Limit`].
@@ -409,7 +478,8 @@ impl ScaledSolution {
     }
 
     /// Brings `values` over their least common denominator.
-    pub(super) fn from_rationals(values: &[Rational]) -> Self {
+    #[must_use]
+    pub fn from_rationals(values: &[Rational]) -> Self {
         let denominator = values.iter().fold(BigInt::from(1), |common, value| {
             lcm(&common, &value.denominator())
         });
@@ -418,6 +488,25 @@ impl ScaledSolution {
             .map(|value| &*value.numerator() * (&denominator / &*value.denominator()))
             .collect();
         Self::new(numerators, denominator)
+    }
+
+    /// Returns the values divided by nonzero `divisor`, reduced to lowest terms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::rational::Error::ZeroDenominator`] when `divisor` is zero.
+    pub fn to_rationals_div(
+        &self,
+        divisor: &BigInt,
+    ) -> Result<Vec<Rational>, crate::rational::Error> {
+        if *divisor == BigInt::ZERO {
+            return Err(crate::rational::Error::ZeroDenominator);
+        }
+        Ok(self
+            .numerators
+            .iter()
+            .map(|numerator| Rational::reduce(numerator.clone(), &self.denominator * divisor))
+            .collect())
     }
 
     /// Numerators in the order of the unknowns.
@@ -448,6 +537,16 @@ impl ScaledSolution {
     }
 }
 
+/// Unscales a [`ScaledSolution`] by a strictly positive RHS denominator.
+fn unscale_positive(solution: &ScaledSolution, rhs_denom: &BigInt) -> Vec<Rational> {
+    let combined = solution.denominator() * rhs_denom;
+    solution
+        .numerators()
+        .iter()
+        .map(|numerator| Rational::reduce(numerator.clone(), combined.clone()))
+        .collect()
+}
+
 /// Solutions of a system and of its transpose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -456,4 +555,14 @@ pub struct ScaledPair {
     pub primal: ScaledSolution,
     /// Solution of `A^T y = c`.
     pub dual: ScaledSolution,
+}
+
+/// Rational solutions of a system and of its transpose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RationalPair {
+    /// Solution of `A x = b`.
+    pub primal: Vec<Rational>,
+    /// Solution of `A^T y = c`.
+    pub dual: Vec<Rational>,
 }

@@ -11,15 +11,10 @@ keywords = ["milp", "lp", "optimization", "exact", "vipr"]
 categories = ["mathematics", "algorithms", "science"]
 
 [features]
-default = ["threads"]
-threads = ["milp-core/threads"]
-simd = ["milp-core/simd"]
-tracing = ["milp-core/tracing"]
-
-[dependencies]
-milp-exact = { workspace = true }
-milp-core = { workspace = true }
-thiserror = { workspace = true }
+default = ["threads", "simd"]
+threads = []
+simd = []
+tracing = []
 
 [package.metadata.docs.rs]
 all-features = true

@@ -8,13 +8,16 @@
 //!   plus refined domain wrappers [`PositiveFiniteF64`], [`OpenUnitF64`],
 //!   [`UnitHalfOpenF64`], and [`GeOneF64`].
 
+mod sign;
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 
+pub use self::sign::Sign;
 #[doc(inline)]
-pub use crate::{finite_f64, ge_one_f64, open_unit_f64, positive_finite_f64};
+pub use crate::{finite_f64, ge_one_f64, non_neg_finite_f64, open_unit_f64, positive_finite_f64};
 
 /// Error returned when constructing a [`FiniteF64`] from NaN or infinity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -329,6 +332,13 @@ define_refined_f64! {
 }
 
 define_refined_f64! {
+    /// Validated non-negative finite `f64` in `[+0.0, +inf)`.
+    pub struct NonNegFiniteF64,
+    range = "[+0, +inf)",
+    check = |value| value.is_finite() && value >= 0.0 && !value.is_sign_negative()
+}
+
+define_refined_f64! {
     /// Validated finite `f64` in the open unit interval `(0.0, 1.0)`.
     pub struct OpenUnitF64,
     range = "(0, 1)",
@@ -347,6 +357,17 @@ define_refined_f64! {
     pub struct GeOneF64,
     range = "[1, +inf)",
     check = |value| value.is_finite() && value >= 1.0
+}
+
+impl NonNegFiniteF64 {
+    /// Positive zero (`0.0`).
+    pub const ZERO: NonNegFiniteF64 = NonNegFiniteF64(FiniteF64::ZERO);
+}
+
+impl Default for NonNegFiniteF64 {
+    fn default() -> NonNegFiniteF64 {
+        NonNegFiniteF64::ZERO
+    }
 }
 
 impl OpenUnitF64 {
@@ -470,6 +491,21 @@ macro_rules! positive_finite_f64 {
                 Ok(valid) => valid,
                 Err(_) => {
                     panic!("positive_finite_f64! requires a finite f64 constant in (0, +inf)")
+                }
+            };
+        VALUE
+    }};
+}
+
+/// Constructs a compile-time-checked [`NonNegFiniteF64`] constant in `[+0.0, +inf)`.
+#[macro_export]
+macro_rules! non_neg_finite_f64 {
+    ($value:expr) => {{
+        const VALUE: $crate::units::NonNegFiniteF64 =
+            match $crate::units::NonNegFiniteF64::new($value) {
+                Ok(valid) => valid,
+                Err(_) => {
+                    panic!("non_neg_finite_f64! requires a finite f64 constant in [+0, +inf)")
                 }
             };
         VALUE

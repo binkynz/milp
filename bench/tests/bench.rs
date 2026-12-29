@@ -19,7 +19,7 @@ use milp_bench::reference::{
 use milp_core::domain::ObjSense;
 use milp_exact::Rational;
 use milp_format::mps::{ReadOptions, read_str};
-use milp_simplex::Policy;
+use milp_lp::Policy;
 
 const SAMPLE_OPT_MPS: &str = "\
 NAME          SAMPLE_OPT

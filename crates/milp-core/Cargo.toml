@@ -11,7 +11,7 @@ keywords = ["milp", "optimization", "deterministic", "work-budget", "solver"]
 categories = ["mathematics", "algorithms", "science"]
 
 [features]
-default = ["threads"]
+default = ["threads", "simd"]
 threads = []
 bigint = ["milp-exact/bigint"]
 simd = ["dep:pulp"]

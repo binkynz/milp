@@ -145,8 +145,10 @@ impl Cli {
 
     fn run_suite(args: &RunArgs) {
         let spec = args.solver.to_spec();
-        let workers =
-            WorkerCount::new(args.workers).unwrap_or_else(|err| panic!("invalid --workers: {err}"));
+        let workers = match WorkerCount::new(args.workers) {
+            Ok(count) => count,
+            Err(err) => panic!("invalid --workers: {err}"),
+        };
         let executor = Executor::new(workers);
         let ledger = match args.suite {
             SuiteArg::Miplib => panic!(

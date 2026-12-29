@@ -17,33 +17,6 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "milp"
 version = "0.1.0-dev"
-dependencies = [
- "milp-core",
- "milp-exact",
- "milp-simplex",
- "thiserror",
-]
-
-[[package]]
-name = "milp-core"
-version = "0.1.0-dev"
-dependencies = [
- "milp-exact",
- "thiserror",
-]
-
-[[package]]
-name = "milp-exact"
-version = "0.1.0-dev"
-
-[[package]]
-name = "milp-simplex"
-version = "0.1.0-dev"
-dependencies = [
- "milp-core",
- "milp-exact",
- "thiserror",
-]
 
 [[package]]
 name = "milp-wasm-example"
@@ -85,27 +58,6 @@ checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
 dependencies = [
  "proc-macro2",
  "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "thiserror"
-version = "2.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
-dependencies = [
- "thiserror-impl",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "2.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
  "unicode-ident",
 ]
 

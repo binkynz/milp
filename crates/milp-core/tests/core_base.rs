@@ -805,3 +805,121 @@ fn coeff_key_range_macros_and_total_eq_slice() {
         assert!(TableKind::Rows.check_u32(usize::MAX).is_err());
     }
 }
+
+#[test]
+fn pdv_primitives_and_units() {
+    use milp_core::domain::{Coeff, NonZeroCoeff, Sign};
+    use milp_core::units::{NonNegFiniteF64, non_neg_finite_f64};
+
+    // Sign
+    assert_eq!(Sign::from_bool(true), Sign::Pos);
+    assert_eq!(Sign::from_bool(false), Sign::Neg);
+    assert!(Sign::Pos.is_pos() && !Sign::Pos.is_neg());
+    assert!(Sign::Neg.is_neg() && !Sign::Neg.is_pos());
+    assert_eq!(Sign::Pos.flip(), Sign::Neg);
+    assert_eq!(Sign::Neg.mul(Sign::Neg), Sign::Pos);
+    assert_eq!(Sign::Pos.mul(Sign::Neg), Sign::Neg);
+    assert_eq!(Sign::Pos.as_i64(), 1);
+    assert_eq!(Sign::Neg.as_i128(), -1);
+    assert!(Sign::Pos.as_f64().total_cmp(&1.0).is_eq());
+    assert!(Sign::Neg.as_f64().total_cmp(&-1.0).is_eq());
+
+    // NonZeroCoeff
+    assert_eq!(NonZeroCoeff::from_i64(0), None);
+    assert_eq!(NonZeroCoeff::from_i64(i64::MIN), None);
+    let nz = NonZeroCoeff::from_i64(-5).unwrap();
+    assert_eq!(nz.get(), -5);
+    assert_eq!(nz.coeff(), Coeff::new(-5).unwrap());
+    assert_eq!(nz.sign(), Sign::Neg);
+    assert_eq!((-nz).sign(), Sign::Pos);
+    assert_eq!((-nz).get(), 5);
+
+    // Ergonomic Interval constructors
+    assert_eq!(Interval::<i64>::free(), Interval::unbounded());
+    assert_eq!(Interval::fixed(7_i64), Interval::point(7_i64));
+    assert_eq!(
+        Interval::between(1_i64, 5_i64),
+        Interval::new(Endpoint::Finite(1), Endpoint::Finite(5))
+    );
+    assert_eq!(
+        Interval::between(5_i64, 1_i64),
+        Err(milp_core::domain::Error::InvertedBounds)
+    );
+
+    // NonNegFiniteF64
+    assert!(NonNegFiniteF64::ZERO.get().total_cmp(&0.0).is_eq());
+    assert!(NonNegFiniteF64::new(0.0).is_ok());
+    assert!(NonNegFiniteF64::new(-0.0).is_err());
+    assert!(NonNegFiniteF64::new(-1.0).is_err());
+    assert!(NonNegFiniteF64::new(f64::NAN).is_err());
+    assert!(NonNegFiniteF64::new(f64::INFINITY).is_err());
+    assert!(non_neg_finite_f64!(2.5).get().total_cmp(&2.5).is_eq());
+}
+
+#[test]
+fn packed_opt_bitset_and_peer_matrix() {
+    use milp_core::index::PackedOpt;
+    use milp_core::sparse::{PeerMatrix, SlotOffset};
+
+    // PackedOpt
+    assert_eq!(size_of::<PackedOpt<LpCol>>(), 4);
+    assert!(PackedOpt::<LpCol>::NONE.is_none());
+    assert_eq!(PackedOpt::<LpCol>::NONE.get(), None);
+    assert_eq!(PackedOpt::some(LpCol::new(u32::MAX)), None);
+    assert!(PackedOpt::<LpCol>::try_from(Some(LpCol::new(u32::MAX))).is_err());
+    let mut packed = PackedOpt::some(LpCol::new(42)).unwrap();
+    assert!(packed.is_some());
+    assert_eq!(packed.get(), Some(LpCol::new(42)));
+    assert_eq!(packed.take(), Some(LpCol::new(42)));
+    assert!(packed.is_none());
+
+    // BitSet intersection_count & union_with
+    let mut bs_a = BitSet::<LpCol>::new(70);
+    let mut bs_b = BitSet::<LpCol>::new(70);
+    assert!(bs_a.insert(LpCol::new(1)));
+    assert!(bs_a.insert(LpCol::new(65)));
+    assert!(bs_b.insert(LpCol::new(65)));
+    assert!(bs_b.insert(LpCol::new(69)));
+    assert_eq!(bs_a.intersection_count(&bs_b), 1);
+    bs_a.union_with(&bs_b);
+    assert_eq!(bs_a.count_ones(), 3);
+    assert!(bs_a.contains(LpCol::new(69)));
+
+    // Generic PeerMatrix with PackedOpt lookup sync
+    let mut pm = PeerMatrix::<LpRow, LpCol, i64>::new();
+    pm.reset_with_counts(&[1, 1], &[1, 1, 1]).unwrap();
+    pm.insert_within_cap(LpRow::new(0), LpCol::new(0), 10)
+        .unwrap();
+    let _ = pm.insert(LpRow::new(0), LpCol::new(1), 20).unwrap();
+    let _ = pm.insert(LpRow::new(0), LpCol::new(2), 30).unwrap();
+    let _ = pm.insert(LpRow::new(1), LpCol::new(1), -5).unwrap();
+    assert_eq!(pm.nnz(), 4);
+    assert_eq!(pm.row_len(LpRow::new(0)), 3);
+    assert_eq!(pm.col_len(LpCol::new(1)), 2);
+
+    pm.set_value_in_row(LpRow::new(0), 1, 25).unwrap();
+    assert_eq!(pm.row_entry(LpRow::new(0), 1), Some((LpCol::new(1), 25)));
+
+    let mut lookup: IndexVec<LpCol, PackedOpt<SlotOffset>> = IndexVec::constant(3, PackedOpt::NONE);
+    for off in 0..3 {
+        let (col, _) = pm.row_entry(LpRow::new(0), off).unwrap();
+        *lookup.get_mut(col).unwrap() =
+            PackedOpt::some(SlotOffset::new(u32::try_from(off).unwrap())).unwrap();
+    }
+    let (removed_col, removed_val) = pm
+        .remove_in_row_sync(LpRow::new(0), 0, &mut lookup)
+        .unwrap();
+    assert_eq!((removed_col, removed_val), (LpCol::new(0), 10));
+    assert!(lookup.get(LpCol::new(0)).unwrap().is_none());
+    assert_eq!(
+        lookup.get(LpCol::new(2)).unwrap().get(),
+        Some(SlotOffset::new(0))
+    );
+    assert_eq!(pm.nnz(), 3);
+    assert_eq!(
+        pm.pop_col_entry(LpCol::new(1)).unwrap(),
+        Some((LpRow::new(1), -5))
+    );
+    assert!(pm.pop_row_entry(LpRow::new(0)).unwrap().is_some());
+    pm.compact_if_fragmented().unwrap();
+}

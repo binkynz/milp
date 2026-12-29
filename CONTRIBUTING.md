@@ -211,7 +211,7 @@ Eight of the fourteen general lints are configured declaratively via `dylint.tom
 | `RESTRICTED_PUB_IN_PATH` | *(always on)* | `pub(in ...)` restricted visibility syntax in production code (use `pub(crate)`, `pub(super)`, `pub(self)`, or private visibility) |
 | `INDEXING_SLICING_ALLOWLIST` | `[indexing_slicing_allowlist]` (`allowed_modules`) | `#[expect/allow(clippy::indexing_slicing)]` (including nested `cfg_attr`) outside test code and configured module prefixes |
 | `NO_FLOAT_IN_EXACT_ZONE` | `[no_float_zone]` (`crates`) | Raw `f64`/`f32` literals, casts, constants, arithmetic/comparisons, closures returning floats, indirect float-returning calls, and defining/calling/referencing float-returning functions outside exempt module prefixes (`foo` or `foo::bar`) in configured crates |
-| `MODULE_LAYERS` | `[layer_dag.crates.<name>]` | Imports, inline paths, and unclassified non-test top-level modules violating the crate's configured DAG (strict layers for `milp_simplex` and `milp`) |
+| `MODULE_LAYERS` | `[layer_dag.crates.<name>]` | Imports, inline paths, and unclassified non-test top-level modules violating the crate's configured DAG (strict layers for `milp_lp` and `milp`) |
 | `DERIVED_FLOAT_PARTIAL_EQ` | *(always on)* | `#[derive(PartialEq)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialEq` via `total_cmp`, or omit the derive) |
 | `DERIVED_FLOAT_PARTIAL_ORD` | *(always on)* | `#[derive(PartialOrd)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialOrd` via `total_cmp`, or omit the derive) |
 
@@ -224,7 +224,7 @@ Because workspace crates use exact internal version pins (`=X.Y.Z`), publish in 
 1. `milp-exact`
 2. `milp-core`
 3. `milp-format`
-4. `milp-simplex`
+4. `milp-lp`
 5. `milp`
 6. `milp-cli`
 

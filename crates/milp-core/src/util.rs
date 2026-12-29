@@ -1,23 +1,20 @@
 //! Shared lossless numeric conversions, bit iteration, and deterministic sorting.
+//!
+//! Also hosts float-valued inherent methods for [`IndexVec`] and [`DeterministicRng`]
+//! so `index` and `rng` remain strictly float-free under `NO_FLOAT_IN_EXACT_ZONE`.
 
 use std::iter::FusedIterator;
+
+use crate::index::{DimensionError, IndexVec, Key};
+use crate::rng::DeterministicRng;
 
 #[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
 compile_error!("milp-core requires a 32-bit or 64-bit pointer width");
 
 /// Losslessly widens a `u32` to `usize` on 32-bit and 64-bit targets.
 #[must_use]
-#[cfg(target_pointer_width = "64")]
 pub const fn u32_to_usize(value: u32) -> usize {
-    let [b0, b1, b2, b3] = value.to_le_bytes();
-    usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-}
-
-/// Losslessly widens a `u32` to `usize` on 32-bit and 64-bit targets.
-#[must_use]
-#[cfg(target_pointer_width = "32")]
-pub const fn u32_to_usize(value: u32) -> usize {
-    usize::from_le_bytes(value.to_le_bytes())
+    crate::index::u32_to_usize(value)
 }
 
 /// Losslessly widens a `usize` to `u64` on 32-bit and 64-bit targets.
@@ -304,4 +301,59 @@ pub fn total_eq_slice(a: &[f64], b: &[f64]) -> bool {
 #[must_use]
 pub fn canonical_zero(v: f64) -> f64 {
     if v.total_cmp(&-0.0).is_eq() { 0.0 } else { v }
+}
+
+impl<K: Key> IndexVec<K, f64> {
+    /// Returns the inner product with `other`, or `None` if lengths disagree.
+    #[must_use]
+    pub fn dot(&self, other: &IndexVec<K, f64>) -> Option<f64> {
+        let lhs = self.as_slice();
+        let rhs = other.as_slice();
+        if lhs.len() != rhs.len() {
+            return None;
+        }
+        Some(lhs.iter().zip(rhs).map(|(a, b)| a * b).sum())
+    }
+
+    /// Adds `alpha * other` to `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DimensionError`] if lengths disagree.
+    pub fn axpy(&mut self, alpha: f64, other: &IndexVec<K, f64>) -> Result<(), DimensionError> {
+        let rhs = other.as_slice();
+        let lhs = self.as_mut_slice();
+        if lhs.len() != rhs.len() {
+            return Err(DimensionError {
+                expected: lhs.len(),
+                actual: rhs.len(),
+            });
+        }
+        for (slot, delta) in lhs.iter_mut().zip(rhs) {
+            *slot += alpha * delta;
+        }
+        Ok(())
+    }
+
+    /// Returns the largest absolute entry (`0.0` when empty, `NaN` if any entry is `NaN`).
+    #[must_use]
+    pub fn norm_inf(&self) -> f64 {
+        let mut peak = crate::units::Peak::ZERO;
+        for &value in self.as_slice() {
+            peak.raise_abs(value);
+        }
+        peak.get()
+    }
+}
+
+impl DeterministicRng {
+    /// Returns a uniformly distributed finite float in `[0.0, 1.0)`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "canonical uniform [0.0, 1.0) IEEE-754 mantissa construction"
+    )]
+    pub fn next_f64(&mut self) -> f64 {
+        let top_53 = self.next_u64() >> 11;
+        f64::from_bits(0x3FF0_0000_0000_0000 | top_53) - 1.0
+    }
 }

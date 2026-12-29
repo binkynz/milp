@@ -82,18 +82,18 @@ check-boundaries:
 
     # Keep heavy/optional crates out of core and default solver graphs.
     forbid_dep milp-core "" "num-bigint|flate2|serde|clap" "forbidden dependency leak into milp-core"
-    forbid_dep milp-simplex "" "num-bigint|flate2|serde|clap" "forbidden dependency leak into milp-simplex"
+    forbid_dep milp-lp "" "num-bigint|flate2|serde|clap" "forbidden dependency leak into milp-lp"
     forbid_dep milp-format "" "clap" "clap must not leak into milp-format"
     forbid_dep milp "" "milp-format|serde|clap|tracing|num-bigint|flate2" "default milp features must exclude format/serde/clap/tracing/num-bigint/flate2"
 
     # No bench crate in normal deps of any published crate.
-    for pub_crate in milp-exact milp-core milp-format milp-simplex milp milp-cli; do
+    for pub_crate in milp-exact milp-core milp-format milp-lp milp milp-cli; do
         forbid_dep "$pub_crate" "--all-features" "milp-bench" "unpublished helper crate must not be a normal dependency of $pub_crate"
     done
 
     # Optional module graph check when cargo-modules is installed.
     if command -v cargo-modules >/dev/null 2>&1; then
-        for pub_crate in milp-exact milp-core milp-format milp-simplex milp; do
+        for pub_crate in milp-exact milp-core milp-format milp-lp milp; do
             if has_pkg "$pub_crate"; then
                 cargo modules dependencies --package "$pub_crate" --no-externs --no-sysroot --no-fns >/dev/null
             fi
@@ -107,7 +107,7 @@ check-boundaries:
 wasm:
     #!/usr/bin/env bash
     set -euo pipefail
-    for pkg in milp-exact milp-core milp-format milp-simplex milp; do
+    for pkg in milp-exact milp-core milp-format milp-lp milp; do
         if [ -f "crates/${pkg}/Cargo.toml" ]; then
             {{wasm_check_cmd}} -p "$pkg" --no-default-features
         else
@@ -120,7 +120,7 @@ wasm-simd:
     #!/usr/bin/env bash
     set -euo pipefail
     RUSTFLAGS="-C target-feature=+simd128" {{wasm_check_cmd}} -p milp-core --no-default-features --features simd
-    RUSTFLAGS="-C target-feature=+simd128" {{wasm_check_cmd}} -p milp-simplex --no-default-features --features simd
+    RUSTFLAGS="-C target-feature=+simd128" {{wasm_check_cmd}} -p milp-lp --no-default-features --features simd
 
 # Check or build the examples/wasm crate targeting wasm32-unknown-unknown.
 wasm-demo:

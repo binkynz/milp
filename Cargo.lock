@@ -412,11 +412,6 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "milp"
 version = "0.1.0-dev"
-dependencies = [
- "milp-core",
- "milp-exact",
- "thiserror",
-]
 
 [[package]]
 name = "milp-bench"
@@ -428,7 +423,7 @@ dependencies = [
  "milp-core",
  "milp-exact",
  "milp-format",
- "milp-simplex",
+ "milp-lp",
  "num-bigint",
  "sha2",
 ]
@@ -475,7 +470,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "milp-simplex"
+name = "milp-lp"
 version = "0.1.0-dev"
 dependencies = [
  "milp-core",
@@ -949,9 +944,9 @@ dependencies = [
 
 [[package]]
 name = "tiny_http"
-version = "0.12.0"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82"
+checksum = "22826deb6e42ee87fd85d2a0a786edcfe5038beadc483f9ad4b5c51dba37e215"
 dependencies = [
  "ascii",
  "chunked_transfer",

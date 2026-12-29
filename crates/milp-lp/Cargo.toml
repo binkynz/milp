@@ -1,0 +1,33 @@
+[package]
+name = "milp-lp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "Standalone exact-certified i64 primal and dual simplex LP engine with deterministic work budgets"
+keywords = ["simplex", "linear-programming", "exact", "lp", "optimization"]
+categories = ["mathematics", "algorithms", "science"]
+
+[features]
+default = ["threads", "simd"]
+threads = ["milp-core/threads"]
+bigint = ["milp-exact/bigint", "milp-core/bigint"]
+simd = ["milp-core/simd"]
+tracing = ["dep:tracing"]
+
+[dependencies]
+milp-exact = { workspace = true }
+milp-core = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

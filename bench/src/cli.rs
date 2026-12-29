@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use milp_core::clock::{Deadline, RunLimits, Work, WorkMark};
 use milp_core::exec::WorkerCount;
-use milp_simplex::{EngineKind, Policy, PresolveMode, PricingMode, ScalingMode, SolveStrategy};
+use milp_lp::{Method, Policy, PresolveMode, PricingMode, ScalingMode};
 
 use crate::cache::Cache;
 use crate::catalog;
@@ -82,16 +82,6 @@ pub enum StrategyArg {
     Auto,
 }
 
-impl From<StrategyArg> for SolveStrategy {
-    fn from(value: StrategyArg) -> Self {
-        match value {
-            StrategyArg::Simplex => Self::Simplex,
-            StrategyArg::Barrier => Self::Barrier,
-            StrategyArg::Auto => Self::Auto,
-        }
-    }
-}
-
 /// Simplex engine variant argument.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum EngineArg {
@@ -104,13 +94,14 @@ pub enum EngineArg {
     Dual,
 }
 
-impl From<EngineArg> for EngineKind {
-    fn from(value: EngineArg) -> Self {
-        match value {
-            EngineArg::Auto => Self::Auto,
-            EngineArg::Primal => Self::Primal,
-            EngineArg::Dual => Self::Dual,
-        }
+fn resolve_method(strategy: StrategyArg, engine: EngineArg) -> Method {
+    match engine {
+        EngineArg::Primal => Method::Primal,
+        EngineArg::Dual => Method::Dual,
+        EngineArg::Auto => match strategy {
+            StrategyArg::Barrier => Method::Barrier,
+            StrategyArg::Auto | StrategyArg::Simplex => Method::Auto,
+        },
     }
 }
 
@@ -196,21 +187,21 @@ impl CompareMode {
             Self::Barrier => (
                 Arm {
                     name: "simplex",
-                    policy: base.with_strategy(SolveStrategy::Simplex),
+                    policy: base.with_method(Method::Auto),
                 },
                 Arm {
                     name: "barrier",
-                    policy: base.with_strategy(SolveStrategy::Barrier),
+                    policy: base.with_method(Method::Barrier),
                 },
             ),
             Self::PrimalDual => (
                 Arm {
                     name: "primal",
-                    policy: base.with_engine(EngineKind::Primal),
+                    policy: base.with_method(Method::Primal),
                 },
                 Arm {
                     name: "dual",
-                    policy: base.with_engine(EngineKind::Dual),
+                    policy: base.with_method(Method::Dual),
                 },
             ),
             Self::Presolve => (
@@ -292,11 +283,12 @@ impl SolverArgs {
     /// Panics if `threads` is outside `WorkerCount::MIN..=MAX`.
     #[must_use]
     pub fn to_spec(&self) -> SolveSpec {
-        let threads =
-            WorkerCount::new(self.threads).unwrap_or_else(|err| panic!("invalid --threads: {err}"));
+        let threads = match WorkerCount::new(self.threads) {
+            Ok(count) => count,
+            Err(err) => panic!("invalid --threads: {err}"),
+        };
         let policy = Policy::new()
-            .with_strategy(self.strategy.into())
-            .with_engine(self.engine.into())
+            .with_method(resolve_method(self.strategy, self.engine))
             .with_presolve(self.presolve.into())
             .with_scaling(self.scaling.into())
             .with_pricing(self.pricing.into());

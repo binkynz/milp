@@ -5,6 +5,7 @@
 //! (`Index` / `IndexMut`) are intentionally absent so out-of-range keys can never panic.
 
 mod bitset;
+mod packed_opt;
 mod range;
 
 use std::collections::VecDeque;
@@ -13,10 +14,26 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 
 pub use self::bitset::BitSet;
+pub use self::packed_opt::PackedOpt;
 pub use self::range::KeyRange;
 #[doc(inline)]
 pub use crate::define_index_id;
 use crate::invariant::{self, Origin};
+
+/// Losslessly widens a `u32` to `usize` on 32-bit and 64-bit targets.
+#[must_use]
+#[cfg(target_pointer_width = "64")]
+pub(crate) const fn u32_to_usize(value: u32) -> usize {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+/// Losslessly widens a `u32` to `usize` on 32-bit and 64-bit targets.
+#[must_use]
+#[cfg(target_pointer_width = "32")]
+pub(crate) const fn u32_to_usize(value: u32) -> usize {
+    usize::from_le_bytes(value.to_le_bytes())
+}
 
 /// Closed set of dense tables and index spaces bounded by `u32::MAX`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -343,17 +360,7 @@ impl<K: Key, V> IndexVec<K, V> {
     ) -> Result<IndexVec<K, V>, CapacityError> {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        let max_len = {
-            #[cfg(target_pointer_width = "64")]
-            {
-                let [b0, b1, b2, b3] = u32::MAX.to_le_bytes();
-                usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-            }
-            #[cfg(target_pointer_width = "32")]
-            {
-                usize::from_le_bytes(u32::MAX.to_le_bytes())
-            }
-        };
+        let max_len = u32_to_usize(u32::MAX);
         let mut values = Vec::with_capacity(lower.min(max_len));
         for value in iter {
             checked_next_slot(TableKind::IndexTable, values.len())?;
@@ -510,51 +517,6 @@ impl<K: Key, V> IndexVec<K, V> {
             values: self.values.iter().map(f).collect(),
             marker: PhantomData,
         }
-    }
-}
-
-impl<K: Key> IndexVec<K, f64> {
-    /// Returns the inner product with `other`, or `None` if lengths disagree.
-    #[must_use]
-    pub fn dot(&self, other: &IndexVec<K, f64>) -> Option<f64> {
-        if self.values.len() != other.values.len() {
-            return None;
-        }
-        Some(
-            self.values
-                .iter()
-                .zip(&other.values)
-                .map(|(a, b)| a * b)
-                .sum(),
-        )
-    }
-
-    /// Adds `alpha * other` to `self`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DimensionError`] if lengths disagree.
-    pub fn axpy(&mut self, alpha: f64, other: &IndexVec<K, f64>) -> Result<(), DimensionError> {
-        if self.values.len() != other.values.len() {
-            return Err(DimensionError {
-                expected: self.values.len(),
-                actual: other.values.len(),
-            });
-        }
-        for (slot, delta) in self.values.iter_mut().zip(&other.values) {
-            *slot += alpha * delta;
-        }
-        Ok(())
-    }
-
-    /// Returns the largest absolute entry (`0.0` when empty, `NaN` if any entry is `NaN`).
-    #[must_use]
-    pub fn norm_inf(&self) -> f64 {
-        let mut peak = crate::units::Peak::ZERO;
-        for &value in &self.values {
-            peak.raise_abs(value);
-        }
-        peak.get()
     }
 }
 

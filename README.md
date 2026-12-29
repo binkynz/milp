@@ -17,7 +17,7 @@ A pure safe Rust, deterministic, exact LP and MILP solver.
 | `milp-exact` | Yes | Implemented | Exact fixed-width & optional `bigint` rational arithmetic, `Dyadic`, `Decimal`, and exact sparse linear solver |
 | `milp-core` | Yes | Implemented | Canonical model IR, typed indices, `Work`/`BudgetCap`, exact scaling, proof IR & verifier |
 | `milp-format` | Yes | Implemented | Exact MPS, `.sol`, and VIPR 1.0 streaming codecs (`fs`, `mps`, `vipr` features) |
-| `milp-simplex` | Yes | Implemented | Exact-certified LP solver (presolve, dual, primal, sifting, barrier, crossover) |
+| `milp-lp` | Yes | Implemented | Exact-certified LP solver (presolve, dual, primal, sifting, barrier, crossover) |
 | `milp` | Yes | Skeleton | Planned MILP engine (presolve, cuts, symmetry, heuristics, search, API) |
 | `milp-cli` | Yes | Skeleton | Planned command-line interface with automatic multi-core execution |
 | `milp-bench` | No | Implemented | Deterministic benchmark, verification, and regression harness CLI |

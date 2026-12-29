@@ -569,3 +569,44 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn rational_rhs_clearing_solves_single_and_pair_exactly() {
+    let rows = sparse(&[&[2, 1], &[0, 3]]);
+    let rat_rows: Rows<Rational> = rows
+        .iter()
+        .map(|row| row.iter().map(|&(c, v)| (c, v.into())).collect())
+        .collect();
+    let primal_rhs = [ratio(5, 6), ratio(2, 5)];
+    let dual_rhs = [ratio(1, 3), ratio(-7, 4)];
+
+    let (sys, denom) = SquareSystem::<i64>::from_rational_rhs(2, &rows, &primal_rhs).unwrap();
+    assert_eq!(denom, BigInt::from(30));
+    let scaled = sys.solve_scaled(Options::new()).unwrap();
+    let unscaled = scaled.solution.to_rationals_div(&denom).unwrap();
+    assert_solves(&rat_rows, &primal_rhs, &unscaled);
+    assert_eq!(
+        scaled.solution.to_rationals_div(&BigInt::ZERO),
+        Err(crate::rational::Error::ZeroDenominator)
+    );
+
+    let single =
+        SquareSystem::<i64>::solve_with_rational_rhs(2, &rows, &primal_rhs, Options::new())
+            .unwrap();
+    assert_eq!(single.solution, unscaled);
+
+    let pair = SquareSystem::<i64>::solve_pair_with_rational_rhs(
+        2,
+        &rows,
+        &primal_rhs,
+        &dual_rhs,
+        Options::new(),
+    )
+    .unwrap();
+    assert_solves(&rat_rows, &primal_rhs, &pair.solution.primal);
+    let rat_t: Rows<Rational> = transpose(&rows)
+        .iter()
+        .map(|row| row.iter().map(|&(c, v)| (c, v.into())).collect())
+        .collect();
+    assert_solves(&rat_t, &dual_rhs, &pair.solution.dual);
+}

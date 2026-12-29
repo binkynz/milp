@@ -12,7 +12,9 @@ mod coeff;
 use std::cmp::Ordering;
 use std::fmt;
 
-pub use self::coeff::{Coeff, MinIntError};
+pub use self::coeff::{Coeff, MinIntError, NonZeroCoeff};
+#[doc(inline)]
+pub use crate::units::Sign;
 
 /// Errors returned when constructing or tightening an [`Interval`].
 #[non_exhaustive]
@@ -190,6 +192,12 @@ impl<T> Interval<T> {
         }
     }
 
+    /// Ergonomic alias for [`Interval::unbounded`].
+    #[must_use]
+    pub const fn free() -> Interval<T> {
+        Self::unbounded()
+    }
+
     /// Creates a lower-bounded interval `[lower, +∞)`.
     #[must_use]
     pub const fn at_least(lower: T) -> Interval<T> {
@@ -279,6 +287,18 @@ impl<T> Interval<T> {
         Ok(Interval { lower, upper })
     }
 
+    /// Constructs a validated closed finite interval `[lower, upper]`, rejecting `lower > upper`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvertedBounds`] if `lower > upper`.
+    pub fn between(lower: T, upper: T) -> Result<Interval<T>, Error>
+    where
+        T: Ord,
+    {
+        Self::new(Endpoint::Finite(lower), Endpoint::Finite(upper))
+    }
+
     /// Constructs a singleton fixed interval `[value, value]`.
     #[must_use]
     pub fn point(value: T) -> Interval<T>
@@ -289,6 +309,15 @@ impl<T> Interval<T> {
             lower: Endpoint::Finite(value.clone()),
             upper: Endpoint::Finite(value),
         }
+    }
+
+    /// Ergonomic alias for [`Interval::point`].
+    #[must_use]
+    pub fn fixed(value: T) -> Interval<T>
+    where
+        T: Clone,
+    {
+        Self::point(value)
     }
 
     /// Returns the interval tightened on `side` by `bound`.

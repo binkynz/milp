@@ -14,6 +14,7 @@ pub(crate) mod strict;
 
 use std::borrow::Cow;
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::str::FromStr;
 
 use num_bigint::BigInt;
@@ -307,6 +308,63 @@ impl Rational {
         } else {
             (self + half).floor()
         }
+    }
+
+    /// Finds the smallest-denominator continued-fraction convergent `p / q` of `target` with
+    /// `1 <= q <= max_denom` satisfying `|p / q - target| <= abs_tol` within at most `max_steps`
+    /// Euclidean steps.
+    ///
+    /// Uses only exact arbitrary-precision integer arithmetic; returns `None` when `abs_tol` is
+    /// negative or no convergent within `max_denom` and `max_steps` meets the bound.
+    #[must_use]
+    pub fn from_convergent_exact(
+        target: &Self,
+        max_denom: NonZeroU64,
+        abs_tol: &Self,
+        max_steps: NonZeroU32,
+    ) -> Option<Self> {
+        if abs_tol.is_negative() {
+            return None;
+        }
+        if target.is_zero() {
+            return Some(Self::ZERO);
+        }
+        let negative = target.is_negative();
+        let abs_target = target.abs();
+        if abs_target <= *abs_tol {
+            return Some(Self::ZERO);
+        }
+
+        let max_d = BigInt::from(max_denom.get());
+        let mut rem_num = abs_target.numerator().into_owned();
+        let mut rem_den = abs_target.denominator().into_owned();
+        let mut p_prev = BigInt::ZERO;
+        let mut p_curr = BigInt::from(1);
+        let mut q_prev = BigInt::from(1);
+        let mut q_curr = BigInt::ZERO;
+
+        for _ in 0..max_steps.get() {
+            if rem_den == BigInt::ZERO {
+                break;
+            }
+            let (quot, rem) = num_integer::Integer::div_rem(&rem_num, &rem_den);
+            let p_next = &quot * &p_curr + &p_prev;
+            let q_next = &quot * &q_curr + &q_prev;
+            if q_next > max_d {
+                break;
+            }
+            p_prev = std::mem::replace(&mut p_curr, p_next);
+            q_prev = std::mem::replace(&mut q_curr, q_next);
+            // Continued-fraction convergents satisfy p_k*q_{k-1} - p_{k-1}*q_k = (-1)^(k-1),
+            // so gcd(p_curr, q_curr) == 1 and q_curr >= 1.
+            let candidate = Self::from_reduced(p_curr.clone(), q_curr.clone());
+            if (&candidate - &abs_target).abs() <= *abs_tol {
+                return Some(if negative { -candidate } else { candidate });
+            }
+            rem_num = rem_den;
+            rem_den = rem;
+        }
+        None
     }
 }
 

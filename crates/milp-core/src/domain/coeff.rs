@@ -6,7 +6,7 @@
 use std::fmt;
 use std::ops::Neg;
 
-use super::{Endpoint, Interval};
+use super::{Endpoint, Interval, Sign};
 
 /// Error returned when an `i64` model coefficient or finite bound endpoint equals `i64::MIN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -156,6 +156,76 @@ impl From<Coeff> for i64 {
 }
 
 impl fmt::Display for Coeff {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+/// Validated non-zero, non-`i64::MIN` exact integer coefficient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct NonZeroCoeff(Coeff);
+
+impl NonZeroCoeff {
+    /// Wraps `coeff` when it is non-zero.
+    #[must_use]
+    pub const fn new(coeff: Coeff) -> Option<Self> {
+        if coeff.is_zero() {
+            None
+        } else {
+            Some(Self(coeff))
+        }
+    }
+
+    /// Wraps `value` when `value != 0` and `value != i64::MIN`.
+    #[must_use]
+    pub const fn from_i64(value: i64) -> Option<Self> {
+        match Coeff::from_non_min(value) {
+            Some(coeff) => Self::new(coeff),
+            None => None,
+        }
+    }
+
+    /// Returns the underlying non-zero `i64` value (never `0` or `i64::MIN`).
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0.get()
+    }
+
+    /// Returns the underlying [`Coeff`].
+    #[must_use]
+    pub const fn coeff(self) -> Coeff {
+        self.0
+    }
+
+    /// Returns the sign of this non-zero coefficient.
+    #[must_use]
+    pub const fn sign(self) -> Sign {
+        Sign::from_bool(self.0.get() > 0)
+    }
+}
+
+impl Neg for NonZeroCoeff {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        Self(-self.0)
+    }
+}
+
+impl From<NonZeroCoeff> for Coeff {
+    fn from(value: NonZeroCoeff) -> Self {
+        value.0
+    }
+}
+
+impl From<NonZeroCoeff> for i64 {
+    fn from(value: NonZeroCoeff) -> Self {
+        value.get()
+    }
+}
+
+impl fmt::Display for NonZeroCoeff {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, formatter)
     }

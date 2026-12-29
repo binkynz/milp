@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use milp_core::clock::{RunLimits, Tallies};
 use milp_core::exec::{Execution, WorkerCount};
-use milp_simplex::{LpOutcome, Policy};
+use milp_lp::{LpOutcome, Policy};
 
 /// Validated deterministic LP solver specification.
 #[derive(Clone, Copy, Debug)]

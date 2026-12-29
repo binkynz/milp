@@ -14,7 +14,7 @@ use milp_core::raw::{RawObjective, RawProblem};
 use milp_core::scale::{Error as ScaleError, ScaledProblem, scale_problem};
 use milp_exact::Rational;
 use milp_format::mps::{ReadOptions, read_path, read_str};
-use milp_simplex::{Model, solve};
+use milp_lp::{Model, solve};
 
 pub use self::exec::{Arm, Executor, SolveSample, SolveSpec};
 use crate::ledger::{CheckLevel, Row, RowIdentity, RowOutcome, RowStats, Shape, Status, Verdict};
@@ -412,8 +412,8 @@ impl Instance {
     ///
     /// # Errors
     ///
-    /// Returns [`milp_simplex::Error`] on solver failure.
-    pub fn try_solve(&self, spec: &SolveSpec) -> Result<SolveSample, milp_simplex::Error> {
+    /// Returns [`milp_lp::Error`] on solver failure.
+    pub fn try_solve(&self, spec: &SolveSpec) -> Result<SolveSample, milp_lp::Error> {
         let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
         let mut control = RunControl::new(&mut clock, spec.limits());
         let exec = spec.execution();
@@ -496,7 +496,7 @@ impl Instance {
         }
     }
 
-    /// Runs `runs` repeated solves and asserts bit-identical [`milp_simplex::LpOutcome`] and
+    /// Runs `runs` repeated solves and asserts bit-identical [`milp_lp::LpOutcome`] and
     /// [`Tallies`].
     ///
     /// # Panics

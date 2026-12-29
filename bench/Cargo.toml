@@ -20,7 +20,7 @@ path = "src/main.rs"
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-core = { workspace = true, features = ["threads"] }
 milp-format = { workspace = true, features = ["fs", "mps"] }
-milp-simplex = { workspace = true, features = ["threads", "bigint"] }
+milp-lp = { workspace = true, features = ["threads", "bigint"] }
 milp = { workspace = true, features = ["threads"] }
 clap = { workspace = true }
 flate2 = { workspace = true }

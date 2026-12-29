@@ -18,7 +18,7 @@ libraries = [{ path = "tools/dylint" }]
 milp-exact = { version = "=0.1.0-dev", path = "crates/milp-exact", default-features = false }
 milp-core = { version = "=0.1.0-dev", path = "crates/milp-core", default-features = false }
 milp-format = { version = "=0.1.0-dev", path = "crates/milp-format", default-features = false }
-milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex", default-features = false }
+milp-lp = { version = "=0.1.0-dev", path = "crates/milp-lp", default-features = false }
 milp = { version = "=0.1.0-dev", path = "crates/milp", default-features = false }
 
 # External dependencies

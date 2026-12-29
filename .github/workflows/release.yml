@@ -50,7 +50,7 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
-          crates=(milp-exact milp-core milp-format milp-simplex milp milp-cli)
+          crates=(milp-exact milp-core milp-format milp-lp milp milp-cli)
           for crate in "${crates[@]}"; do
             if [ ! -f "crates/${crate}/Cargo.toml" ]; then
               echo "crates/${crate} not present yet; skipping."

@@ -1,10 +1,10 @@
 [no_float_zone]
 # Maps crate name -> exempt top-level submodules allowed to use raw floats.
-crates = { milp_exact = ["dyadic", "wide"] }
+crates = { milp_exact = ["dyadic", "wide"], milp_core = ["units", "util", "kernel", "clock", "pacing"] }
 
 [must_propagate]
 # Full `crate::path::Type` paths for error types that must not be swallowed.
-error_types = ["milp_core::invariant::Error"]
+error_types = ["milp_core::invariant::Error", "milp_core::exec::Error"]
 check_try_conversions = true
 
 [test_isolation]
@@ -23,8 +23,8 @@ nan_allowed_modules = [
 # Kernel modules allowed to suppress `clippy::indexing_slicing` after explicit bounds checks.
 allowed_modules = [
     "milp_core::kernel",
-    "milp_simplex::barrier::cholesky",
-    "milp_simplex::barrier::supernode",
+    "milp_lp::barrier::cholesky",
+    "milp_lp::barrier::supernode",
 ]
 
 # Layer DAG tables: `prefix` separates `root_layers` (`crate::<mod>`) from
@@ -94,7 +94,7 @@ layers = [
     { rank = 4, module = "search" },
 ]
 
-[layer_dag.crates.milp_simplex]
+[layer_dag.crates.milp_lp]
 allow_same_rank = false
 layers = [
     { rank = 0, module = "error" },

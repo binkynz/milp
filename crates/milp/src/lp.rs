@@ -3,11 +3,11 @@
 //! # Layer & Allowed Imports
 //!
 //! - **Layer**: 1.
-//! - **Allowed imports**: `milp-exact`, `milp-core`, `milp-simplex`, `policy`.
+//! - **Allowed imports**: `milp-exact`, `milp-core`, `milp-lp`, `policy`.
 //!
 //! # Role
 //!
-//! Adapts the standalone `milp-simplex` engine to branch-and-cut node semantics:
+//! Adapts the standalone `milp-lp` engine to branch-and-cut node semantics:
 //! row/column addition and deletion for cuts and branching bounds, warm-start basis
 //! preservation across tree dives, exact basis certification, and work-capped
 //! probe solves for strong branching and diving heuristics.
