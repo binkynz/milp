@@ -9,8 +9,12 @@ publish = false
 description = "Internal benchmark and regression harness for the milp workspace"
 
 [dependencies]
+milp-core = { workspace = true, features = ["threads"] }
+milp-format = { workspace = true, features = ["fs", "mps", "vipr"] }
+milp-simplex = { workspace = true, features = ["threads", "bigint"] }
 milp = { workspace = true, features = ["threads", "fs", "mps", "vipr"] }
 clap = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true
