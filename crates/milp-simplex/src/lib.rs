@@ -3,6 +3,8 @@
 //! - [`types`]: errors, typed slot indices, flat validated [`Policy`], and lean [`RunControl`].
 //! - [`lp`]: immutable exact [`Model`], dyadic [`Scaling`], materialized [`ScaledLp`],
 //!   reversible [`BoundOverlay`], incremental [`CutRows`], and unified [`WorkingView`].
+//! - [`basis`]: [`Partition`] bijection, deterministic crash basis, sparse Markowitz LU with
+//!   dense trailing fallback, Forrest-Tomlin row-eta updates, and hyper-sparse `FTRAN`/`BTRAN`.
 //! - [`cert`]: generic exact verification over [`milp_exact::ExactScalar`], continued-fraction
 //!   rational reconstruction, exact basis linear solves, and self-checking certificates.
 
@@ -10,10 +12,12 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod basis;
 pub mod cert;
 pub mod lp;
 pub mod types;
 
+pub use self::basis::{Basis, BasisSnapshot, Partition, Status};
 pub use self::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate,
 };

@@ -1,0 +1,316 @@
+//! Compact flat row-major dense trailing LU factorization with partial pivoting.
+//!
+//! Switches away from sparse Markowitz elimination once the remaining active submatrix becomes
+//! dense enough for contiguous row-major loops to outperform sparse adjacency maintenance.
+
+use milp_core::index::{CapacityError, IndexVec, TableKind};
+use milp_core::util::{u32_to_usize, u64_to_f64, usize_to_u64};
+
+use super::lu::SingularInfo;
+use super::lu_active::Active;
+use super::lu_build::RawLines;
+use super::peer::ABSENT;
+use crate::types::{Error, LpRow, Position, Stage};
+
+const DENSE_TINY_FLOOR: usize = 8;
+const DENSE_MIN_DIM: usize = 16;
+const DENSE_SMALL_MAX_DIM: usize = 64;
+const DENSE_MAX_DIM: usize = 512;
+const DENSE_HIGH_THRESHOLD: f64 = 0.4;
+const DENSE_SMALL_THRESHOLD: f64 = 0.25;
+
+/// Output factor destinations written by [`DenseTrailingLu::factorize_and_emit`].
+pub(super) struct DenseSink<'a> {
+    pub(super) raw_lower: &'a mut RawLines<LpRow>,
+    pub(super) raw_upper: &'a mut RawLines<Position>,
+    pub(super) record_pivot: &'a mut dyn FnMut(Position, LpRow, Position, f64) -> Result<(), Error>,
+}
+
+/// Numerical tolerances and growth bounds applied during dense trailing elimination.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DenseLimits {
+    pub(super) pivot_tol: f64,
+    pub(super) zero_tol: f64,
+    pub(super) max_initial: f64,
+    pub(super) growth_limit: f64,
+}
+
+/// Reusable contiguous row-major LU workspace for dense trailing submatrices.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DenseTrailingLu {
+    data: Vec<f64>,
+    row_ids: Vec<LpRow>,
+    col_ids: Vec<Position>,
+    emit_lower: Vec<(LpRow, f64)>,
+    emit_upper: Vec<(Position, f64)>,
+}
+
+impl DenseTrailingLu {
+    /// Returns `true` when the active submatrix should switch to dense row-major LU.
+    #[must_use]
+    pub(super) fn should_switch(active_dim: usize, active_nnz: usize) -> bool {
+        if !(DENSE_TINY_FLOOR..=DENSE_MAX_DIM).contains(&active_dim) {
+            return false;
+        }
+        let side = usize_to_u64(active_dim);
+        let density = u64_to_f64(usize_to_u64(active_nnz)) / u64_to_f64(side.saturating_mul(side));
+        (active_dim >= DENSE_MIN_DIM && density.total_cmp(&DENSE_HIGH_THRESHOLD).is_ge())
+            || (active_dim <= DENSE_SMALL_MAX_DIM
+                && density.total_cmp(&DENSE_SMALL_THRESHOLD).is_ge())
+    }
+
+    /// Extracts the live submatrix from `active` into contiguous row-major storage.
+    pub(super) fn load_from_active(
+        &mut self,
+        active: &Active,
+        col_map: &mut IndexVec<Position, u32>,
+    ) -> Result<(), Error> {
+        self.row_ids.clear();
+        self.col_ids.clear();
+        for (row, &done) in active.row_done.iter() {
+            if !done {
+                self.row_ids.push(row);
+            }
+        }
+        for (col, &done) in active.col_done.iter() {
+            if !done {
+                self.col_ids.push(col);
+            }
+        }
+        let side = self.row_ids.len();
+        if side != self.col_ids.len() {
+            return Err(Error::DimensionMismatch);
+        }
+        let total = side
+            .checked_mul(side)
+            .ok_or_else(|| CapacityError::u32_overflow(TableKind::Nonzeros, usize::MAX))?;
+        self.data.clear();
+        self.data.resize(total, 0.0);
+
+        col_map.clear();
+        col_map.try_fill(active.col_done.len(), ABSENT)?;
+        for (c_idx, &col) in self.col_ids.iter().enumerate() {
+            let raw = u32::try_from(c_idx)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Columns, c_idx))?;
+            *col_map.get_mut(col).ok_or(Error::DimensionMismatch)? = raw;
+        }
+        for (&row, dst_row) in self.row_ids.iter().zip(self.data.chunks_exact_mut(side)) {
+            let (cols, vals) = active
+                .matrix
+                .row_entries(row)
+                .ok_or(Error::DimensionMismatch)?;
+            for (&col, &val) in cols.iter().zip(vals) {
+                let c_raw = col_map.get(col).copied().ok_or(Error::DimensionMismatch)?;
+                if c_raw == ABSENT {
+                    return Err(Error::DimensionMismatch);
+                }
+                *dst_row
+                    .get_mut(u32_to_usize(c_raw))
+                    .ok_or(Error::DimensionMismatch)? = val;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs in-place partial-pivoting LU and appends the resulting factors to `sink`.
+    ///
+    /// Returns `Ok(Some(info))` when a trailing block is rank-deficient.
+    pub(super) fn factorize_and_emit(
+        &mut self,
+        base_step: usize,
+        limits: DenseLimits,
+        max_seen: &mut f64,
+        sink: DenseSink<'_>,
+    ) -> Result<Option<SingularInfo>, Error> {
+        let side = self.row_ids.len();
+        for p in 0..side {
+            let best_r = self.select_pivot_row(p, side)?;
+            if best_r != p {
+                self.swap_rows(p, best_r, side)?;
+            }
+            let piv_val = self
+                .data
+                .get(p.saturating_mul(side).saturating_add(p))
+                .copied()
+                .ok_or(Error::DimensionMismatch)?;
+            if !piv_val.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: Stage::Factorization,
+                });
+            }
+            if piv_val.abs().total_cmp(&limits.pivot_tol).is_lt() {
+                return Ok(Some(SingularInfo {
+                    rank: base_step.saturating_add(p),
+                    missing_rows: self
+                        .row_ids
+                        .get(p..)
+                        .ok_or(Error::DimensionMismatch)?
+                        .to_vec(),
+                    singular_cols: self
+                        .col_ids
+                        .get(p..)
+                        .ok_or(Error::DimensionMismatch)?
+                        .to_vec(),
+                }));
+            }
+            let inv_piv = 1.0 / piv_val;
+            if !inv_piv.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: Stage::Factorization,
+                });
+            }
+            self.eliminate_panel(p, side, inv_piv, limits, max_seen)?;
+        }
+
+        self.emit_factors(base_step, limits.zero_tol, sink)?;
+        Ok(None)
+    }
+
+    fn select_pivot_row(&self, col: usize, side: usize) -> Result<usize, Error> {
+        let mut best_r = col;
+        let mut best_mag = -1.0_f64;
+        let mut best_id = *self.row_ids.get(col).ok_or(Error::DimensionMismatch)?;
+        for (r, row_slice) in self.data.chunks_exact(side).enumerate().skip(col) {
+            let mag = row_slice
+                .get(col)
+                .copied()
+                .ok_or(Error::DimensionMismatch)?
+                .abs();
+            let row_id = *self.row_ids.get(r).ok_or(Error::DimensionMismatch)?;
+            if mag
+                .total_cmp(&best_mag)
+                .then_with(|| best_id.cmp(&row_id))
+                .is_gt()
+            {
+                best_r = r;
+                best_mag = mag;
+                best_id = row_id;
+            }
+        }
+        Ok(best_r)
+    }
+
+    fn swap_rows(&mut self, row_a: usize, row_b: usize, side: usize) -> Result<(), Error> {
+        self.row_ids.swap(row_a, row_b);
+        let split = row_b.checked_mul(side).ok_or(Error::DimensionMismatch)?;
+        let (left, right) = self.data.split_at_mut(split);
+        let slice_a = left
+            .chunks_exact_mut(side)
+            .nth(row_a)
+            .ok_or(Error::DimensionMismatch)?;
+        let slice_b = right.get_mut(..side).ok_or(Error::DimensionMismatch)?;
+        slice_a.swap_with_slice(slice_b);
+        Ok(())
+    }
+
+    fn eliminate_panel(
+        &mut self,
+        p: usize,
+        side: usize,
+        inv_piv: f64,
+        limits: DenseLimits,
+        max_seen: &mut f64,
+    ) -> Result<(), Error> {
+        let next_row = p.saturating_add(1);
+        let split = next_row.checked_mul(side).ok_or(Error::DimensionMismatch)?;
+        let (upper_part, lower_part) = self.data.split_at_mut(split);
+        let piv_tail = upper_part
+            .get(p.saturating_mul(side).saturating_add(next_row)..)
+            .ok_or(Error::DimensionMismatch)?;
+
+        for row_slice in lower_part.chunks_exact_mut(side) {
+            let mult_slot = row_slice.get_mut(p).ok_or(Error::DimensionMismatch)?;
+            let mult = *mult_slot * inv_piv;
+            if !mult.is_finite() {
+                return Err(Error::NumericalFailure {
+                    stage: Stage::Factorization,
+                });
+            }
+            if mult.abs().total_cmp(&limits.zero_tol).is_le() {
+                *mult_slot = 0.0;
+                continue;
+            }
+            *mult_slot = mult;
+            let target = row_slice
+                .get_mut(next_row..)
+                .ok_or(Error::DimensionMismatch)?;
+            for (dst, &u_val) in target.iter_mut().zip(piv_tail) {
+                let next = *dst - mult * u_val;
+                if !next.is_finite() {
+                    return Err(Error::NumericalFailure {
+                        stage: Stage::Factorization,
+                    });
+                }
+                let mag = next.abs();
+                if limits.max_initial.total_cmp(&0.0).is_gt()
+                    && mag.total_cmp(&limits.max_initial).is_gt()
+                    && (mag / limits.max_initial)
+                        .total_cmp(&limits.growth_limit)
+                        .is_gt()
+                {
+                    return Err(Error::NumericalFailure {
+                        stage: Stage::Factorization,
+                    });
+                }
+                if mag.total_cmp(max_seen).is_gt() {
+                    *max_seen = mag;
+                }
+                *dst = next;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_factors(
+        &mut self,
+        base_step: usize,
+        zero_tol: f64,
+        sink: DenseSink<'_>,
+    ) -> Result<(), Error> {
+        let DenseSink {
+            raw_lower,
+            raw_upper,
+            record_pivot,
+        } = sink;
+        let side = self.row_ids.len();
+        for p in 0..side {
+            let next_idx = p.saturating_add(1);
+            let step_raw = u32::try_from(base_step.saturating_add(p)).map_err(|_| {
+                CapacityError::u32_overflow(TableKind::Columns, base_step.saturating_add(p))
+            })?;
+            let piv_row = *self.row_ids.get(p).ok_or(Error::DimensionMismatch)?;
+            let piv_col = *self.col_ids.get(p).ok_or(Error::DimensionMismatch)?;
+            let row_start = p.saturating_mul(side);
+            let row_slice = self
+                .data
+                .get(row_start..row_start.saturating_add(side))
+                .ok_or(Error::DimensionMismatch)?;
+            let piv_val = *row_slice.get(p).ok_or(Error::DimensionMismatch)?;
+            record_pivot(Position::new(step_raw), piv_row, piv_col, piv_val)?;
+
+            self.emit_lower.clear();
+            for (r, sub_row) in self.data.chunks_exact(side).enumerate().skip(next_idx) {
+                let mult = *sub_row.get(p).ok_or(Error::DimensionMismatch)?;
+                if mult.abs().total_cmp(&zero_tol).is_gt() {
+                    let row_id = *self.row_ids.get(r).ok_or(Error::DimensionMismatch)?;
+                    self.emit_lower.push((row_id, mult));
+                }
+            }
+            raw_lower.push_line(&self.emit_lower)?;
+
+            self.emit_upper.clear();
+            let tail = row_slice.get(next_idx..).ok_or(Error::DimensionMismatch)?;
+            for (c_off, &val) in tail.iter().enumerate() {
+                if val.abs().total_cmp(&zero_tol).is_gt() {
+                    let col_id = *self
+                        .col_ids
+                        .get(next_idx.saturating_add(c_off))
+                        .ok_or(Error::DimensionMismatch)?;
+                    self.emit_upper.push((col_id, val));
+                }
+            }
+            raw_upper.push_line(&self.emit_upper)?;
+        }
+        Ok(())
+    }
+}

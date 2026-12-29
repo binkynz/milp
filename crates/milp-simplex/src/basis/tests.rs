@@ -1,0 +1,1355 @@
+//! Unit and property tests for `basis`: partition bijection, peer matrix invariants, crash
+//! basis, sparse and dense-trailing LU residuals, Forrest-Tomlin updates, hyper-sparse solves,
+//! tableau row extraction, singular-slot repair, and 5-tier Markowitz escalation.
+
+use milp_core::clock::{Deadline, DetClock, FamilyWeights};
+use milp_core::coord::WorkerId;
+use milp_core::domain::{Endpoint, Interval};
+use milp_core::index::IndexVec;
+use milp_core::sparse::Scattered;
+use milp_core::util::{f64_max, u32_to_usize};
+use proptest::prelude::*;
+
+use super::api::check_refactor_trigger;
+use super::degree::DegreeList;
+use super::dense::DenseTrailingLu;
+use super::eta::EtaArena;
+use super::lu::{FactorResult, Factorization, LuWork, factorize_basis};
+use super::lu_active::{Active, LoadScratch};
+use super::peer::{ABSENT, PeerMatrix};
+use super::solve::DfsScratch;
+use super::{
+    Basis, CrashMode, Partition, PivotOutcome, PivotSpec, RefactorReason, RepairMode, SolveScratch,
+    Status, build_crash_basis,
+};
+use crate::lp::{Model, ScaledLp, Scaling, WorkingView};
+use crate::types::{
+    Col, Error, LpCol, LpRow, Policy, Position, RunControl, RunLimits, Stage, logical_col,
+    structural_col,
+};
+
+fn make_clock() -> DetClock {
+    DetClock::new(WorkerId::new(0), FamilyWeights::default())
+}
+
+fn load_dense_basis(dim: usize, mat: &[Vec<f64>], work: &mut LuWork) {
+    work.basis_cols_mut().reset(dim, dim * dim);
+    let mut entries = Vec::new();
+    for c in 0..dim {
+        entries.clear();
+        for (r, row) in mat.iter().enumerate() {
+            let v = row.get(c).copied().expect("col in bounds");
+            if v != 0.0 {
+                entries.push((LpRow::new(u32::try_from(r).expect("small r")), v));
+            }
+        }
+        work.basis_cols_mut()
+            .push_line(&entries)
+            .expect("push line");
+    }
+}
+
+fn max_pbq_minus_lu_residual(dim: usize, b: &[Vec<f64>], factor: &Factorization) -> f64 {
+    let mut max_err = 0.0_f64;
+    for i in 0..dim {
+        let step_i = Position::new(u32::try_from(i).expect("i"));
+        let orig_row = factor.row_perm_fwd(step_i).expect("row perm").index();
+        for j in 0..dim {
+            let step_j = Position::new(u32::try_from(j).expect("j"));
+            let orig_col = factor.col_perm_fwd(step_j).expect("col perm").index();
+            let pbq = b
+                .get(orig_row)
+                .and_then(|r| r.get(orig_col))
+                .copied()
+                .expect("b entry");
+            let mut lu = 0.0_f64;
+            let k_max = i.min(j);
+            for k in 0..=k_max {
+                let step_k = Position::new(u32::try_from(k).expect("k"));
+                let l_ik = if i == k {
+                    1.0
+                } else {
+                    let (rows, vals) = factor.lower_col(step_k).expect("l col");
+                    rows.iter()
+                        .zip(vals)
+                        .find_map(|(&r, &v)| (r.index() == i).then_some(v))
+                        .unwrap_or(0.0)
+                };
+                let u_kj = if k == j {
+                    factor.upper_diag(step_k).expect("u diag")
+                } else {
+                    let (cols, vals) = factor.upper_row(step_k).expect("u row");
+                    cols.iter()
+                        .zip(vals)
+                        .find_map(|(&c, &v)| (c.index() == j).then_some(v))
+                        .unwrap_or(0.0)
+                };
+                lu += l_ik * u_kj;
+            }
+            max_err = f64_max(max_err, (pbq - lu).abs());
+        }
+    }
+    max_err
+}
+
+fn mat_vec_mul(mat: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
+    mat.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+fn mat_t_vec_mul(mat: &[Vec<f64>], y: &[f64]) -> Vec<f64> {
+    let dim = mat.len();
+    let mut out = vec![0.0_f64; dim];
+    for (r, row) in mat.iter().enumerate() {
+        for (c, &a) in row.iter().enumerate() {
+            if let (Some(dst), Some(&yr)) = (out.get_mut(c), y.get(r)) {
+                *dst += a * yr;
+            }
+        }
+    }
+    out
+}
+
+fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
+    a.iter()
+        .zip(b)
+        .fold(0.0_f64, |acc, (x, y)| f64_max(acc, (x - y).abs()))
+}
+
+fn scaled_from_model(model: &Model) -> ScaledLp {
+    let scaling = Scaling::identity(model.var_count(), model.row_count()).expect("identity");
+    ScaledLp::materialize(WorkingView::from_model(model), &scaling).expect("scaled")
+}
+
+fn make_dense_basis_model(dim: usize, mat: &[Vec<f64>]) -> Model {
+    let mut builder = Model::builder();
+    let mut cols = Vec::with_capacity(dim);
+    for c in 0..dim {
+        cols.push(
+            builder
+                .add_var(
+                    Interval::new(Endpoint::Finite(0), Endpoint::Finite(100)).expect("iv"),
+                    i64::try_from((c % 7) + 1).expect("c"),
+                )
+                .expect("var"),
+        );
+    }
+    for row in mat {
+        let mut entries = Vec::new();
+        for (c, &val) in row.iter().enumerate() {
+            let rounded = val.round();
+            assert!((val - rounded).abs() == 0.0, "model coeffs must be integer");
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test matrix uses small integers"
+            )]
+            let iv = rounded as i64;
+            if iv != 0 {
+                entries.push((cols.get(c).copied().expect("col"), iv));
+            }
+        }
+        let _ = builder
+            .add_row_with_entries(
+                Interval::new(Endpoint::Finite(1), Endpoint::Finite(10)).expect("iv"),
+                &entries,
+            )
+            .expect("row");
+    }
+    builder.build().expect("build model")
+}
+
+#[test]
+fn partition_swap_validate_and_snapshot_roundtrip() {
+    let mut part = Partition::logical(4, 3).expect("logical");
+    part.validate().expect("valid");
+    assert_eq!(part.var_count(), 4);
+    assert_eq!(part.row_count(), 3);
+    assert_eq!(part.col_count(), 7);
+
+    let snap0 = part.snapshot();
+    let leaving = part
+        .swap(Position::new(1), Col::new(2), Status::AtUpper)
+        .expect("swap");
+    assert_eq!(leaving, Col::new(5));
+    assert_eq!(part.basic_col(Position::new(1)), Some(Col::new(2)));
+    assert_eq!(part.position_of(Col::new(2)), Some(Position::new(1)));
+    assert_eq!(part.status(Col::new(5)), Some(Status::AtUpper));
+    part.validate().expect("valid after swap");
+
+    part.set_nonbasic_status(Col::new(5), Status::SuperBasic)
+        .expect("reclassify");
+    assert_eq!(part.status(Col::new(5)), Some(Status::SuperBasic));
+    assert!(
+        part.set_nonbasic_status(Col::new(2), Status::AtLower)
+            .is_err()
+    );
+
+    let restored = Partition::from_snapshot(&snap0).expect("restore");
+    restored.validate().expect("valid restored");
+    assert_eq!(restored.basic_col(Position::new(1)), Some(Col::new(5)));
+}
+
+proptest! {
+    #[test]
+    fn peer_matrix_and_degree_list_invariants(
+        ops in prop::collection::vec((0u32..8, 0u32..8, 1i8..20, any::<bool>()), 1..80)
+    ) {
+        let mut mat: PeerMatrix<LpRow, Position> = PeerMatrix::default();
+        mat.reset_empty(8, 8).expect("reset");
+        let mut row_deg: DegreeList<LpRow> = DegreeList::default();
+        row_deg.reset(8).expect("deg reset");
+        let mut ref_mat = [[0.0_f64; 8]; 8];
+        let mut lookup = IndexVec::try_constant(8, ABSENT).expect("lookup");
+
+        for (r, c, v_int, insert) in ops {
+            let row = LpRow::new(r);
+            let col = Position::new(c);
+            let val = f64::from(v_int);
+            let ri = u32_to_usize(r);
+            let ci = u32_to_usize(c);
+            if insert {
+                if ref_mat.get(ri).and_then(|rr| rr.get(ci)).copied().unwrap_or(0.0) == 0.0 {
+                    let _ = mat.insert(row, col, val).expect("insert");
+                    if let Some(cell) = ref_mat.get_mut(ri).and_then(|rr| rr.get_mut(ci)) {
+                        *cell = val;
+                    }
+                } else {
+                    let (cols, _) = mat.row_entries(row).expect("row");
+                    if let Some(off) = cols.iter().position(|&k| k == col) {
+                        mat.set_value_in_row(row, off, val).expect("update");
+                        if let Some(cell) = ref_mat.get_mut(ri).and_then(|rr| rr.get_mut(ci)) {
+                            *cell = val;
+                        }
+                    }
+                }
+            } else if ref_mat.get(ri).and_then(|rr| rr.get(ci)).copied().unwrap_or(0.0) != 0.0 {
+                let (cols, _) = mat.row_entries(row).expect("row");
+                for (off, &k) in cols.iter().enumerate() {
+                    let off_u32 = u32::try_from(off).expect("small off");
+                    *lookup.get_mut(k).expect("lk") = off_u32;
+                }
+                let off = u32_to_usize(*lookup.get(col).expect("lk"));
+                let _ = mat.remove_in_row_sync(row, off, &mut lookup).expect("remove");
+                for off_k in lookup.as_mut_slice() {
+                    *off_k = ABSENT;
+                }
+                if let Some(cell) = ref_mat.get_mut(ri).and_then(|rr| rr.get_mut(ci)) {
+                    *cell = 0.0;
+                }
+            }
+            row_deg.set(row, mat.row_len(row));
+            mat.verify_invariants().expect("peer invariants");
+        }
+        let mut total = 0_usize;
+        for row_vals in &ref_mat {
+            for &v in row_vals {
+                if v != 0.0 {
+                    total += 1;
+                }
+            }
+        }
+        prop_assert_eq!(mat.nnz(), total);
+        let had_singleton = row_deg.has_singleton();
+        assert_eq!(row_deg.pop_singleton().is_some(), had_singleton);
+    }
+}
+
+#[test]
+fn crash_basis_dual_primal_and_edge_cases() {
+    let empty = Model::builder().build().expect("empty");
+    let empty_lp = scaled_from_model(&empty);
+    assert_eq!(
+        build_crash_basis(&empty_lp, CrashMode::Dual)
+            .expect("empty dual")
+            .row_count(),
+        0
+    );
+
+    // Triangular 3x5 rectangular model with one equality, one inequality, one ranged row.
+    let mut b = Model::builder();
+    let x0 = b
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
+            -3,
+        )
+        .expect("x0");
+    let x1 = b
+        .add_var(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(8)).expect("iv"),
+            2,
+        )
+        .expect("x1");
+    let x2 = b.add_var(Interval::unbounded(), 1).expect("x2");
+    let x3 = b
+        .add_var(
+            Interval::new(Endpoint::Finite(2), Endpoint::Finite(2)).expect("iv"),
+            4,
+        )
+        .expect("x3");
+    let x4 = b
+        .add_var(
+            Interval::new(Endpoint::Finite(-10), Endpoint::Finite(1)).expect("iv"),
+            5,
+        )
+        .expect("x4");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(4), Endpoint::Finite(4)).expect("iv"),
+            &[(x0, 2), (x3, 1)],
+        )
+        .expect("r0");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(0), Endpoint::Finite(20)).expect("iv"),
+            &[(x0, 1), (x1, 3)],
+        )
+        .expect("r1");
+    let _ = b
+        .add_row_with_entries(
+            Interval::new(Endpoint::Finite(1), Endpoint::Finite(9)).expect("iv"),
+            &[(x1, 1), (x2, 4), (x4, 1)],
+        )
+        .expect("r2");
+    let model = b.build().expect("model");
+    let lp = scaled_from_model(&model);
+
+    let d1 = build_crash_basis(&lp, CrashMode::Dual).expect("dual1");
+    let d2 = build_crash_basis(&lp, CrashMode::Dual).expect("dual2");
+    assert_eq!(d1, d2, "crash basis must be deterministic");
+    d1.validate().expect("valid dual");
+
+    let p1 = build_crash_basis(&lp, CrashMode::Primal).expect("primal");
+    p1.validate().expect("valid primal");
+    // Fixed column x3 stays nonbasic Fixed; free x2 should be pivoted into basis.
+    assert_eq!(d1.status(structural_col(x3)), Some(Status::Fixed));
+    assert!(d1.is_basic(structural_col(x2)));
+    // x4 has bounds [-10, 1] and positive cost -> Primal picks AtUpper (nearest zero).
+    assert_eq!(p1.status(structural_col(x4)), Some(Status::AtUpper));
+    // x0 has bounds [0, 5] and negative cost -> Dual orients AtUpper if nonbasic.
+    assert_eq!(
+        d1.status(structural_col(x2)),
+        Some(Status::Basic(Position::new(2)))
+    );
+}
+
+#[test]
+fn sparse_lu_and_dense_trailing_residuals_under_1e11() {
+    let policy = Policy::new();
+    let mut work = LuWork::default();
+
+    // Sparse 6x6 nonsingular matrix.
+    let sparse_mat = vec![
+        vec![4.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        vec![1.0, 5.0, 2.0, 0.0, 0.0, 0.0],
+        vec![0.0, 2.0, 6.0, 1.0, 0.0, 0.0],
+        vec![0.0, 0.0, 1.0, 7.0, 2.0, 0.0],
+        vec![0.0, 0.0, 0.0, 2.0, 8.0, 1.0],
+        vec![1.0, 0.0, 0.0, 0.0, 1.0, 9.0],
+    ];
+    load_dense_basis(6, &sparse_mat, &mut work);
+    let FactorResult::Factored(factor) =
+        factorize_basis(6, &policy, policy.markowitz_tol(), &mut work).expect("lu")
+    else {
+        panic!("expected full rank");
+    };
+    let res = max_pbq_minus_lu_residual(6, &sparse_mat, &factor);
+    assert!(res < 1e-11, "sparse ||PBQ-LU|| = {res}");
+
+    // Dense 20x20 matrix triggers DenseTrailingLu!
+    let dim = 20_usize;
+    let mut dense_mat = vec![vec![0.0_f64; dim]; dim];
+    let mut dense_nnz = 0_usize;
+    for (r, row) in dense_mat.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
+            if r == c {
+                *cell = 25.0 + f64::from(u32::try_from(r).expect("r"));
+                dense_nnz += 1;
+            } else if (r + c) % 2 == 0 {
+                *cell = f64::from(u32::try_from(((r * 3 + c) % 5) + 1).expect("v"));
+                dense_nnz += 1;
+            }
+        }
+    }
+    assert!(DenseTrailingLu::should_switch(dim, dense_nnz));
+    load_dense_basis(dim, &dense_mat, &mut work);
+    let FactorResult::Factored(d_factor) =
+        factorize_basis(dim, &policy, policy.markowitz_tol(), &mut work).expect("dlu")
+    else {
+        panic!("expected full rank dense");
+    };
+    let d_res = max_pbq_minus_lu_residual(dim, &dense_mat, &d_factor);
+    assert!(d_res < 1e-11, "dense trailing ||PBQ-LU|| = {d_res}");
+}
+
+#[test]
+fn forrest_tomlin_multi_pivot_and_eta_mask() {
+    let dim = 5_usize;
+    let mut b = Model::builder();
+    // 8 structural vars, 5 rows.
+    let vars: Vec<LpCol> = (0..8)
+        .map(|i| {
+            b.add_var(
+                Interval::new(Endpoint::Finite(0), Endpoint::Finite(50)).expect("iv"),
+                i64::from(i + 1),
+            )
+            .expect("var")
+        })
+        .collect();
+    let coeffs: [[i64; 8]; 5] = [
+        [3, 1, 0, 2, 0, 1, 2, 0],
+        [0, 4, 1, 0, 2, 0, 1, 3],
+        [1, 0, 5, 1, 0, 3, 0, 1],
+        [0, 2, 0, 6, 1, 1, 2, 0],
+        [2, 0, 1, 0, 7, 0, 3, 2],
+    ];
+    for row in &coeffs {
+        let entries: Vec<(LpCol, i64)> = row
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v != 0)
+            .map(|(j, &v)| (vars.get(j).copied().expect("v"), v))
+            .collect();
+        let _ = b
+            .add_row_with_entries(
+                Interval::new(Endpoint::Finite(1), Endpoint::Finite(20)).expect("iv"),
+                &entries,
+            )
+            .expect("row");
+    }
+    let model = b.build().expect("model");
+    let lp = scaled_from_model(&model);
+    let policy = Policy::new();
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut scratch = SolveScratch::new();
+
+    let mut basis = Basis::logical(8, 5, &policy).expect("basis");
+    basis
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("lu");
+
+    // Repeated replacements including replacing the same slot twice!
+    let pivots: [(u32, usize); 8] = [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (1, 5),
+        (0, 6),
+        (3, 7),
+    ];
+    for (slot, var_idx) in pivots {
+        let enter = structural_col(vars.get(var_idx).copied().expect("var"));
+        let outcome = basis
+            .pivot_with(
+                &lp,
+                PivotSpec {
+                    leaving: Position::new(slot),
+                    entering: enter,
+                    leaving_status: Status::AtLower,
+                    residual: 0.0,
+                },
+                &policy,
+                &mut scratch,
+                &mut control,
+            )
+            .expect("pivot");
+        assert_eq!(outcome, PivotOutcome::Applied);
+    }
+    assert_eq!(basis.eta_count(), pivots.len());
+    basis.partition().validate().expect("valid after pivots");
+
+    // Compare FT-updated FTRAN and BTRAN against a fresh refactorization.
+    let mut rhs_f = Scattered::new(5);
+    rhs_f.set(LpRow::new(0), 1.5).expect("s");
+    rhs_f.set(LpRow::new(2), -2.25).expect("s");
+    rhs_f.set(LpRow::new(4), 0.75).expect("s");
+    let mut sol_ftran = Scattered::new(5);
+    basis
+        .ftran_with(&rhs_f, &mut sol_ftran, &policy, &mut scratch, &mut control)
+        .expect("ftran ft");
+
+    let mut rhs_b = Scattered::new(5);
+    rhs_b.set(Position::new(1), -1.0).expect("s");
+    rhs_b.set(Position::new(3), 3.0).expect("s");
+    let mut dual_sol = Scattered::new(5);
+    basis
+        .btran_with(&rhs_b, &mut dual_sol, &policy, &mut scratch, &mut control)
+        .expect("btran ft");
+
+    let mut fresh = basis.clone();
+    fresh
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("fresh lu");
+    let mut out_fresh = Scattered::new(5);
+    fresh
+        .ftran_with(&rhs_f, &mut out_fresh, &policy, &mut scratch, &mut control)
+        .expect("ftran fresh");
+    let mut out_bt_fresh = Scattered::new(5);
+    fresh
+        .btran_with(
+            &rhs_b,
+            &mut out_bt_fresh,
+            &policy,
+            &mut scratch,
+            &mut control,
+        )
+        .expect("btran fresh");
+
+    for i in 0..dim {
+        let p = Position::new(u32::try_from(i).expect("i"));
+        let r = LpRow::new(u32::try_from(i).expect("i"));
+        assert!((sol_ftran.get(p).unwrap_or(0.0) - out_fresh.get(p).unwrap_or(0.0)).abs() < 1e-11);
+        assert!(
+            (dual_sol.get(r).unwrap_or(0.0) - out_bt_fresh.get(r).unwrap_or(0.0)).abs() < 1e-11
+        );
+    }
+
+    // Smoke-check EtaArena clear/is_empty.
+    let mut arena = EtaArena::new();
+    assert!(arena.is_empty());
+    arena
+        .push_slice(Position::new(2), &[(Position::new(0), 0.5)])
+        .expect("push eta");
+    assert_eq!(arena.len(), 1);
+    arena.clear();
+    assert!(arena.is_empty());
+    assert_eq!(arena.len(), 0);
+}
+
+#[test]
+fn hypersparse_vs_dense_solves_and_tableau_row_exactness() {
+    let dim = 24_usize;
+    let mut mat = vec![vec![0.0_f64; dim]; dim];
+    for (i, row) in mat.iter_mut().enumerate() {
+        if let Some(d) = row.get_mut(i) {
+            *d = 10.0;
+        }
+        if let Some(u) = row.get_mut(i + 1) {
+            *u = 2.0;
+        }
+        if i > 0
+            && let Some(l) = row.get_mut(i - 1)
+        {
+            *l = -1.0;
+        }
+    }
+    let model = make_dense_basis_model(dim, &mat);
+    let lp = scaled_from_model(&model);
+    let policy = Policy::new();
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut basis = Basis::logical(dim, dim, &policy).expect("basis");
+    for i in 0..dim {
+        let p = Position::new(u32::try_from(i).expect("i"));
+        let _ = basis
+            .partition_mut()
+            .swap(p, structural_col(LpCol::new(p.get())), Status::AtLower)
+            .expect("swap");
+    }
+    basis
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("lu");
+
+    // Sparse unit RHS exercises DFS reach path.
+    let dim_u32 = u32::try_from(dim).expect("dim");
+    let mut rhs_f = Scattered::new(dim_u32);
+    rhs_f.set(LpRow::new(5), 3.0).expect("s");
+    let mut x_sparse = Scattered::new(dim_u32);
+    let mut scratch_sparse = SolveScratch::new();
+    basis
+        .ftran_with(
+            &rhs_f,
+            &mut x_sparse,
+            &policy,
+            &mut scratch_sparse,
+            &mut control,
+        )
+        .expect("ftran sparse");
+    assert!(scratch_sparse.reach_ema() > 0.0);
+
+    let x_vec: Vec<f64> = (0..dim_u32)
+        .map(|i| x_sparse.get(Position::new(i)).unwrap_or(0.0))
+        .collect();
+    let b_vec: Vec<f64> = (0..dim_u32)
+        .map(|i| rhs_f.get(LpRow::new(i)).unwrap_or(0.0))
+        .collect();
+    assert!(max_abs_diff(&mat_vec_mul(&mat, &x_vec), &b_vec) < 1e-11);
+
+    // Dense RHS forces dense sweep path and verifies exact agreement.
+    let mut rhs_dense = Scattered::new(dim_u32);
+    let mut b_dense = vec![0.0_f64; dim];
+    for (i, slot) in b_dense.iter_mut().enumerate() {
+        let v = f64::from(i32::try_from((i % 5) + 1).expect("v"));
+        *slot = v;
+        rhs_dense
+            .set(LpRow::new(u32::try_from(i).expect("i")), v)
+            .expect("s");
+    }
+    let mut x_dense = Scattered::new(dim_u32);
+    basis
+        .ftran_with(
+            &rhs_dense,
+            &mut x_dense,
+            &policy,
+            &mut scratch_sparse,
+            &mut control,
+        )
+        .expect("ftran dense");
+    let dense_x: Vec<f64> = (0..dim_u32)
+        .map(|i| x_dense.get(Position::new(i)).unwrap_or(0.0))
+        .collect();
+    assert!(max_abs_diff(&mat_vec_mul(&mat, &dense_x), &b_dense) < 1e-11);
+
+    let mut rhs_bt = Scattered::new(dim_u32);
+    rhs_bt.set(Position::new(7), -2.0).expect("s");
+    let mut y_sparse = Scattered::new(dim_u32);
+    basis
+        .btran_with(
+            &rhs_bt,
+            &mut y_sparse,
+            &policy,
+            &mut scratch_sparse,
+            &mut control,
+        )
+        .expect("btran");
+    let y_vec: Vec<f64> = (0..dim_u32)
+        .map(|i| y_sparse.get(LpRow::new(i)).unwrap_or(0.0))
+        .collect();
+    let mut e7 = vec![0.0_f64; dim];
+    if let Some(slot) = e7.get_mut(7) {
+        *slot = -2.0;
+    }
+    assert!(max_abs_diff(&mat_t_vec_mul(&mat, &y_vec), &e7) < 1e-11);
+
+    // Tableau row extraction matches FTRAN on each nonbasic logical column!
+    let mut tab_row = Scattered::new(dim_u32 * 2);
+    let pos = Position::new(4);
+    basis
+        .extract_tableau_row(
+            &lp,
+            pos,
+            &policy,
+            &mut tab_row,
+            &mut scratch_sparse,
+            &mut control,
+        )
+        .expect("tableau row");
+    for r in 0..dim_u32 {
+        let log_col = logical_col(dim, LpRow::new(r)).expect("log");
+        let mut col_rhs = Scattered::new(dim_u32);
+        Basis::extract_col_scaled(&lp, log_col, &mut col_rhs).expect("col");
+        let mut col_sol = Scattered::new(dim_u32);
+        basis
+            .ftran_with(
+                &col_rhs,
+                &mut col_sol,
+                &policy,
+                &mut scratch_sparse,
+                &mut control,
+            )
+            .expect("ftran col");
+        let expected = col_sol.get(pos).unwrap_or(0.0);
+        let got = tab_row.get(log_col).unwrap_or(0.0);
+        assert!(
+            (got - expected).abs() < 1e-11,
+            "tableau[{r}] got={got} expected={expected}"
+        );
+    }
+}
+
+#[test]
+fn singular_slot_repair_both_modes_and_nested() {
+    // 3x3 matrix where cols 0 and 1 are identical (rank 2), col 2 is independent.
+    let mut b = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(10)).expect("iv");
+    let x0 = b.add_var(iv, 1).expect("x0");
+    let x1 = b.add_var(iv, 2).expect("x1");
+    let x2 = b.add_var(iv, 3).expect("x2");
+    let _ = b.add_row_with_entries(iv, &[(x0, 1), (x1, 1)]).expect("r0");
+    let _ = b.add_row_with_entries(iv, &[(x0, 2), (x1, 2)]).expect("r1");
+    let _ = b.add_row_with_entries(iv, &[(x2, 1)]).expect("r2");
+    let model = b.build().expect("model");
+    let lp = scaled_from_model(&model);
+    let view = WorkingView::from_model(&model);
+    let policy = Policy::new();
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+
+    for mode in [RepairMode::RestingBound, RepairMode::EjectToSuperBasic] {
+        let mut basis = Basis::logical(3, 3, &policy).expect("basis");
+        for i in 0..3_u32 {
+            let _ = basis
+                .partition_mut()
+                .swap(Position::new(i), Col::new(i), Status::AtLower)
+                .expect("swap");
+        }
+        assert!(basis.refactorize_with(&lp, &policy, &mut control).is_err());
+
+        let report = basis
+            .refactorize_or_repair(&lp, view, &policy, mode, &mut control)
+            .expect("repair");
+        assert!(!report.is_intact());
+        assert_eq!(report.repaired_slots.len(), 1);
+        let (slot, _, assigned) = *report.repaired_slots.first().expect("repaired slot");
+        assert!(basis.is_singular_slot(slot));
+        match mode {
+            RepairMode::RestingBound => assert_eq!(assigned, Status::AtLower),
+            RepairMode::EjectToSuperBasic => assert_eq!(assigned, Status::SuperBasic),
+        }
+        basis.partition().validate().expect("valid repaired");
+        basis
+            .refactorize_with(&lp, &policy, &mut control)
+            .expect("now full rank");
+    }
+
+    // Two dependent pairs (rank 1 in 3x3) exercises multi-slot repair cleanly.
+    let mut b2 = Model::builder();
+    let y0 = b2.add_var(iv, 1).expect("y0");
+    let y1 = b2.add_var(iv, 1).expect("y1");
+    let y2 = b2.add_var(iv, 1).expect("y2");
+    let _ = b2
+        .add_row_with_entries(iv, &[(y0, 1), (y1, 1), (y2, 1)])
+        .expect("r0");
+    let _ = b2
+        .add_row_with_entries(iv, &[(y0, 2), (y1, 2), (y2, 2)])
+        .expect("r1");
+    let _ = b2
+        .add_row_with_entries(iv, &[(y0, 3), (y1, 3), (y2, 3)])
+        .expect("r2");
+    let m2 = b2.build().expect("m2");
+    let lp2 = scaled_from_model(&m2);
+    let mut basis2 = Basis::logical(3, 3, &policy).expect("b2");
+    for i in 0..3_u32 {
+        let _ = basis2
+            .partition_mut()
+            .swap(Position::new(i), Col::new(i), Status::AtLower)
+            .expect("swap");
+    }
+    let rep2 = basis2
+        .refactorize_or_repair(
+            &lp2,
+            WorkingView::from_model(&m2),
+            &policy,
+            RepairMode::EjectToSuperBasic,
+            &mut control,
+        )
+        .expect("multi repair");
+    assert_eq!(rep2.repaired_slots.len(), 2);
+}
+
+#[test]
+fn markowitz_five_tier_escalation_on_ill_conditioned_basis() {
+    let (tiers, count) = LuWork::markowitz_tiers(0.01);
+    assert_eq!(count, 5);
+    assert_eq!(tiers[..5], [0.01, 0.1, 0.25, 0.5, 0.99]);
+    let (sat, sat_count) = LuWork::markowitz_tiers(1.0);
+    assert_eq!(sat_count, 1);
+    assert!(sat[0].total_cmp(&1.0).is_eq());
+
+    // Trigger diagonal spread > 1e8 so Markowitz escalates across tiers and keeps lowest spread.
+    let mat = vec![
+        vec![1e-5, 1.0, 0.0],
+        vec![1.0, 1e5, 1.0],
+        vec![0.0, 1.0, 1e-4],
+    ];
+    let policy = Policy::new().with_markowitz_tol(0.01).expect("tol");
+    let mut work = LuWork::default();
+    load_dense_basis(3, &mat, &mut work);
+    let FactorResult::Factored(factor) =
+        factorize_basis(3, &policy, policy.markowitz_tol(), &mut work).expect("escalate")
+    else {
+        panic!("expected nonsingular");
+    };
+    let res = max_pbq_minus_lu_residual(3, &mat, &factor);
+    assert!(res < 1e-10, "ill-conditioned residual = {res}");
+}
+
+fn make_tridiag_with_extras(dim: usize, extras: usize) -> (Model, Vec<LpCol>) {
+    let mut b = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(100)).expect("iv");
+    let mut cols = Vec::with_capacity(dim + extras);
+    for c in 0..(dim + extras) {
+        cols.push(
+            b.add_var(iv, i64::try_from((c % 7) + 1).expect("c"))
+                .expect("var"),
+        );
+    }
+    for (r, row_entries) in (0..dim).map(|r| {
+        let mut entries = vec![(cols.get(r).copied().expect("diag"), 10_i64)];
+        if r + 1 < dim {
+            entries.push((cols.get(r + 1).copied().expect("sup"), 2));
+        }
+        if r > 0 {
+            entries.push((cols.get(r - 1).copied().expect("sub"), -1));
+        }
+        for e in 0..extras {
+            let main_row = ((e % 3) * 2) % dim;
+            if r == main_row {
+                entries.push((
+                    cols.get(dim + e).copied().expect("ext"),
+                    7 + i64::try_from(e).expect("e"),
+                ));
+            } else if r == (main_row + 3 + e) % dim {
+                entries.push((cols.get(dim + e).copied().expect("ext"), 1));
+            }
+        }
+        (r, entries)
+    }) {
+        let _ = (r, b.add_row_with_entries(iv, &row_entries).expect("row"));
+    }
+    (b.build().expect("model"), cols)
+}
+
+#[test]
+fn sparse_ft_multi_pivot_and_nonbasic_structural_tableau_row() {
+    let dim = 16_usize;
+    let dim_u32 = u32::try_from(dim).expect("dim");
+    let extras = 6_usize;
+    let (model, cols) = make_tridiag_with_extras(dim, extras);
+    let lp = scaled_from_model(&model);
+    let policy = Policy::new();
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut scratch = SolveScratch::new();
+
+    let mut basis = Basis::logical(dim + extras, dim, &policy).expect("basis");
+    for i in 0..dim_u32 {
+        let _ = basis
+            .partition_mut()
+            .swap(
+                Position::new(i),
+                structural_col(LpCol::new(i)),
+                Status::AtLower,
+            )
+            .expect("swap");
+    }
+    basis
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("lu");
+
+    // Pivots include replacing the same slot twice while dim >= DENSE_REACH_DIVISOR (10).
+    let swaps = [
+        (0_u32, dim),
+        (2, dim + 1),
+        (4, dim + 2),
+        (0, dim + 3),
+        (2, dim + 4),
+        (4, dim + 5),
+    ];
+    for (slot, col_idx) in swaps {
+        let entering = structural_col(cols.get(col_idx).copied().expect("col"));
+        let out = basis
+            .pivot_with(
+                &lp,
+                PivotSpec {
+                    leaving: Position::new(slot),
+                    entering,
+                    leaving_status: Status::AtLower,
+                    residual: 0.0,
+                },
+                &policy,
+                &mut scratch,
+                &mut control,
+            )
+            .expect("pivot");
+        assert_eq!(out, PivotOutcome::Applied);
+    }
+    assert_eq!(basis.eta_count(), swaps.len());
+
+    let mut rhs_f = Scattered::new(dim_u32);
+    rhs_f.set(LpRow::new(2), 1.5).expect("s");
+    let mut rhs_b = Scattered::new(dim_u32);
+    rhs_b.set(Position::new(7), -2.0).expect("s");
+    let (mut x_ft, mut y_ft) = (Scattered::new(dim_u32), Scattered::new(dim_u32));
+    basis
+        .ftran_with(&rhs_f, &mut x_ft, &policy, &mut scratch, &mut control)
+        .expect("ftran ft");
+    basis
+        .btran_with(&rhs_b, &mut y_ft, &policy, &mut scratch, &mut control)
+        .expect("btran ft");
+    assert!(scratch.reach_ema() > 0.0, "expected sparse DFS reach path");
+
+    let mut fresh = basis.clone();
+    fresh
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("fresh");
+    let (mut x_ref, mut y_ref) = (Scattered::new(dim_u32), Scattered::new(dim_u32));
+    fresh
+        .ftran_with(&rhs_f, &mut x_ref, &policy, &mut scratch, &mut control)
+        .expect("ftran ref");
+    fresh
+        .btran_with(&rhs_b, &mut y_ref, &policy, &mut scratch, &mut control)
+        .expect("btran ref");
+    for i in 0..dim_u32 {
+        assert!(
+            (x_ft.get(Position::new(i)).unwrap_or(0.0)
+                - x_ref.get(Position::new(i)).unwrap_or(0.0))
+            .abs()
+                < 1e-10
+        );
+        assert!(
+            (y_ft.get(LpRow::new(i)).unwrap_or(0.0) - y_ref.get(LpRow::new(i)).unwrap_or(0.0))
+                .abs()
+                < 1e-10
+        );
+    }
+
+    // Verify tableau row against BOTH nonbasic structural columns and nonbasic logicals with etas.
+    let mut tab_row = Scattered::new(dim_u32 + u32::try_from(extras).expect("ext"));
+    let pos = Position::new(7);
+    basis
+        .extract_tableau_row(&lp, pos, &policy, &mut tab_row, &mut scratch, &mut control)
+        .expect("tab");
+    let total_cols = dim + extras + dim;
+    for c_raw in 0..u32::try_from(total_cols).expect("tot") {
+        let col = Col::new(c_raw);
+        if basis.partition().is_basic(col) {
+            continue;
+        }
+        let mut col_rhs = Scattered::new(dim_u32);
+        Basis::extract_col_scaled(&lp, col, &mut col_rhs).expect("col");
+        let mut col_sol = Scattered::new(dim_u32);
+        basis
+            .ftran_with(&col_rhs, &mut col_sol, &policy, &mut scratch, &mut control)
+            .expect("ftran col");
+        let expected = col_sol.get(pos).unwrap_or(0.0);
+        let got = tab_row.get(col).unwrap_or(0.0);
+        assert!(
+            (got - expected).abs() < 1e-10,
+            "col {c_raw}: got={got} expected={expected}"
+        );
+    }
+}
+
+#[test]
+fn dim_gt_64_mask_aliasing_and_order_compaction() {
+    let dim = 70_usize;
+    let dim_u32 = u32::try_from(dim).expect("dim");
+    let (model, _cols) = make_tridiag_with_extras(dim, 0);
+    let lp = scaled_from_model(&model);
+    let policy = Policy::new().with_refactor_max_updates(500).expect("upd");
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut scratch = SolveScratch::new();
+
+    // Start with all-logical basis, then swap in structural cols 0..70 and back out repeatedly
+    // to exercise mod-64 src_mask aliasing (slot 0 vs slot 64) and force upper.order compaction.
+    let mut basis = Basis::logical(dim, dim, &policy).expect("basis");
+    basis
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("lu");
+    let mut pivot_count = 0_usize;
+    for i in 0..dim_u32 {
+        let out = basis
+            .pivot_with(
+                &lp,
+                PivotSpec {
+                    leaving: Position::new(i),
+                    entering: structural_col(LpCol::new(i)),
+                    leaving_status: Status::AtLower,
+                    residual: 0.0,
+                },
+                &policy,
+                &mut scratch,
+                &mut control,
+            )
+            .expect("swap in");
+        assert_eq!(out, PivotOutcome::Applied);
+        pivot_count += 1;
+    }
+    // Now repeatedly cycle early slots (0 and 64) with their logicals (> 80 extra moves -> > 2*dim).
+    for _ in 0..85_usize {
+        for slot_u in [0_u32, 64] {
+            let slot = Position::new(slot_u);
+            let cur = basis.partition().basic_col(slot).expect("basic");
+            let log = logical_col(dim, LpRow::new(slot_u)).expect("log");
+            let next_col = if cur == log {
+                structural_col(LpCol::new(slot_u))
+            } else {
+                log
+            };
+            let out = basis
+                .pivot_with(
+                    &lp,
+                    PivotSpec {
+                        leaving: slot,
+                        entering: next_col,
+                        leaving_status: Status::AtLower,
+                        residual: 0.0,
+                    },
+                    &policy,
+                    &mut scratch,
+                    &mut control,
+                )
+                .expect("cycle");
+            assert_eq!(out, PivotOutcome::Applied);
+            pivot_count += 1;
+        }
+    }
+    assert_eq!(basis.eta_count(), pivot_count);
+    let factor = basis.factor.as_ref().expect("factored");
+    assert!(
+        factor.upper_order_len() <= dim * 2,
+        "expected order compaction <= {}, got {}",
+        dim * 2,
+        factor.upper_order_len()
+    );
+
+    let mut rhs = Scattered::new(dim_u32);
+    rhs.set(LpRow::new(0), 2.0).expect("s");
+    rhs.set(LpRow::new(64), -3.0).expect("s");
+    let (mut x_ft, mut x_ref) = (Scattered::new(dim_u32), Scattered::new(dim_u32));
+    basis
+        .ftran_with(&rhs, &mut x_ft, &policy, &mut scratch, &mut control)
+        .expect("ftran ft");
+    let mut fresh = basis.clone();
+    fresh
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("fresh");
+    fresh
+        .ftran_with(&rhs, &mut x_ref, &policy, &mut scratch, &mut control)
+        .expect("ftran ref");
+    for i in 0..dim_u32 {
+        let p = Position::new(i);
+        assert!((x_ft.get(p).unwrap_or(0.0) - x_ref.get(p).unwrap_or(0.0)).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn pivot_spec_validation_atomicity_and_outcomes() {
+    let mut b = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(50)).expect("iv");
+    let x0 = b.add_var(iv, 1).expect("x0");
+    let x1 = b.add_var(iv, 2).expect("x1");
+    let x2 = b.add_var(iv, 3).expect("x2");
+    let _ = b.add_row_with_entries(iv, &[(x0, 2), (x1, 1)]).expect("r0");
+    let _ = b
+        .add_row_with_entries(iv, &[(x0, 1), (x1, 3), (x2, 1)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let lp = scaled_from_model(&model);
+    let policy = Policy::new().with_refactor_max_updates(3).expect("upd");
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut scratch = SolveScratch::new();
+
+    let mut basis = Basis::logical(3, 2, &policy).expect("basis");
+    let _ = basis
+        .partition_mut()
+        .swap(Position::new(0), structural_col(x0), Status::AtLower)
+        .expect("swap");
+    basis
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("lu");
+
+    let mut rhs = Scattered::new(2);
+    rhs.set(LpRow::new(0), 4.0).expect("s");
+    rhs.set(LpRow::new(1), 5.0).expect("s");
+    let mut before = Scattered::new(2);
+    basis
+        .ftran_with(&rhs, &mut before, &policy, &mut scratch, &mut control)
+        .expect("before");
+
+    // Invalid specs must reject BEFORE mutating factor or need_refactor.
+    let bad_specs = [
+        PivotSpec {
+            leaving: Position::new(0),
+            entering: structural_col(x1),
+            leaving_status: Status::Basic(Position::new(0)),
+            residual: 0.0,
+        },
+        PivotSpec {
+            leaving: Position::new(0),
+            entering: structural_col(x0),
+            leaving_status: Status::AtLower,
+            residual: 0.0,
+        },
+        PivotSpec {
+            leaving: Position::new(9),
+            entering: structural_col(x1),
+            leaving_status: Status::AtLower,
+            residual: 0.0,
+        },
+        PivotSpec {
+            leaving: Position::new(0),
+            entering: Col::new(99),
+            leaving_status: Status::AtLower,
+            residual: 0.0,
+        },
+    ];
+    for spec in bad_specs {
+        assert!(
+            basis
+                .pivot_with(&lp, spec, &policy, &mut scratch, &mut control)
+                .is_err()
+        );
+        assert!(!basis.need_refactor());
+        assert_eq!(basis.eta_count(), 0);
+    }
+    let mut after = Scattered::new(2);
+    basis
+        .ftran_with(&rhs, &mut after, &policy, &mut scratch, &mut control)
+        .expect("after");
+    assert_eq!(before.get(Position::new(0)), after.get(Position::new(0)));
+    assert_eq!(before.get(Position::new(1)), after.get(Position::new(1)));
+}
+
+#[test]
+fn pivot_outcomes_and_partition_mut_clears_singular() {
+    let mut b = Model::builder();
+    let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(50)).expect("iv");
+    let x0 = b.add_var(iv, 1).expect("x0");
+    let x1 = b.add_var(iv, 2).expect("x1");
+    let x2 = b.add_var(iv, 3).expect("x2");
+    let _ = b.add_row_with_entries(iv, &[(x0, 2), (x1, 1)]).expect("r0");
+    let _ = b
+        .add_row_with_entries(iv, &[(x0, 1), (x1, 3), (x2, 1)])
+        .expect("r1");
+    let model = b.build().expect("model");
+    let lp = scaled_from_model(&model);
+    let policy = Policy::new().with_refactor_max_updates(3).expect("upd");
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut scratch = SolveScratch::new();
+    let mut basis = Basis::logical(3, 2, &policy).expect("basis");
+    let _ = basis
+        .partition_mut()
+        .swap(Position::new(0), structural_col(x0), Status::AtLower)
+        .expect("swap");
+    basis
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("lu");
+
+    // SingularUpdate when entering x2 (which has 0 in row 0) replaces slot 0.
+    let sing = basis
+        .pivot_with(
+            &lp,
+            PivotSpec {
+                leaving: Position::new(0),
+                entering: structural_col(x2),
+                leaving_status: Status::AtLower,
+                residual: 0.0,
+            },
+            &policy,
+            &mut scratch,
+            &mut control,
+        )
+        .expect("singular update");
+    assert_eq!(sing, PivotOutcome::SingularUpdate);
+    assert_eq!(
+        basis.refactor_reason(),
+        Some(RefactorReason::SingularUpdate)
+    );
+
+    // Non-finite residual must trigger ResidualDrift.
+    basis
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("re-lu");
+    assert_eq!(
+        check_refactor_trigger(basis.factor.as_ref(), 3.0, &policy, f64::NAN),
+        Some(RefactorReason::ResidualDrift)
+    );
+    assert_eq!(
+        check_refactor_trigger(basis.factor.as_ref(), 3.0, &policy, f64::INFINITY),
+        Some(RefactorReason::ResidualDrift)
+    );
+    let drift = basis
+        .pivot_with(
+            &lp,
+            PivotSpec {
+                leaving: Position::new(1),
+                entering: structural_col(x1),
+                leaving_status: Status::AtLower,
+                residual: 1.0,
+            },
+            &policy,
+            &mut scratch,
+            &mut control,
+        )
+        .expect("drift");
+    assert_eq!(
+        drift,
+        PivotOutcome::NeedsRefactor(RefactorReason::ResidualDrift)
+    );
+
+    // UpdateLimit when eta_count hits refactor_max_updates (3).
+    basis
+        .refactorize_with(&lp, &policy, &mut control)
+        .expect("re-lu");
+    for (slot, col) in [
+        (Position::new(0), logical_col(3, LpRow::new(0)).expect("l0")),
+        (Position::new(0), structural_col(x0)),
+        (Position::new(1), logical_col(3, LpRow::new(1)).expect("l1")),
+    ] {
+        let out = basis
+            .pivot_with(
+                &lp,
+                PivotSpec {
+                    leaving: slot,
+                    entering: col,
+                    leaving_status: Status::AtLower,
+                    residual: 0.0,
+                },
+                &policy,
+                &mut scratch,
+                &mut control,
+            )
+            .expect("piv");
+        if basis.eta_count() == 3 {
+            assert_eq!(
+                out,
+                PivotOutcome::NeedsRefactor(RefactorReason::UpdateLimit)
+            );
+        }
+    }
+
+    // partition_mut() must clear singular_slots.
+    let mut sb = Basis::logical(3, 2, &policy).expect("sb");
+    let _ = sb
+        .partition_mut()
+        .swap(Position::new(0), structural_col(x2), Status::AtLower)
+        .expect("swap");
+    assert!(sb.refactorize_with(&lp, &policy, &mut control).is_err());
+    assert!(sb.is_singular_slot(Position::new(0)));
+    let _ = sb.partition_mut();
+    assert!(!sb.is_singular_slot(Position::new(0)));
+    assert_eq!(sb.refactor_reason(), Some(RefactorReason::BasisReset));
+}
+
+#[test]
+fn edge_cases_dim1_zero_line_nan_and_singleton_retention() {
+    let policy = Policy::new();
+    let mut work = LuWork::default();
+
+    // dim == 1 factorization, FTRAN, BTRAN, and pivot.
+    let m1 = make_dense_basis_model(1, &[vec![5.0]]);
+    let lp1 = scaled_from_model(&m1);
+    let mut clock = make_clock();
+    let mut control = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut scratch = SolveScratch::new();
+    let mut b1 = Basis::logical(1, 1, &policy).expect("b1");
+    b1.refactorize_with(&lp1, &policy, &mut control)
+        .expect("lu1");
+    assert_eq!(
+        b1.pivot_with(
+            &lp1,
+            PivotSpec {
+                leaving: Position::new(0),
+                entering: structural_col(LpCol::new(0)),
+                leaving_status: Status::AtLower,
+                residual: 0.0,
+            },
+            &policy,
+            &mut scratch,
+            &mut control,
+        )
+        .expect("piv1"),
+        PivotOutcome::Applied
+    );
+    let mut rhs1 = Scattered::new(1);
+    rhs1.set(LpRow::new(0), 10.0).expect("s");
+    let mut x1 = Scattered::new(1);
+    b1.ftran_with(&rhs1, &mut x1, &policy, &mut scratch, &mut control)
+        .expect("ftran1");
+    assert!((x1.get(Position::new(0)).unwrap_or(0.0) - 2.0).abs() < 1e-12);
+
+    // Zero row/col singularity.
+    load_dense_basis(2, &[vec![3.0, 0.0], vec![0.0, 0.0]], &mut work);
+    assert!(matches!(
+        factorize_basis(2, &policy, policy.markowitz_tol(), &mut work),
+        Ok(FactorResult::Singular(_))
+    ));
+
+    // NaN and Inf rejection in basis columns and RHS.
+    for bad in [f64::NAN, f64::INFINITY] {
+        load_dense_basis(2, &[vec![bad, 0.0], vec![0.0, 1.0]], &mut work);
+        assert!(matches!(
+            factorize_basis(2, &policy, policy.markowitz_tol(), &mut work),
+            Err(Error::NumericalFailure {
+                stage: Stage::Factorization
+            })
+        ));
+    }
+    let mut bad_rhs = Scattered::new(1);
+    bad_rhs.set(LpRow::new(0), f64::NAN).expect("s");
+    assert!(matches!(
+        b1.ftran_with(&bad_rhs, &mut x1, &policy, &mut scratch, &mut control),
+        Err(Error::NumericalFailure {
+            stage: Stage::Solve
+        })
+    ));
+
+    // Rejected singleton stays in DegreeList so min_live_deg() remains 1.
+    // Use a 3x3 matrix with a row singleton (row 0, col 0) whose value is tiny vs col_max (100.0).
+    let mut active = Active::default();
+    let mut load = LoadScratch::default();
+    load_dense_basis(
+        3,
+        &[
+            vec![1e-4, 0.0, 0.0],
+            vec![100.0, 2.0, 1.0],
+            vec![0.0, 1.0, 3.0],
+        ],
+        &mut work,
+    );
+    active
+        .load_from_columns(3, work.basis_cols(), policy.zero_tol(), &mut load)
+        .expect("load");
+    assert_eq!(active.row_deg.min_live_deg(), 1);
+    let piv = active
+        .select_singleton(0.1, policy.pivot_tol())
+        .expect("sel");
+    assert!(piv.is_none(), "tiny singleton must be rejected");
+    assert_eq!(
+        active.row_deg.min_live_deg(),
+        1,
+        "rejected singleton must stay in degree-1 bucket"
+    );
+
+    // Exhausting reset_to_logical work budget leaves need_refactor == true while factor is None.
+    let zero_limits =
+        RunLimits::unbounded().with_stop_deadline(Deadline::from_option(Some(clock.now())));
+    let mut zero_control = RunControl::new(&mut clock, zero_limits);
+    assert!(
+        b1.reset_to_logical(&lp1, &policy, &mut zero_control)
+            .is_err()
+    );
+    assert!(b1.need_refactor());
+    assert_eq!(b1.refactor_reason(), Some(RefactorReason::BasisReset));
+}
+
+#[test]
+fn peer_matrix_compaction_and_dfs_reprobe() {
+    let mut mat: PeerMatrix<LpRow, Position> = PeerMatrix::default();
+    mat.reset_empty(4, 300).expect("reset");
+    // Repeatedly grow row 0 past > 256 cap while keeping other rows small, then remove entries.
+    for c in 0_u32..200 {
+        let _ = mat
+            .insert(LpRow::new(0), Position::new(c), 1.0)
+            .expect("ins");
+        let _ = mat
+            .insert(LpRow::new(1), Position::new(c), 2.0)
+            .expect("ins");
+    }
+    for _ in 0..190_usize {
+        let _ = mat.pop_row_entry(LpRow::new(0)).expect("pop");
+        let _ = mat.pop_row_entry(LpRow::new(1)).expect("pop");
+    }
+    assert_eq!(mat.nnz(), 20);
+    mat.compact_if_fragmented().expect("compact");
+    mat.verify_invariants().expect("valid after compact");
+    assert_eq!(mat.nnz(), 20);
+
+    // DfsScratch skips DFS for EMA_PROBE_INTERVAL (16) calls then re-probes.
+    let mut dfs = DfsScratch::default();
+    for _ in 0..20 {
+        dfs.observe_reach(0.8);
+    }
+    for i in 0..16 {
+        assert!(dfs.should_skip_dfs(), "expected skip on call {i}");
+    }
+    assert!(!dfs.should_skip_dfs(), "expected re-probe after 16 skips");
+}
