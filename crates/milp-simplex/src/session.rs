@@ -1,6 +1,7 @@
 //! Rank-5 session orchestration: [`LpOutcome`], [`ProbeCheckpoint`], [`TableauView`],
 //! persistent warm-starting [`Session`], deterministic dispatch, recovery, and concurrency.
 
+mod barrier_run;
 mod certify;
 mod certify_basis;
 mod concurrent;
@@ -365,6 +366,7 @@ impl Session {
         };
         match dispatch::plan(profile, &self.policy, exec.workers()) {
             SolvePlan::Single(engine) => self.solve_single(engine, control),
+            SolvePlan::Barrier => barrier_run::solve_with_barrier(self, control),
             SolvePlan::Concurrent => concurrent::solve_concurrent(self, exec, control),
         }
     }

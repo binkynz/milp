@@ -1,7 +1,8 @@
 //! Deterministic multi-worker LP race over [`milp_core::exec::Execution`] and
 //! [`Session::fork`], sharing immutable `Arc<SharedLpCore>` with zero matrix cloning.
 //!
-//! Roster: `W >= 2` executes `(Dual, Primal)`. Workers share an `Arc<AtomicU64>` ceiling
+//! Roster: `W >= 3` executes `(Dual, Primal, Barrier)` and `W == 2` executes `(Dual, Primal)`.
+//! Workers share an `Arc<AtomicU64>` ceiling
 //! lowered by every certified terminal outcome. After the synchronous epoch drains, the
 //! certified winner with minimum `(finish_work, WorkerId)` is selected, worker [`ClockDelta`]s
 //! are merged in ascending [`WorkerId`] order with losing work clamped at the winning mark,
@@ -16,7 +17,8 @@ use milp_core::clock::{
 use milp_core::coord::WorkerId;
 use milp_core::exec::{Execution, WorkerCount};
 
-use super::dispatch::SimplexEngine;
+use super::barrier_run::solve_with_barrier;
+use super::dispatch::{EngineChoice, SimplexEngine};
 use super::{LpOutcome, Session};
 use crate::simplex::{EdgeWeightEngine, EngineState};
 use crate::types::{Col, Error, Position, RunControl, RunLimits, Stage, StopKind, Tallies};
@@ -46,15 +48,21 @@ struct WorkerReport {
 
 /// Returns the deterministic concurrent engine roster for `workers`.
 #[must_use]
-pub(super) fn worker_roster(workers: WorkerCount) -> Vec<SimplexEngine> {
-    if workers.get() >= 2 {
-        vec![SimplexEngine::Dual, SimplexEngine::Primal]
+pub(super) fn worker_roster(workers: WorkerCount) -> Vec<EngineChoice> {
+    if workers.get() >= 3 {
+        vec![
+            EngineChoice::Dual,
+            EngineChoice::Primal,
+            EngineChoice::Barrier,
+        ]
+    } else if workers.get() >= 2 {
+        vec![EngineChoice::Dual, EngineChoice::Primal]
     } else {
-        vec![SimplexEngine::Dual]
+        vec![EngineChoice::Dual]
     }
 }
 
-/// Executes a deterministic concurrent `(Dual, Primal)` race, installing the winning warm
+/// Executes a deterministic concurrent race, installing the winning warm
 /// basis, iterate, and edge weights directly back into `session`.
 /// # Errors
 /// Returns [`Error`] if epoch execution fails or an unrecoverable/invariant error occurs.
@@ -72,10 +80,10 @@ pub(super) fn solve_concurrent(
     }
     let roster = worker_roster(exec.workers());
     if roster.len() <= 1 {
-        let Some(&engine) = roster.first() else {
+        let Some(&choice) = roster.first() else {
             return Err(Error::DimensionMismatch);
         };
-        return session.solve_single(engine, control);
+        return run_choice(session, choice, control);
     }
 
     let roster_u16 = u16::try_from(roster.len()).map_err(|_| Error::DimensionMismatch)?;
@@ -132,9 +140,21 @@ pub(super) fn solve_concurrent(
     reduce_reports(session, reports, weights, control)
 }
 
+fn run_choice(
+    session: &mut Session,
+    choice: EngineChoice,
+    control: &mut RunControl<'_>,
+) -> Result<LpOutcome, Error> {
+    match choice {
+        EngineChoice::Dual => session.solve_single(SimplexEngine::Dual, control),
+        EngineChoice::Primal => session.solve_single(SimplexEngine::Primal, control),
+        EngineChoice::Barrier => solve_with_barrier(session, control),
+    }
+}
+
 fn run_worker(
     worker: WorkerId,
-    engine: SimplexEngine,
+    choice: EngineChoice,
     template: &Session,
     cfg: &RaceConfig<'_>,
 ) -> WorkerReport {
@@ -144,7 +164,7 @@ fn run_worker(
     };
     let mut control = RunControl::new(&mut clock, cfg.limits).with_ceiling(cfg.ceiling);
     let mut forked = template.fork();
-    let result = forked.solve_single(engine, &mut control);
+    let result = run_choice(&mut forked, choice, &mut control);
     let finish_work = control.clock().now().get();
     if matches!(&result, Ok(outcome) if outcome.is_certified_terminal()) {
         // Store finish_work + 1 because RunControl stops on `now >= cap`; using `finish_work`

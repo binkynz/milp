@@ -105,6 +105,11 @@ impl<K: Key> EdgeWeightEngine<K> {
         })
     }
 
+    /// Marks weights uninitialized so the next simplex call recomputes them for a fresh basis.
+    pub(crate) const fn invalidate(&mut self) {
+        self.initialized = false;
+    }
+
     /// Returns `true` when weights have never been initialized or dimensions changed.
     #[must_use]
     pub(super) fn needs_init(&self, len: usize, col_count: u32) -> bool {

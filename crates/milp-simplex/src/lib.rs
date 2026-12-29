@@ -7,7 +7,9 @@
 //!   dense trailing fallback, Forrest-Tomlin row-eta updates, and hyper-sparse `FTRAN`/`BTRAN`.
 //! - [`mod@presolve`]: exact-recoverable LP presolve pipeline, postsolve stack, and basis map.
 //! - [`simplex`]: primal, dual, and sifting simplex engines over shared pricing, ratio, weight,
-//!   overlay, transactional pivot, and loop-schedule primitives.
+//!   overlay, transactional pivot, crossover, and loop-schedule primitives.
+//! - [`barrier`]: homogeneous self-dual (HSD) Mehrotra predictor-corrector interior-point solver
+//!   over sparse `LDL^T` normal equations with dense-column SMW updates.
 //! - [`cert`]: generic exact verification over [`milp_exact::ExactScalar`], continued-fraction
 //!   rational reconstruction, exact basis linear solves, and self-checking certificates.
 //! - [`session`]: persistent warm-start [`Session`], [`LpOutcome`], [`ProbeCheckpoint`],
@@ -17,6 +19,7 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod barrier;
 pub mod basis;
 pub mod cert;
 pub mod lp;
@@ -25,6 +28,7 @@ pub mod session;
 pub mod simplex;
 pub mod types;
 
+pub use self::barrier::solve_barrier;
 pub use self::basis::{Basis, BasisSnapshot, Partition, Status};
 pub use self::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate,
@@ -39,10 +43,11 @@ pub use self::presolve::{
 };
 pub use self::session::{LpOutcome, ProbeCheckpoint, Session, TableauView, solve};
 pub use self::simplex::{
-    ColumnView, EdgeWeightEngine, EngineState, Iterate, PhaseOutcome, RatioScratch,
-    SimplexWorkspace, SolveContext, WeightState, solve_dual, solve_primal, solve_sifting,
+    ColumnView, CrossoverCleanup, CrossoverOutcome, EdgeWeightEngine, EngineState, Iterate,
+    PhaseOutcome, RatioScratch, SimplexWorkspace, SolveContext, WeightState, crossover,
+    crossover_from_barrier, solve_dual, solve_primal, solve_sifting,
 };
 pub use self::types::{
-    Coeff, Col, ColumnKind, CutId, Error, LpCol, LpRow, Policy, Position, RunControl, RunLimits,
-    Stage, StopKind, Tallies,
+    BarrierOutcome, BarrierPoint, Coeff, Col, ColumnKind, CutId, Error, LpCol, LpRow, Policy,
+    Position, RunControl, RunLimits, Stage, StopKind, Tallies,
 };

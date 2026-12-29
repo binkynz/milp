@@ -1,5 +1,6 @@
 //! Foundational rank-0 vocabulary: errors, [`Coeff`], typed slots, flat [`Policy`], and [`RunControl`].
 
+mod barrier;
 mod coeff;
 mod control;
 mod error;
@@ -8,6 +9,7 @@ mod slot;
 #[cfg(test)]
 mod tests;
 
+pub use self::barrier::{BarrierOutcome, BarrierPoint};
 pub use self::coeff::Coeff;
 pub use self::control::{RunControl, RunLimits, StopKind, Tallies};
 pub use self::error::{Error, Stage};

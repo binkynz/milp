@@ -4,7 +4,8 @@ use milp_core::exec::WorkerCount;
 
 use crate::types::{EngineKind, Policy, SolveStrategy};
 
-/// Problem-size threshold enabling automatic concurrent dual/primal dispatch on `W >= 2`.
+/// Problem-size threshold enabling automatic concurrent dispatch (`Dual`/`Primal` on `W == 2`,
+/// `Dual`/`Primal`/`Barrier` on `W >= 3`).
 pub(super) const AUTO_CONCURRENT_DIM: usize = 3_000;
 
 /// Simplex engine variant scheduled by the session dispatcher.
@@ -27,11 +28,24 @@ impl SimplexEngine {
     }
 }
 
+/// Engine variant scheduled inside a concurrent race roster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum EngineChoice {
+    /// Two-phase dual simplex.
+    Dual,
+    /// Two-phase primal simplex.
+    Primal,
+    /// Interior-point barrier solver with crossover and simplex cleanup.
+    Barrier,
+}
+
 /// Top-level execution plan chosen for one solve call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SolvePlan {
     /// Execute a single simplex engine on the caller's thread.
     Single(SimplexEngine),
+    /// Execute the interior-point barrier method with crossover and simplex fallback.
+    Barrier,
     /// Run a deterministic concurrent race across available workers.
     Concurrent,
 }
@@ -66,6 +80,10 @@ pub(super) const fn plan(profile: LpProfile, policy: &Policy, workers: WorkerCou
         } else {
             SolvePlan::Single(SimplexEngine::Dual)
         };
+    }
+
+    if matches!(policy.strategy(), SolveStrategy::Barrier) {
+        return SolvePlan::Barrier;
     }
 
     let max_dim = if profile.rows >= profile.cols {

@@ -1,0 +1,307 @@
+//! Direction storage, step-length ratio tests, complementarity projection, and single-layer
+//! outer KKT iterative refinement helpers for [`super::hsd_step::StepState`].
+
+use milp_core::clock::{CounterFamily, Ops};
+use milp_core::units::Peak;
+use milp_core::util::{f64_max, f64_min, usize_to_u64};
+
+use super::cholesky::{CholeskyWork, NumericFactor};
+use super::hsd_space::{HsdPoint, apply_normal_op};
+use super::standard::{StandardForm, VarKind};
+use super::symbolic::SymbolicFactor;
+use crate::types::{Error, RunControl, Stage};
+
+const MAX_REFINE_ITERS: usize = 3;
+const REFINE_REL_TOL: f64 = 1e-12;
+
+/// Primal/dual Newton direction in full HSD variable space.
+#[derive(Clone, Debug)]
+pub(super) struct StepDirection {
+    pub(super) dx: Vec<f64>,
+    pub(super) dw: Vec<f64>,
+    pub(super) dy: Vec<f64>,
+    pub(super) dz: Vec<f64>,
+    pub(super) dv: Vec<f64>,
+    pub(super) dtau: f64,
+    pub(super) dkappa: f64,
+}
+
+impl StepDirection {
+    /// Allocates reusable direction buffers sized for `std_lp`.
+    #[must_use]
+    pub(super) fn new(std_lp: &StandardForm) -> Self {
+        Self {
+            dx: vec![0.0; std_lp.col_count()],
+            dw: vec![0.0; std_lp.boxed_count()],
+            dy: vec![0.0; std_lp.row_count],
+            dz: vec![0.0; std_lp.col_count()],
+            dv: vec![0.0; std_lp.boxed_count()],
+            dtau: 0.0,
+            dkappa: 0.0,
+        }
+    }
+}
+
+/// Reusable iterative-refinement scratch arrays.
+#[derive(Clone, Debug)]
+pub(super) struct RefineBuffers {
+    op: Vec<f64>,
+    res: Vec<f64>,
+    ds: Vec<f64>,
+}
+
+impl RefineBuffers {
+    #[must_use]
+    pub(super) fn new(dim: usize) -> Self {
+        Self {
+            op: vec![0.0; dim],
+            res: vec![0.0; dim],
+            ds: vec![0.0; dim],
+        }
+    }
+
+    /// Single-layer outer KKT iterative refinement directly against unfactored `A, D, reg_d`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "disjoint borrows avoid packing scratch buffers into factor state"
+    )]
+    pub(super) fn solve_refined(
+        &mut self,
+        std_lp: &StandardForm,
+        symbolic: &SymbolicFactor,
+        numeric: &NumericFactor,
+        chol_work: &mut CholeskyWork,
+        diag_d: &[f64],
+        reg_d: f64,
+        rhs: &[f64],
+        sol: &mut [f64],
+        control: &mut RunControl<'_>,
+    ) -> Result<(), Error> {
+        numeric.solve(std_lp, symbolic, rhs, sol, chol_work)?;
+        let solve_ops = usize_to_u64(symbolic.l_nnz().saturating_mul(2).max(symbolic.dim));
+        if !control.charge_ops(CounterFamily::Factorisation, Ops::new(solve_ops)) {
+            return Err(Error::LimitReached);
+        }
+
+        let mut rhs_peak = Peak::ZERO;
+        for &r in rhs {
+            rhs_peak.raise(r.abs());
+        }
+        let tol = REFINE_REL_TOL * (1.0 + rhs_peak.get());
+        let mut prev_res = f64::INFINITY;
+
+        for _ in 0..MAX_REFINE_ITERS {
+            apply_normal_op(std_lp, diag_d, reg_d, sol, &mut self.op)?;
+            let mut peak = Peak::ZERO;
+            for ((dst, &b), &ax) in self.res.iter_mut().zip(rhs).zip(&self.op) {
+                let err = b - ax;
+                *dst = err;
+                peak.raise(err.abs());
+            }
+            let norm = peak.get();
+            if !norm.is_finite()
+                || norm.total_cmp(&tol).is_le()
+                || norm.total_cmp(&prev_res).is_ge()
+            {
+                break;
+            }
+            prev_res = norm;
+            numeric.solve(std_lp, symbolic, &self.res, &mut self.ds, chol_work)?;
+            if !control.charge_ops(CounterFamily::Factorisation, Ops::new(solve_ops)) {
+                return Err(Error::LimitReached);
+            }
+            if self.ds.iter().any(|v| !v.is_finite()) {
+                break;
+            }
+            for (dst, &ds) in sol.iter_mut().zip(&self.ds) {
+                *dst += ds;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn build_scaling(
+    std_lp: &StandardForm,
+    pt: &HsdPoint,
+    reg_p: f64,
+    diag_d: &mut [f64],
+    c_hat_out: &mut [f64],
+) -> Result<f64, Error> {
+    let mut boxed_tau_term = 0.0_f64;
+    for (j, ((&kind, &cj), (&xj, &zj))) in std_lp
+        .kinds
+        .iter()
+        .zip(&std_lp.costs)
+        .zip(pt.x.iter().zip(&pt.z))
+        .enumerate()
+    {
+        let (theta, c_hat) = match kind {
+            VarKind::Lower => {
+                if xj.total_cmp(&0.0).is_le() || zj.total_cmp(&0.0).is_le() {
+                    return Err(Error::NumericalFailure {
+                        stage: Stage::Barrier,
+                    });
+                }
+                (zj / xj + reg_p, cj)
+            }
+            VarKind::Boxed { upper, box_idx } => {
+                let wk = *pt.w.get(box_idx).ok_or(Error::DimensionMismatch)?;
+                let vk = *pt.v.get(box_idx).ok_or(Error::DimensionMismatch)?;
+                if xj.total_cmp(&0.0).is_le()
+                    || zj.total_cmp(&0.0).is_le()
+                    || wk.total_cmp(&0.0).is_le()
+                    || vk.total_cmp(&0.0).is_le()
+                {
+                    return Err(Error::NumericalFailure {
+                        stage: Stage::Barrier,
+                    });
+                }
+                let ratio_u = vk / wk;
+                boxed_tau_term += ratio_u * upper * upper;
+                (zj / xj + ratio_u + reg_p, cj - ratio_u * upper)
+            }
+            VarKind::Free => (reg_p, cj),
+        };
+        let dj = 1.0 / theta;
+        if !dj.is_finite() || dj.total_cmp(&0.0).is_le() {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Barrier,
+            });
+        }
+        *diag_d.get_mut(j).ok_or(Error::DimensionMismatch)? = dj;
+        *c_hat_out.get_mut(j).ok_or(Error::DimensionMismatch)? = c_hat;
+    }
+    Ok(boxed_tau_term)
+}
+
+pub(super) fn compute_dx_component(
+    std_lp: &StandardForm,
+    diag_d: &[f64],
+    y_vec: &[f64],
+    d_rhs: &[f64],
+    out: &mut [f64],
+) -> Result<(), Error> {
+    for (j, ((dst, &dj), &rj)) in out.iter_mut().zip(diag_d).zip(d_rhs).enumerate() {
+        let (rows, coeffs) = std_lp.col(j)?;
+        let mut aty = 0.0_f64;
+        for (&r, &a) in rows.iter().zip(coeffs) {
+            aty += a * (*y_vec.get(r.index()).ok_or(Error::DimensionMismatch)?);
+        }
+        *dst = dj * (aty - rj);
+    }
+    Ok(())
+}
+
+pub(super) fn max_step_lengths(
+    std_lp: &StandardForm,
+    pt: &HsdPoint,
+    dir: &StepDirection,
+    frac: f64,
+) -> (f64, f64) {
+    let mut ap = 1.0_f64;
+    let mut ad = 1.0_f64;
+    for ((&kind, (&xj, &zj)), (&dxj, &dzj)) in std_lp
+        .kinds
+        .iter()
+        .zip(pt.x.iter().zip(&pt.z))
+        .zip(dir.dx.iter().zip(&dir.dz))
+    {
+        if matches!(kind, VarKind::Free) {
+            continue;
+        }
+        if dxj.total_cmp(&0.0).is_lt() {
+            ap = f64_min(ap, -xj / dxj);
+        }
+        if dzj.total_cmp(&0.0).is_lt() {
+            ad = f64_min(ad, -zj / dzj);
+        }
+    }
+    for ((&wk, &vk), (&dwk, &dvk)) in pt.w.iter().zip(&pt.v).zip(dir.dw.iter().zip(&dir.dv)) {
+        if dwk.total_cmp(&0.0).is_lt() {
+            ap = f64_min(ap, -wk / dwk);
+        }
+        if dvk.total_cmp(&0.0).is_lt() {
+            ad = f64_min(ad, -vk / dvk);
+        }
+    }
+    if dir.dtau.total_cmp(&0.0).is_lt() {
+        ap = f64_min(ap, -pt.tau / dir.dtau);
+    }
+    if dir.dkappa.total_cmp(&0.0).is_lt() {
+        ad = f64_min(ad, -pt.kappa / dir.dkappa);
+    }
+    (
+        f64_min(f64_max(frac * ap, 0.0), 1.0),
+        f64_min(f64_max(frac * ad, 0.0), 1.0),
+    )
+}
+
+pub(super) fn projected_mu(
+    std_lp: &StandardForm,
+    pt: &HsdPoint,
+    dir: &StepDirection,
+    ap: f64,
+    ad: f64,
+) -> Result<f64, Error> {
+    let mut sum = f64_max(pt.tau + ap * dir.dtau, 0.0) * f64_max(pt.kappa + ad * dir.dkappa, 0.0);
+    for ((&kind, (&xj, &zj)), (&dxj, &dzj)) in std_lp
+        .kinds
+        .iter()
+        .zip(pt.x.iter().zip(&pt.z))
+        .zip(dir.dx.iter().zip(&dir.dz))
+    {
+        if !matches!(kind, VarKind::Free) {
+            sum += f64_max(xj + ap * dxj, 0.0) * f64_max(zj + ad * dzj, 0.0);
+        }
+    }
+    for ((&wk, &vk), (&dwk, &dvk)) in pt.w.iter().zip(&pt.v).zip(dir.dw.iter().zip(&dir.dv)) {
+        sum += f64_max(wk + ap * dwk, 0.0) * f64_max(vk + ad * dvk, 0.0);
+    }
+    let count = HsdPoint::comp_count(std_lp);
+    Ok(sum / f64::from(u32::try_from(count).map_err(|_| Error::DimensionMismatch)?))
+}
+
+pub(super) fn apply_step(
+    std_lp: &StandardForm,
+    pt: &mut HsdPoint,
+    dir: &StepDirection,
+    ap: f64,
+    ad: f64,
+) -> Result<(), Error> {
+    for (x, &dx) in pt.x.iter_mut().zip(&dir.dx) {
+        *x += ap * dx;
+    }
+    for (w, &dw) in pt.w.iter_mut().zip(&dir.dw) {
+        *w += ap * dw;
+    }
+    for (y, &dy) in pt.y.iter_mut().zip(&dir.dy) {
+        let next_y = *y + ad * dy;
+        if !next_y.is_finite() {
+            return Err(Error::NumericalFailure {
+                stage: Stage::Barrier,
+            });
+        }
+        *y = next_y;
+    }
+    for ((z, &dz), &kind) in pt.z.iter_mut().zip(&dir.dz).zip(&std_lp.kinds) {
+        if !matches!(kind, VarKind::Free) {
+            *z += ad * dz;
+        }
+    }
+    for (v, &dv) in pt.v.iter_mut().zip(&dir.dv) {
+        *v += ad * dv;
+    }
+    pt.tau += ap * dir.dtau;
+    pt.kappa += ad * dir.dkappa;
+    if !pt.tau.is_finite()
+        || !pt.kappa.is_finite()
+        || pt.tau.total_cmp(&0.0).is_le()
+        || pt.kappa.total_cmp(&0.0).is_le()
+    {
+        return Err(Error::NumericalFailure {
+            stage: Stage::Barrier,
+        });
+    }
+    Ok(())
+}

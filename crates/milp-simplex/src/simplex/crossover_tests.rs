@@ -1,0 +1,213 @@
+//! Unit tests verifying barrier-to-simplex crossover produces clean vertex bases certified
+//! through simplex cleanup on equality, ranged, free, and dense-column LPs.
+
+use milp_core::clock::{DetClock, FamilyWeights};
+use milp_core::coord::WorkerId;
+use milp_core::domain::{Endpoint, Interval, ObjSense};
+use milp_core::index::IndexVec;
+
+use super::{
+    CrossoverCleanup, CrossoverOutcome, EdgeWeightEngine, PhaseOutcome, SimplexWorkspace,
+    SolveContext, crossover_from_barrier, solve_dual, solve_primal,
+};
+use crate::basis::Status;
+use crate::lp::{Model, ScaledLp, Scaling, WorkingView};
+use crate::types::{BarrierPoint, Col, LpCol, LpRow, Policy, Position, RunControl, RunLimits};
+
+fn iv(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
+    let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
+    let h = hi.map_or(Endpoint::Unbounded, Endpoint::Finite);
+    Interval::new(l, h).expect("valid interval")
+}
+
+fn build_interior_point(lp: &ScaledLp, x_struct: &[f64], y_dual: &[f64]) -> BarrierPoint {
+    let var_count = lp.var_count();
+    let row_count = lp.row_count();
+    let mut primal = IndexVec::try_constant(var_count + row_count, 0.0).expect("primal");
+    let mut dual = IndexVec::try_constant(row_count, 0.0).expect("dual");
+    let mut rc = IndexVec::try_constant(var_count + row_count, 0.0).expect("rc");
+
+    for (i, &xv) in x_struct.iter().enumerate() {
+        let col = Col::new(u32::try_from(i).expect("u32"));
+        *primal.get_mut(col).expect("slot") = xv;
+    }
+    for (r, &yv) in y_dual.iter().enumerate() {
+        let lp_row = LpRow::new(u32::try_from(r).expect("u32"));
+        *dual.get_mut(lp_row).expect("slot") = yv;
+        let (cols, vals) = lp.row(lp_row).expect("row");
+        let mut act = 0.0_f64;
+        for (&lp_col, &a) in cols.iter().zip(vals) {
+            act += a * (*primal.get(Col::new(lp_col.get())).expect("x"));
+        }
+        let log_col = Col::new(u32::try_from(var_count + r).expect("u32"));
+        *primal.get_mut(log_col).expect("log") = act;
+        *rc.get_mut(log_col).expect("rc_log") = yv;
+    }
+    for j in 0..var_count {
+        let lp_col = LpCol::new(u32::try_from(j).expect("u32"));
+        let col = Col::new(lp_col.get());
+        let mut val = lp.min_cost(col).expect("cost");
+        let (rows, vals) = lp.col(lp_col).expect("col");
+        for (&lp_row, &a) in rows.iter().zip(vals) {
+            val -= a * (*dual.get(lp_row).expect("y"));
+        }
+        *rc.get_mut(col).expect("rc") = val;
+    }
+    BarrierPoint::new(primal, dual, rc, 0.0, 0.0, 0.0).expect("valid barrier point")
+}
+
+fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (PhaseOutcome, f64) {
+    let policy = Policy::new();
+    let view = WorkingView::from_model(model);
+    let scaling = Scaling::compute(
+        view,
+        policy.scaling(),
+        policy.scale_max_exp(),
+        policy.scale_max_passes(),
+    )
+    .expect("scaling");
+    let lp = ScaledLp::materialize(view, &scaling).expect("scaled");
+    let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+
+    let scaled_x: Vec<f64> = x_struct
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            let col = LpCol::new(u32::try_from(i).expect("u32"));
+            let exp = i32::from(scaling.col_exp(col).expect("exp"));
+            milp_exact::dyadic::mul_pow2(x, -exp)
+        })
+        .collect();
+    let scaled_y: Vec<f64> = y_dual
+        .iter()
+        .enumerate()
+        .map(|(r, &y)| {
+            let row = LpRow::new(u32::try_from(r).expect("u32"));
+            let r_exp = i32::from(scaling.row_exp(row).expect("r_exp"));
+            let c_exp = i32::from(scaling.cost_exp());
+            milp_exact::dyadic::mul_pow2(y, c_exp - r_exp)
+        })
+        .collect();
+    let pt = build_interior_point(&lp, &scaled_x, &scaled_y);
+
+    let ctx = SolveContext::new(&lp, view, &policy).with_cost_exp(scaling.cost_exp());
+    let mut ws = SimplexWorkspace::new();
+    let (mut state, xover) =
+        crossover_from_barrier(ctx, &pt, &mut ws, &mut ctrl).expect("crossover");
+    let CrossoverOutcome::Ready(cleanup) = xover else {
+        panic!("expected Ready crossover, got {xover:?}");
+    };
+    state.basis.partition().validate().expect("valid bijection");
+    assert!(
+        state
+            .basis
+            .partition()
+            .col_status()
+            .iter()
+            .all(|(_, st)| !matches!(st, Status::SuperBasic)),
+        "expected zero SuperBasic columns after Ready crossover"
+    );
+
+    let col_u32 = u32::try_from(model.col_count()).expect("col_u32");
+    let phase = match cleanup {
+        CrossoverCleanup::Primal => {
+            let mut w = EdgeWeightEngine::new(
+                policy.pricing(),
+                model.col_count(),
+                col_u32,
+                policy.min_edge_weight(),
+            )
+            .expect("weights");
+            solve_primal(ctx, &mut state, &mut w, &mut ws, &mut ctrl).expect("primal")
+        }
+        CrossoverCleanup::Dual => {
+            let mut w = EdgeWeightEngine::<Position>::new(
+                policy.pricing(),
+                model.row_count(),
+                col_u32,
+                policy.min_edge_weight(),
+            )
+            .expect("weights");
+            solve_dual(ctx, &mut state, &mut w, &mut ws, &mut ctrl).expect("dual")
+        }
+    };
+    let scaled_obj: f64 = (0..model.var_count())
+        .map(|i| {
+            let col = Col::new(u32::try_from(i).expect("u32"));
+            let c = lp.min_cost(col).expect("cost");
+            let x = *state.iterate.primal.get(col).expect("x");
+            c * x
+        })
+        .sum();
+    let obj = milp_exact::dyadic::mul_pow2(scaled_obj, -i32::from(scaling.cost_exp()));
+    (phase, obj)
+}
+
+#[test]
+fn crossover_handles_equality_ranged_and_free_variables() {
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = b.add_var(iv(Some(0), Some(5)), -3).expect("x0");
+    let x1 = b.add_var(iv(None, None), 1).expect("x1");
+    let x2 = b.add_var(iv(Some(0), None), 2).expect("x2");
+    let _ = b
+        .add_row_with_entries(iv(Some(4), Some(4)), &[(x0, 1), (x1, 1)])
+        .expect("eq");
+    let _ = b
+        .add_row_with_entries(iv(Some(1), Some(6)), &[(x1, 1), (x2, 1)])
+        .expect("ranged");
+    let model = b.build().expect("model");
+
+    // Strictly interior feasible point: x0 = 2.5, x1 = 1.5, x2 = 2.0 (eq = 4, ranged = 3.5).
+    let (phase, obj) = run_crossover_cleanup(&model, &[2.5, 1.5, 2.0], &[0.0, 0.0]);
+    assert_eq!(phase, PhaseOutcome::Optimal);
+    assert!((obj - (-12.0)).abs() < 1e-6, "obj={obj}");
+}
+
+#[test]
+fn crossover_handles_dense_column_lp() {
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let rows = 36;
+    let mut xs = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        xs.push(b.add_var(iv(Some(0), Some(10)), -1).expect("x"));
+    }
+    let dense = b.add_var(iv(Some(0), Some(10)), -2).expect("dense");
+    for (i, &xi) in xs.iter().enumerate() {
+        let mut entries = vec![(xi, 1), (dense, 1)];
+        if let Some(prev) = i.checked_sub(1).and_then(|idx| xs.get(idx)) {
+            entries.push((*prev, 1));
+        }
+        let _ = b
+            .add_row_with_entries(iv(None, Some(5)), &entries)
+            .expect("row");
+    }
+    let model = b.build().expect("model");
+
+    // Strictly interior point: every x_i = 1.0, dense = 1.0 (row activities 2 or 3 <= 5).
+    let x_struct = vec![1.0_f64; rows + 1];
+    let y_dual = vec![0.0_f64; rows];
+    let (phase, obj) = run_crossover_cleanup(&model, &x_struct, &y_dual);
+    assert_eq!(phase, PhaseOutcome::Optimal);
+    assert!((obj - (-90.0)).abs() < 1e-6, "obj={obj}");
+}
+
+#[test]
+fn crossover_repairs_singular_basis_without_leaving_superbasics() {
+    // Two identical equality rows force a singular basis slot when both structural variables
+    // are driven into the basis; post-snap RestingBound repair must leave zero SuperBasics.
+    let mut b = Model::builder().with_sense(ObjSense::Minimize);
+    let x0 = b.add_var(iv(Some(0), Some(5)), -1).expect("x0");
+    let x1 = b.add_var(iv(Some(0), Some(5)), -2).expect("x1");
+    let _ = b
+        .add_row_with_entries(iv(Some(3), Some(3)), &[(x0, 1), (x1, 1)])
+        .expect("eq0");
+    let _ = b
+        .add_row_with_entries(iv(Some(3), Some(3)), &[(x0, 1), (x1, 1)])
+        .expect("eq1");
+    let model = b.build().expect("model");
+
+    let (phase, obj) = run_crossover_cleanup(&model, &[1.5, 1.5], &[0.0, 0.0]);
+    assert_eq!(phase, PhaseOutcome::Optimal);
+    assert!((obj - (-6.0)).abs() < 1e-6, "obj={obj}");
+}

@@ -5,6 +5,11 @@
 //! [`PhaseOutcome`] results with optional sparse ray hints so callers can verify and reconstruct
 //! exact proofs without coupling the hot pivot loops to exact arithmetic.
 
+mod crossover;
+mod crossover_dual;
+mod crossover_push;
+#[cfg(test)]
+mod crossover_tests;
 mod dual;
 mod dual_bounds;
 mod dual_restore;
@@ -30,6 +35,7 @@ use milp_core::index::{BitSet, Worklist};
 use milp_core::sparse::Scattered;
 use milp_core::util::f64_max;
 
+pub use self::crossover::{CrossoverCleanup, CrossoverOutcome, crossover, crossover_from_barrier};
 pub use self::dual::solve_dual;
 pub use self::iterate::Iterate;
 pub use self::primal::solve_primal;
@@ -291,6 +297,27 @@ fn classify_error(err: Error, control: &RunControl<'_>) -> Result<PhaseOutcome, 
         )),
         Error::SingularBasis | Error::NumericalFailure { .. } => {
             Ok(PhaseOutcome::Breakdown(Stage::Solve))
+        }
+        Error::Invariant(_)
+        | Error::Sparse(_)
+        | Error::Capacity(_)
+        | Error::DimensionMismatch
+        | Error::InvalidPolicy(_)
+        | Error::InvalidModel(_)
+        | Error::InvalidBound(_)
+        | Error::ExactOverflow
+        | Error::InvalidCertificate(_) => Err(err),
+    }
+}
+
+/// Maps recoverable crossover errors to terminal [`CrossoverOutcome`] variants.
+fn classify_error_stop(err: Error, control: &RunControl<'_>) -> Result<CrossoverOutcome, Error> {
+    match err {
+        Error::LimitReached => Ok(CrossoverOutcome::Stopped(
+            control.stop_reason().unwrap_or(StopKind::IterLimit),
+        )),
+        Error::SingularBasis | Error::NumericalFailure { .. } => {
+            Ok(CrossoverOutcome::Breakdown(Stage::Barrier))
         }
         Error::Invariant(_)
         | Error::Sparse(_)

@@ -663,3 +663,87 @@ fn session_certifies_with_bigint_escalation() {
         .expect("verify");
     assert_eq!(cert.objective(), &CertValue::from_i64(-2));
 }
+
+#[test]
+fn barrier_strategy_certifies_optimal_infeasible_and_unbounded() {
+    let barrier_pol = Policy::new()
+        .with_strategy(SolveStrategy::Barrier)
+        .with_engine(EngineKind::Auto);
+    let exec = Execution::Inline;
+
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let opt = solve(&small_lp(), &barrier_pol, &exec, &mut ctrl).expect("opt");
+    assert!(matches!(opt, LpOutcome::Optimal(_)));
+    let expected = CertValue::from_value(
+        milp_exact::value::Value::new(
+            milp_exact::wide::Wide::from_i64(-8),
+            milp_exact::wide::Wide::from_i64(3),
+        )
+        .expect("valid -8/3"),
+    );
+    assert_eq!(opt.objective(), Some(&expected));
+
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let inf = solve(&infeasible_lp(), &barrier_pol, &exec, &mut ctrl).expect("inf");
+    assert!(matches!(inf, LpOutcome::Infeasible(_)));
+
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = run_control_unbounded(&mut clock);
+    let unb = solve(&unbounded_lp(), &barrier_pol, &exec, &mut ctrl).expect("unb");
+    assert!(matches!(unb, LpOutcome::Unbounded(_)));
+}
+
+#[test]
+fn solve_with_barrier_invalidates_stale_edge_weights() {
+    let model = small_lp();
+    let dual_pol = Policy::new()
+        .with_strategy(SolveStrategy::Auto)
+        .with_engine(EngineKind::Dual);
+    let mut session = Session::new(model, dual_pol).expect("session");
+    let exec = Execution::Inline;
+
+    // Warm up session so dual/primal edge weights are initialized against a simplex basis.
+    let mut c1 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct1 = run_control_unbounded(&mut c1);
+    let first = session.solve(&exec, &mut ct1).expect("first");
+    assert!(matches!(first, LpOutcome::Optimal(_)));
+
+    // Run barrier + crossover directly on the same session carrying stale initialized weights.
+    let mut c2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ct2 = run_control_unbounded(&mut c2);
+    let second = super::barrier_run::solve_with_barrier(&mut session, &mut ct2).expect("barrier");
+    let expected = CertValue::from_value(
+        milp_exact::value::Value::new(
+            milp_exact::wide::Wide::from_i64(-8),
+            milp_exact::wide::Wide::from_i64(3),
+        )
+        .expect("valid -8/3"),
+    );
+    assert_eq!(second.objective(), Some(&expected));
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn three_worker_concurrent_race_includes_barrier_and_is_deterministic() {
+    let model = small_lp();
+    let w3 = WorkerCount::new(3).expect("w3");
+    let exec3 = Execution::Dedicated(w3);
+    assert_eq!(super::concurrent::worker_roster(w3).len(), 3);
+    let auto_pol = Policy::new()
+        .with_strategy(SolveStrategy::Auto)
+        .with_engine(EngineKind::Auto);
+    let run = || {
+        let mut s = Session::new(model.clone(), auto_pol).expect("session");
+        let mut c = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+        let mut ct = run_control_unbounded(&mut c);
+        let res = super::concurrent::solve_concurrent(&mut s, &exec3, &mut ct).expect("race");
+        (res, *ct.tallies())
+    };
+    let (r1, t1) = run();
+    let (r2, t2) = run();
+    assert_eq!(r1, r2);
+    assert_eq!(t1, t2);
+    assert!(matches!(r1, LpOutcome::Optimal(_)));
+}
