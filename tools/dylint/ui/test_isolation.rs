@@ -2,12 +2,6 @@
 
 #[cfg(test)]
 mod allowed_tests {
-    #[allow(clippy::too_many_arguments)]
-    fn ok_clippy_allow_in_test_mod() {}
-
-    #[expect(clippy::too_many_lines)]
-    fn ok_clippy_expect_in_test_mod() {}
-
     struct TestStruct {
         #[cfg(test)]
         field: u32,
@@ -26,7 +20,6 @@ mod allowed_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::cognitive_complexity)]
 fn allowed_test_fn() {
     #[cfg(test)]
     let value = 1u32;
@@ -34,25 +27,35 @@ fn allowed_test_fn() {
 }
 
 #[test]
-#[expect(clippy::struct_excessive_bools)]
 fn allowed_attr_test_fn() {
     #[cfg(test)]
     let value = 1u32;
     let _ = value;
 }
 
-struct AllowedNotTest {
-    #[cfg(not(test))]
+#[cfg(test)]
+struct AllowedTestStruct {
+    #[cfg(test)]
     field: u32,
 }
 
-fn allowed_nested_items() {
-    #[cfg(test)]
-    mod nested_mod {}
+#[allow(clippy::too_many_arguments)]
+fn allowed_clippy_too_many_arguments() {}
 
-    #[cfg(test)]
-    fn nested_fn() {}
-}
+#[expect(clippy::too_many_arguments, reason = "ui test")]
+fn allowed_clippy_expect_with_reason() {}
+
+#[expect(clippy::too_many_lines)]
+fn allowed_clippy_too_many_lines() {}
+
+#[allow(clippy::cognitive_complexity)]
+fn allowed_clippy_cognitive_complexity() {}
+
+#[expect(clippy::struct_excessive_bools)]
+struct AllowedClippyStructBools;
+
+#[cfg_attr(dylint_lib = "other_dylint", allow(dead_code))]
+fn allowed_other_dylint_lib() {}
 
 struct BadStruct {
     #[cfg(test)]
@@ -121,10 +124,10 @@ impl BadMethodCarrier {
     fn helper(&self) {}
 }
 
-#[cfg_attr(dylint_lib = "milp_dylint", expect(dead_code))]
+#[cfg_attr(dylint_lib = "sample_dylint", expect(dead_code))]
 fn bad_dylint_expect() {}
 
-#[cfg_attr(dylint_lib = "milp_dylint", allow(dead_code))]
+#[cfg_attr(dylint_lib = "sample_dylint", allow(dead_code))]
 fn bad_dylint_allow() {}
 
 fn bad_cfg_attr_stmt() {
@@ -133,25 +136,38 @@ fn bad_cfg_attr_stmt() {
     let _ = 0u32;
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bad_clippy_too_many_arguments() {}
+union BadUnion {
+    #[cfg(test)]
+    debug_bits: u32,
+    real: u32,
+}
 
-#[expect(clippy::too_many_lines)]
-fn bad_clippy_too_many_lines() {}
+struct BadAsymmetricFields {
+    #[cfg(not(test))]
+    prod_only: u32,
+    #[cfg(any(test, unix))]
+    any_field: u32,
+    real: u32,
+}
 
-#[allow(clippy::cognitive_complexity)]
-fn bad_clippy_cognitive_complexity() {}
+#[cfg_attr(all(dylint_lib = "sample_dylint", unix), allow(dead_code))]
+fn bad_dylint_all() {}
 
-#[expect(clippy::struct_excessive_bools)]
-struct BadClippyStructBools;
+#[cfg_attr(any(dylint_lib = "sample_dylint", unix), expect(dead_code))]
+fn bad_dylint_any() {}
 
-#[cfg_attr(unix, allow(clippy::too_many_arguments))]
-fn bad_cfg_attr_clippy_allow() {}
+#[cfg_attr(dylint_lib = "sample_dylint", cfg_attr(unix, allow(dead_code)))]
+fn bad_dylint_nested_cfg_attr() {}
 
-#[cfg_attr(all(), expect(clippy::cognitive_complexity))]
-fn bad_cfg_attr_clippy_expect() {}
+#[cfg_attr(not(any(test, unix)), allow(dead_code))]
+fn bad_not_any_test_allow() {}
 
-#[cfg_attr(unix, cfg_attr(any(unix, windows), allow(clippy::struct_excessive_bools)))]
-struct BadNestedCfgAttrClippy;
+fn allowed_nested_items() {
+    #[cfg(test)]
+    mod nested_mod {}
+
+    #[cfg(test)]
+    fn nested_fn() {}
+}
 
 fn main() {}

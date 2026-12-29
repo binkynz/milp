@@ -1,0 +1,67 @@
+error: module `base` (layer 0) must not import from `mid_a` (layer 1)
+  --> $DIR/layer_dag_strict.rs:7:9
+   |
+LL |         use crate::engine::mid_a::MidA;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: base(0) <- {mid_a, mid_b}(1) <- top(2) <- api(3)
+   = note: `#[deny(module_layers)]` on by default
+
+error: module `base` (layer 0) must not import from `api` (layer 3)
+  --> $DIR/layer_dag_strict.rs:8:9
+   |
+LL |         use crate::api::Api;
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: base(0) <- {mid_a, mid_b}(1) <- top(2) <- api(3)
+
+error: module `mid_a` (layer 1) must not import from `mid_b` (layer 1)
+  --> $DIR/layer_dag_strict.rs:14:9
+   |
+LL |         use crate::engine::mid_b::MidB;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: base(0) <- {mid_a, mid_b}(1) <- top(2) <- api(3)
+
+error: module `mid_a` (layer 1) must not import from `top` (layer 2)
+  --> $DIR/layer_dag_strict.rs:15:9
+   |
+LL |         use crate::engine::top::Top;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: base(0) <- {mid_a, mid_b}(1) <- top(2) <- api(3)
+
+error: module `top` (layer 2) must not import from `api` (layer 3)
+  --> $DIR/layer_dag_strict.rs:29:9
+   |
+LL |         use crate::api::Api;
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: base(0) <- {mid_a, mid_b}(1) <- top(2) <- api(3)
+
+error: module `top` (layer 2) must not reference `api` (layer 3)
+  --> $DIR/layer_dag_strict.rs:32:27
+   |
+LL |         fn inline_bad(_: &crate::api::Api) {}
+   |                           ^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must strictly follow downward layer order: base(0) <- {mid_a, mid_b}(1) <- top(2) <- api(3)
+
+error: unclassified module `rogue_engine` in crate `layered_strict` has no entry in `MODULE_LAYERS`
+  --> $DIR/layer_dag_strict.rs:35:13
+   |
+LL |     pub mod rogue_engine {}
+   |             ^^^^^^^^^^^^
+   |
+   = help: add `rogue_engine` to the layer table: base(0) <- {mid_a, mid_b}(1) <- top(2) <- api(3)
+
+error: unclassified module `rogue_root` in crate `layered_strict` has no entry in `MODULE_LAYERS`
+  --> $DIR/layer_dag_strict.rs:45:5
+   |
+LL | mod rogue_root {}
+   |     ^^^^^^^^^^
+   |
+   = help: add `rogue_root` to the layer table: base(0) <- {mid_a, mid_b}(1) <- top(2) <- api(3)
+
+error: aborting due to 8 previous errors
+

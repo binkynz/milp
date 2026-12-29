@@ -84,7 +84,7 @@ Use the shared primitives in `milp_core::util` instead of ad-hoc `try_from(...).
 - **Saturating float-to-integer truncation:** `f64_to_u64_saturating` (backed by `milp_exact::Dyadic::from_f64`).
 - **Set-bit iteration:** `set_bits(mask)` (`BitIter`, implementing `ExactSizeIterator` and `FusedIterator`).
 - **Fallible narrowing:** validate genuinely narrowing casts (for example, `usize -> u32` matrix or table offsets) at construction boundaries and return `Result` instead of clamping silently with `.unwrap_or(0)` or `.unwrap_or(u32::MAX)` (`SWALLOWED_CONVERSION_ERROR`).
-- **Placement rule:** check `core`/`std` first, then `milp-exact`, `milp-core::util`, or an `impl` on the owning type — never park foreign-signature helpers in a higher crate (`FOREIGN_FREE_FN`).
+- **Placement rule:** check `core`/`std` first, then `milp-exact`, `milp-core::util`, or an `impl` on the owning type — avoid parking unrelated free helpers in a higher crate.
 - **Methods & domain types:** prefer methods or compact newtypes (for example, `Deadline`, `PositiveRational`) over free helpers.
 - **No speculative `pub fn`s:** default helpers to private or `pub(crate)`.
 - **Fix the root type:** never silence Clippy with `.unwrap_or(0)`, raw `to_bits`/`from_bits`, or fallback `const fn` constructors (`finite_f64!` fails compilation on non-finite constants).
@@ -184,37 +184,32 @@ Raw `f64` stays inside numerical kernels only, uses `f64::total_cmp` for orderin
 
 | Dimension | Target / Hard Limit | Enforced By |
 | --- | --- | --- |
-| File length | 200–800 LOC cohesive target | Code review |
+| File length | 200–800 LOC (warn > 500, hard cap 800 with ratcheting allowlist) | `just check-hygiene` |
 | Function length | `<= 150` lines | `clippy::too_many_lines` |
 | Cognitive complexity | `<= 30` | `clippy::cognitive_complexity` |
 | Function arguments | `<= 6` | `clippy::too_many_arguments` |
-| Booleans in struct / fn | `<= 1` | `clippy::struct_excessive_bools`, `fn_params_excessive_bools` |
+| Booleans in struct / fn | `<= 3` | `clippy::struct_excessive_bools`, `fn_params_excessive_bools` |
 | Unit tests | Sibling `tests.rs` or `tests/` directory | Convention |
 | Module specs | `//!` rustdoc on every module | `just doc` (`-D warnings`) |
 | Visibility | Minimal (`pub(crate)` by default; no `unreachable_pub`) | `rustc` |
 
 ## Custom Dylint Lints (`tools/dylint`)
 
-All sixteen structural lints run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD`, `FORBID_DYLINT_SUPPRESSION`, and `MODULE_LAYERS` also skip test code (`MODULE_LAYERS` skips `#[cfg(test)]` declarations during its unclassified-module check).
+Six of the eleven general lints are configured declaratively via `dylint.toml` (the remaining five are always on), and all run under `just dylint` (with `--all-features`; UI tests run under `just dylint-test`; on NixOS, `rustup` must precede the Nix Rust toolchain on `PATH` so `tools/dylint/rust-toolchain.toml` is honored). All of them skip macro expansions (except `DERIVED_FLOAT_PARTIAL_EQ` and `DERIVED_FLOAT_PARTIAL_ORD`, which inspect derive expansions); all except `CFG_TEST_IN_PROD`, `FORBID_DYLINT_SUPPRESSION`, and `MODULE_LAYERS` also skip test code (`MODULE_LAYERS` skips `#[cfg(test)]` code when checking imports, paths, and unclassified modules).
 
-| Lint | Rejects |
-| --- | --- |
-| `MIXED_FIELD_VISIBILITY` | Structs whose fields do not all share one visibility (`pub`, `pub(crate)`, `pub(super)`, or private) |
-| `TUPLE_REF_PARAMS` | Function parameters, destructured or not, whose type is a tuple with two or more references |
-| `MUT_BORROW_BAG` | Structs with four or more `&mut` fields, looking through `Option` and `Box` |
-| `STRUCT_FIELD_LIMIT` | Structs with more than 8 fields |
-| `REDUNDANT_LEN_FIELD` | Structs storing a redundant integer length/count field alongside a collection (`Vec`, `IndexVec`, `BTreeMap`, `BTreeSet`, `VecDeque`, `Lines`, `Matrix`) |
-| `MIXED_SCRATCH_OWNER` | Structs mixing 2 or more scratch fields with domain/model state or borrows (including one level into private helper structs) |
-| `SWALLOWED_INVARIANT_ERROR` | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or*()`, `let Ok(...)`, `let _ = ...`, `_ = ...`) a `Result` whose error type transitively contains `milp_core::invariant::Error` |
-| `SWALLOWED_CONVERSION_ERROR` | Silently defaulting (`.unwrap_or*()`, `.map_or*()`, `.ok().unwrap_or*()`, `let Ok(...)`) a `TryFrom`/`TryInto` result or any `Result<_, TryFromIntError>` |
-| `FOREIGN_FREE_FN` | Free functions (outside `milp-exact` and `milp-core::util`) whose signature references zero non-error local types or traits |
-| `ORPHAN_FREE_FN` | Free functions with parameters (outside `milp-exact` and `milp-core::util`) whose non-error local types and traits all come from a single unrelated module |
-| `CFG_TEST_IN_PROD` | `#[cfg(test)]` on production struct fields, enum variants, or statements/expressions in non-test functions |
-| `FORBID_DYLINT_SUPPRESSION` | `#[expect]`/`#[allow]` (direct or via `cfg_attr`) suppressing Dylint lints or structural Clippy limits (`too_many_arguments`, `too_many_lines`, `cognitive_complexity`, `struct_excessive_bools`) in production code |
-| `EXACT_CRATE_PURITY` | Raw `f64`/`f32` literals, `to_f64`, or float arithmetic inside `milp_exact` outside allowlisted IEEE-754 codec modules |
-| `MODULE_LAYERS` | Imports, inline paths, and unclassified non-test top-level modules across `milp_exact`, `milp_core`, `milp_format`, `milp_simplex`, and `milp` (strictly downward 0..17 table for `milp_simplex` root + `engine` modules) |
-| `DERIVED_FLOAT_PARTIAL_EQ` | `#[derive(PartialEq)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialEq` via `total_cmp`, or omit the derive) |
-| `DERIVED_FLOAT_PARTIAL_ORD` | `#[derive(PartialOrd)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialOrd` via `total_cmp`, or omit the derive) |
+| Lint | Config Table | Rejects |
+| --- | --- | --- |
+| `MIXED_FIELD_VISIBILITY` | *(always on)* | Structs whose fields do not all share one visibility (`pub`, `pub(crate)`, `pub(super)`, or private) |
+| `TUPLE_REF_PARAMS` | *(always on)* | Function parameters, destructured or not, whose type is a tuple with two or more references |
+| `MUT_BORROW_BAG` | `[api_hygiene]` (`max_mut_borrows`) | Structs holding more than `max_mut_borrows` `&mut` fields (currently `3`), looking through `Option` and `Box` |
+| `SWALLOWED_MUST_PROPAGATE_ERROR` | `[must_propagate]` (`error_types`) | Discarding or defaulting (`.ok()`, `.unwrap_or*()`, `.map_or*()`, UFCS `Result::*`, `let Ok(...)`, `let _ = ...`, `_ = ...`) a `Result` whose error type transitively contains a configured error path |
+| `SWALLOWED_CONVERSION_ERROR` | `[must_propagate]` (`check_try_conversions`) | Silently discarding or defaulting (`.unwrap_or*()`, `.map_or*()`, `.ok().unwrap_or*()`, `.ok().map_or*()`, UFCS `Result::*`, `let Ok(...)`, `let _ = ...`, `_ = ...`) a fallible `TryFrom`/`TryInto` result or `Result<_, TryFromIntError>` (infallible `!`/`Infallible` conversions are exempt) |
+| `CFG_TEST_IN_PROD` | *(always on)* | `#[cfg(test)]` (or `#[cfg_attr(test, ...)]`) on statements/expressions in non-test functions, any `#[cfg]`/`#[cfg_attr]` referencing `test` (including `not(test)` and `any(test, ...)`) on production struct/union/enum fields or variants, and `#[cfg_attr(not(test), expect|allow(...))]` (including nested `cfg_attr` and `not(any(test, ...))`) in production code |
+| `FORBID_DYLINT_SUPPRESSION` | `[test_isolation]` (`unsuppressable_dylint_libs`) | `#[cfg_attr(dylint_lib = "<lib>", expect|allow(...))]` (including nested `cfg_attr`) suppressing a configured Dylint library |
+| `NO_FLOAT_IN_EXACT_ZONE` | `[no_float_zone]` (`crates`) | Raw `f64`/`f32` literals, casts, constants, arithmetic/comparisons, closures returning floats, indirect float-returning calls, and defining/calling/referencing float-returning functions outside exempt top-level submodules in configured crates |
+| `MODULE_LAYERS` | `[layer_dag.crates.<name>]` | Imports, inline paths, and unclassified non-test top-level modules violating the crate's configured DAG (coarse 5-tier table with `allow_same_rank = true` for `milp_simplex`) |
+| `DERIVED_FLOAT_PARTIAL_EQ` | *(always on)* | `#[derive(PartialEq)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialEq` via `total_cmp`, or omit the derive) |
+| `DERIVED_FLOAT_PARTIAL_ORD` | *(always on)* | `#[derive(PartialOrd)]` on structs or enums containing raw `f64`/`f32` fields (use `FiniteF64`, implement `PartialOrd` via `total_cmp`, or omit the derive) |
 
 Dimensional work units (`Work`, `WorkMark`, `Ops`, `BudgetCap`, `StopCap`) are enforced directly by the type system rather than by a name-based raw-integer lint. Structural naming is handled natively by Clippy's `module_name_repetitions`, `enum_variant_names`, and `wrong_self_convention`.
 

@@ -29,7 +29,7 @@ Supporting unpublished crates and standalone sub-projects:
 - `crates/milp-testkit` — shared IEEE-754 edge alphabets and deterministic multi-scale LP generators (dev-only) [implemented].
 - `crates/milp-bench` — benchmark harness CLI [planned skeleton].
 - `fuzz/` — independent `cargo-fuzz` workspace targeting MPS parsing/scaling and VIPR checking.
-- `tools/dylint/` — 11 workspace-specific Dylint lints enforcing architectural and invariant rules.
+- `tools/dylint/` — 11 general, `dylint.toml`-driven Dylint lints enforcing architectural and invariant rules.
 - `examples/wasm/` — browser/WebAssembly demo targeting `wasm32-unknown-unknown` [skeleton].
 
 Boundary rules enforced by `just check-boundaries`:
@@ -56,13 +56,13 @@ policy -> lp -> domain -> { presolve, cuts, sym, heur, cert } -> search -> api -
 
 ## Cross-Crate `MODULE_LAYERS` Tables
 
-Dylint `MODULE_LAYERS` enforces downward module ordering and rejects unclassified non-test top-level modules across all configured library crates:
+Dylint `MODULE_LAYERS` reads per-crate layer tables from `dylint.toml`, enforces downward module ordering, and rejects unclassified non-test top-level modules across all configured library crates:
 
-- `milp_exact` (same-rank allowed within core tier): `{integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)`.
+- `milp_exact` (same-rank allowed): `{integer, wide, vast, dyadic, value, rational, decimal}(0) <- algebra(1) <- {elim, linear}(2)`.
 - `milp_core` (same-rank allowed): `{invariant, units, rng, index}(0) <- util(1) <- {coord, domain, sparse, row_origin}(2) <- {clock, exec, pacing}(3) <- {raw, problem, scale, space}(4) <- {proof, check}(5)`.
 - `milp_format` (strictly downward, zero lateral codec coupling): `error(0) <- limit(1) <- {mps, sol, vipr}(2)`.
 - `milp` (strictly downward): `policy(0) <- lp(1) <- domain(2) <- {presolve, cuts, sym, heur, cert}(3) <- search(4) <- api(5)`.
-- `milp_simplex` (strictly downward; `engine` prefix for layers `5..=10, 12..=14`, root modules for `0..=4, 11, 15..=17`): `error(0) <- counter(1) <- slot(2) <- policy(3) <- model(4) <- scale(5) <- bound(6) <- factor(7) <- state(8) <- kernel(9) <- phase(10) <- cert(11) <- presolve(12) <- {primal, dual, barrier}(13) <- {crossover, sifting}(14) <- outcome(15) <- solve(16) <- session(17)`.
+- `milp_simplex` (coarse 5-tier DAG, same-rank allowed; `engine` prefix for `scale`, `bound`, `factor`, `state`, `kernel`, `phase`, `presolve`, `primal`, `dual`, `barrier`, `crossover`, `sifting`, root modules for the rest): `{error, counter, slot, policy}(0) <- {model, scale, bound}(1) <- {cert, factor, state, kernel, phase}(2) <- {presolve, primal, dual, barrier, crossover, sifting}(3) <- {outcome, solve, session}(4)`.
 
 ## Deterministic Work Accounting
 

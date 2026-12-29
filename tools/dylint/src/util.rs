@@ -3,8 +3,19 @@ use rustc_attr_ir::{Attribute, AttributeKind, CfgEntry};
 use rustc_hir::def::{CtorOf, DefKind, Res};
 use rustc_hir::{HirId, Pat, PatKind};
 use rustc_lint::{EarlyContext, LateContext, Lint, LintContext};
-use rustc_middle::ty::{self, AdtDef, Ty};
+use rustc_middle::ty::{self, AdtDef, GenericArgKind, Ty};
 use rustc_span::{Span, Symbol, sym};
+
+/// Returns `true` if `ty` contains any raw floating-point type (`f32`/`f64`) anywhere in its
+/// type arguments, references, tuples, arrays, or slices.
+pub fn contains_raw_float<'tcx>(ty: Ty<'tcx>) -> bool {
+    ty.walk().any(|arg| {
+        let GenericArgKind::Type(inner) = arg.kind() else {
+            return false;
+        };
+        matches!(inner.kind(), ty::Float(_))
+    })
+}
 
 /// Strips any nesting of `Option` and `Box` from `ty`.
 pub fn peel_option_box<'tcx>(cx: &LateContext<'tcx>, mut ty: Ty<'tcx>) -> Ty<'tcx> {
@@ -161,6 +172,21 @@ fn meta_item_has_positive_test(item: &ast::MetaItemInner) -> bool {
     false
 }
 
+fn meta_item_mentions_test(item: &ast::MetaItemInner) -> bool {
+    let Some(meta) = item.meta_item() else {
+        return false;
+    };
+    if meta.has_name(sym::test) && meta.is_word() {
+        return true;
+    }
+    if (meta.has_name(sym::not) || meta.has_name(sym::all) || meta.has_name(sym::any))
+        && let Some(inner) = meta.meta_item_list()
+    {
+        return inner.iter().any(meta_item_mentions_test);
+    }
+    false
+}
+
 fn meta_item_has_negated_test(item: &ast::MetaItemInner) -> bool {
     let Some(meta) = item.meta_item() else {
         return false;
@@ -170,7 +196,15 @@ fn meta_item_has_negated_test(item: &ast::MetaItemInner) -> bool {
         && inner.len() == 1
         && let Some(sub) = inner[0].meta_item()
     {
-        return sub.has_name(sym::test) && sub.is_word();
+        if sub.has_name(sym::test) && sub.is_word() {
+            return true;
+        }
+        if sub.has_name(sym::any)
+            && let Some(any_inner) = sub.meta_item_list()
+        {
+            return any_inner.iter().any(meta_item_has_positive_test);
+        }
+        return false;
     }
     if meta.has_name(sym::all)
         && let Some(inner) = meta.meta_item_list()
@@ -185,28 +219,43 @@ fn meta_item_has_negated_test(item: &ast::MetaItemInner) -> bool {
     false
 }
 
-fn meta_item_mentions_milp_dylint(item: &ast::MetaItemInner) -> bool {
-    let Some(meta) = item.meta_item() else {
-        return false;
-    };
+fn meta_item_matching_dylint_lib<'a>(
+    item: &ast::MetaItemInner,
+    libs: &'a [String],
+) -> Option<&'a str> {
+    let meta = item.meta_item()?;
     if meta.has_name(Symbol::intern("dylint_lib"))
         && let Some(val) = meta.value_str()
     {
-        return val.as_str() == "milp_dylint";
+        return libs
+            .iter()
+            .map(String::as_str)
+            .find(|&lib| lib == val.as_str());
     }
     if (meta.has_name(sym::all) || meta.has_name(sym::any))
         && let Some(inner) = meta.meta_item_list()
     {
-        return inner.iter().any(meta_item_mentions_milp_dylint);
+        return inner
+            .iter()
+            .find_map(|sub| meta_item_matching_dylint_lib(sub, libs));
     }
-    false
+    None
 }
 
 fn meta_item_is_expect_or_allow(item: &ast::MetaItemInner) -> bool {
     let Some(meta) = item.meta_item() else {
         return false;
     };
-    meta.has_name(sym::expect) || meta.has_name(sym::allow)
+    if meta.has_name(sym::expect) || meta.has_name(sym::allow) {
+        return true;
+    }
+    if meta.has_name(sym::cfg_attr)
+        && let Some(list) = meta.meta_item_list()
+        && let Some((_cond, targets)) = list.split_first()
+    {
+        return targets.iter().any(meta_item_is_expect_or_allow);
+    }
+    false
 }
 
 pub fn ast_has_test_attr(attrs: &[ast::Attribute]) -> bool {
@@ -215,30 +264,51 @@ pub fn ast_has_test_attr(attrs: &[ast::Attribute]) -> bool {
     })
 }
 
+fn cfg_attr_positive_test(attr: &ast::Attribute) -> Option<Span> {
+    (attr.has_name(sym::cfg)
+        && attr
+            .meta_item_list()
+            .is_some_and(|list| meta_list_has_positive_test(&list, false)))
+    .then_some(attr.span)
+}
+
 /// Returns `true` if `attrs` contains a `#[cfg(...)]` gate requiring `test`.
 pub fn ast_has_cfg_test_gate(attrs: &[ast::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.has_name(sym::cfg)
-            && attr
-                .meta_item_list()
-                .is_some_and(|list| meta_list_has_positive_test(&list, false))
-    })
+    attrs.iter().any(|attr| cfg_attr_positive_test(attr).is_some())
 }
 
 /// Returns the span of a `#[cfg(test)]` or `#[cfg_attr(test, ...)]` attribute in `attrs`.
 pub fn ast_has_cfg_test(attrs: &[ast::Attribute]) -> Option<Span> {
     for attr in attrs {
+        if let Some(span) = cfg_attr_positive_test(attr) {
+            return Some(span);
+        }
+        if attr.has_name(sym::cfg_attr)
+            && let Some(list) = attr.meta_item_list()
+            && let Some((cond, _targets)) = list.split_first()
+            && meta_item_has_positive_test(cond)
+        {
+            return Some(attr.span);
+        }
+    }
+    None
+}
+
+/// Returns the span of any `#[cfg(...)]` or `#[cfg_attr(...)]` attribute in `attrs` whose
+/// condition references `test` (including `not(test)` and `any(test, ...)`).
+pub fn ast_has_cfg_test_asymmetry(attrs: &[ast::Attribute]) -> Option<Span> {
+    for attr in attrs {
         if attr.has_name(sym::cfg)
             && attr
                 .meta_item_list()
-                .is_some_and(|list| meta_list_has_positive_test(&list, false))
+                .is_some_and(|list| list.iter().any(meta_item_mentions_test))
         {
             return Some(attr.span);
         }
         if attr.has_name(sym::cfg_attr)
             && let Some(list) = attr.meta_item_list()
             && let Some((cond, _targets)) = list.split_first()
-            && meta_item_has_positive_test(cond)
+            && meta_item_mentions_test(cond)
         {
             return Some(attr.span);
         }
@@ -257,15 +327,20 @@ pub fn ast_has_cfg_attr_not_test_suppression(attr: &ast::Attribute) -> bool {
         })
 }
 
-/// Returns `true` for `#[cfg_attr(dylint_lib = "milp_dylint", expect|allow(...))]`.
-pub fn ast_has_cfg_attr_dylint_suppression(attr: &ast::Attribute) -> bool {
-    attr.has_name(sym::cfg_attr)
-        && attr.meta_item_list().is_some_and(|list| {
-            list.split_first().is_some_and(|(cond, targets)| {
-                meta_item_mentions_milp_dylint(cond)
-                    && targets.iter().any(meta_item_is_expect_or_allow)
-            })
-        })
+/// Returns the matched library name for `#[cfg_attr(dylint_lib = "<lib>", expect|allow(...))]`.
+pub fn ast_matching_dylint_suppression<'a>(
+    attr: &ast::Attribute,
+    libs: &'a [String],
+) -> Option<&'a str> {
+    if libs.is_empty() || !attr.has_name(sym::cfg_attr) {
+        return None;
+    }
+    let list = attr.meta_item_list()?;
+    let (cond, targets) = list.split_first()?;
+    if !targets.iter().any(meta_item_is_expect_or_allow) {
+        return None;
+    }
+    meta_item_matching_dylint_lib(cond, libs)
 }
 
 /// Returns the path segments of `def_id` (excluding crate root).

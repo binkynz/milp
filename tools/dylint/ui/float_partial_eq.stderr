@@ -4,7 +4,7 @@ error: `#[derive(PartialEq)]` on `Direct` compares raw float field `x: f64` usin
 LL | struct Direct {
    | ^^^^^^^^^^^^^
    |
-   = help: use `FiniteF64` for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
+   = help: use a total-ordered float wrapper for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
    = note: `#[deny(derived_float_partial_eq)]` on by default
 
 error: `#[derive(PartialEq)]` on `InVec` compares raw float field `xs: std::vec::Vec<f64>` using IEEE equality
@@ -13,7 +13,7 @@ error: `#[derive(PartialEq)]` on `InVec` compares raw float field `xs: std::vec:
 LL | struct InVec {
    | ^^^^^^^^^^^^
    |
-   = help: use `FiniteF64` for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
+   = help: use a total-ordered float wrapper for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
 
 error: `#[derive(PartialEq)]` on `FloatEnum` compares raw float field `0: f32` using IEEE equality
   --> $DIR/float_partial_eq.rs:14:1
@@ -21,7 +21,7 @@ error: `#[derive(PartialEq)]` on `FloatEnum` compares raw float field `0: f32` u
 LL | enum FloatEnum {
    | ^^^^^^^^^^^^^^
    |
-   = help: use `FiniteF64` for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
+   = help: use a total-ordered float wrapper for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
 
 error: `#[derive(PartialOrd)]` on `DirectOrd` orders raw float field `x: f64` using `partial_cmp`
   --> $DIR/float_partial_eq.rs:32:1
@@ -29,7 +29,7 @@ error: `#[derive(PartialOrd)]` on `DirectOrd` orders raw float field `x: f64` us
 LL | struct DirectOrd {
    | ^^^^^^^^^^^^^^^^
    |
-   = help: use `FiniteF64` for comparable fields, implement `PartialOrd` via `total_cmp`, or drop `#[derive(PartialOrd)]`
+   = help: use a total-ordered float wrapper for comparable fields, implement `PartialOrd` via `total_cmp`, or drop `#[derive(PartialOrd)]`
    = note: `#[deny(derived_float_partial_ord)]` on by default
 
 error: `#[derive(PartialEq)]` on `DirectOrd` compares raw float field `x: f64` using IEEE equality
@@ -38,7 +38,7 @@ error: `#[derive(PartialEq)]` on `DirectOrd` compares raw float field `x: f64` u
 LL | struct DirectOrd {
    | ^^^^^^^^^^^^^^^^
    |
-   = help: use `FiniteF64` for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
+   = help: use a total-ordered float wrapper for comparable fields, implement `PartialEq` via `total_cmp`, or drop `#[derive(PartialEq)]`
 
 error: aborting due to 5 previous errors
 

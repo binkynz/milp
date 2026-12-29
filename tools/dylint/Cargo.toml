@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 dylint_linting = "6.7.0"
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 dylint_testing = "6.7.0"

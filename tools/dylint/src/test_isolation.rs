@@ -1,12 +1,13 @@
 use rustc_ast as ast;
 use rustc_ast::visit::{self, Visitor};
 use rustc_lint::{EarlyContext, EarlyLintPass};
-use rustc_lint_defs::{declare_lint, declare_lint_pass};
-use rustc_span::{Span, sym};
+use rustc_lint_defs::{declare_lint, impl_lint_pass};
+use rustc_span::Span;
+use serde::Deserialize;
 
 use crate::util::{
-    ast_has_cfg_attr_dylint_suppression, ast_has_cfg_attr_not_test_suppression, ast_has_cfg_test,
-    ast_has_cfg_test_gate, ast_has_test_attr, emit_ast_lint,
+    ast_has_cfg_attr_not_test_suppression, ast_has_cfg_test, ast_has_cfg_test_asymmetry,
+    ast_has_cfg_test_gate, ast_has_test_attr, ast_matching_dylint_suppression, emit_ast_lint,
 };
 
 declare_lint! {
@@ -17,70 +18,72 @@ declare_lint! {
 }
 
 declare_lint! {
-    /// Rejects `#[cfg_attr(dylint_lib = "milp_dylint", expect|allow(...))]` suppressions.
+    /// Rejects `#[cfg_attr(dylint_lib = "<lib>", expect|allow(...))]` suppressions for configured
+    /// Dylint libraries.
     pub FORBID_DYLINT_SUPPRESSION,
     Deny,
-    "`#[cfg_attr(dylint_lib = \"milp_dylint\", expect|allow(...))]` suppresses a workspace lint"
+    "`#[cfg_attr(dylint_lib = ..., expect|allow(...))]` suppresses a configured lint library"
 }
-
-declare_lint_pass!(CfgTestInProd => [CFG_TEST_IN_PROD, FORBID_DYLINT_SUPPRESSION]);
 
 const TYPE_HELP: &str = "keep production types identical in test and non-test profiles";
 const LOGIC_HELP: &str = "move test-only logic into a `#[cfg(test)] mod` or `#[cfg(test)] fn`";
 const NOT_TEST_HELP: &str =
     "fix the warning or dead code in production instead of suppressing it under `cfg_attr(not(test), ...)`";
-const DYLINT_SUPPRESSION_HELP: &str =
-    "fix the underlying structural violation instead of suppressing `milp_dylint`";
-const CLIPPY_SUPPRESSION_HELP: &str =
-    "refactor the type or function to satisfy the structural limit instead of suppressing the lint";
-const FORBIDDEN_CLIPPY_SUPPRESSIONS: &[&str] = &[
-    "too_many_arguments",
-    "too_many_lines",
-    "cognitive_complexity",
-    "struct_excessive_bools",
-];
 
-fn collect_forbidden_clippy_suppressions(meta: &ast::MetaItem, out: &mut Vec<&'static str>) {
-    if meta.has_name(sym::expect) || meta.has_name(sym::allow) {
-        if let Some(items) = meta.meta_item_list() {
-            for inner in items {
-                let Some(sub) = inner.meta_item() else {
-                    continue;
-                };
-                if sub.path.segments.len() == 2
-                    && sub.path.segments[0].ident.name.as_str() == "clippy"
-                    && let Some(&lint_name) = FORBIDDEN_CLIPPY_SUPPRESSIONS
-                        .iter()
-                        .find(|&&name| name == sub.path.segments[1].ident.name.as_str())
-                {
-                    out.push(lint_name);
-                }
-            }
-        }
-        return;
-    }
-    if meta.has_name(sym::cfg_attr)
-        && let Some(items) = meta.meta_item_list()
-        && let Some((_cond, targets)) = items.split_first()
-    {
-        for target in targets {
-            if let Some(sub) = target.meta_item() {
-                collect_forbidden_clippy_suppressions(sub, out);
-            }
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Config {
+    unsuppressable_dylint_libs: Vec<String>,
+}
+
+pub struct TestIsolation {
+    unsuppressable_dylint_libs: Vec<String>,
+}
+
+impl TestIsolation {
+    pub fn from_config() -> Self {
+        let config = dylint_linting::config_or_default::<Config>("test_isolation");
+        Self {
+            unsuppressable_dylint_libs: config.unsuppressable_dylint_libs,
         }
     }
 }
 
-struct CfgTestWalker<'a, 'cx> {
+impl_lint_pass!(TestIsolation => [CFG_TEST_IN_PROD, FORBID_DYLINT_SUPPRESSION]);
+
+struct TestIsolationWalker<'a, 'cx> {
     cx: &'a EarlyContext<'cx>,
+    unsuppressable_dylint_libs: &'a [String],
     in_test_mod: bool,
     in_test_fn: bool,
 }
 
-impl CfgTestWalker<'_, '_> {
+impl TestIsolationWalker<'_, '_> {
     /// Reports a `#[cfg(test)]` or `#[cfg_attr(test, ...)]` in `attrs` unless macro-generated.
     fn report(&self, attrs: &[ast::Attribute], node_span: Span, message: &str, help: &str) {
         if let Some(attr_span) = ast_has_cfg_test(attrs)
+            && !attr_span.from_expansion()
+            && !node_span.from_expansion()
+        {
+            emit_ast_lint(
+                self.cx,
+                CFG_TEST_IN_PROD,
+                attr_span,
+                message,
+                Some(help.into()),
+            );
+        }
+    }
+
+    /// Reports any `#[cfg]`/`#[cfg_attr]` referencing `test` on a production type field/variant.
+    fn report_type_asymmetry(
+        &self,
+        attrs: &[ast::Attribute],
+        node_span: Span,
+        message: &str,
+        help: &str,
+    ) {
+        if let Some(attr_span) = ast_has_cfg_test_asymmetry(attrs)
             && !attr_span.from_expansion()
             && !node_span.from_expansion()
         {
@@ -99,10 +102,10 @@ impl CfgTestWalker<'_, '_> {
             return;
         }
         for field in fields {
-            self.report(
+            self.report_type_asymmetry(
                 &field.attrs,
                 field.span,
-                "`#[cfg(test)]` is not allowed on a production struct field",
+                "`#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production struct field",
                 TYPE_HELP,
             );
         }
@@ -123,16 +126,26 @@ impl CfgTestWalker<'_, '_> {
                     self.in_test_fn = true;
                 }
             }
-            ast::ItemKind::Struct(_, _, vd) => self.check_struct_fields(vd.fields()),
-            ast::ItemKind::Enum(_, _, enum_def) if !self.in_test_mod => {
-                for variant in &enum_def.variants {
-                    self.report(
-                        &variant.attrs,
-                        variant.span,
-                        "`#[cfg(test)]` is not allowed on a production enum variant",
-                        TYPE_HELP,
-                    );
-                    self.check_struct_fields(variant.data.fields());
+            ast::ItemKind::Struct(_, _, vd) | ast::ItemKind::Union(_, _, vd) => {
+                if ast_has_cfg_test_gate(&item.attrs) {
+                    self.in_test_mod = true;
+                } else {
+                    self.check_struct_fields(vd.fields());
+                }
+            }
+            ast::ItemKind::Enum(_, _, enum_def) => {
+                if ast_has_cfg_test_gate(&item.attrs) {
+                    self.in_test_mod = true;
+                } else if !self.in_test_mod {
+                    for variant in &enum_def.variants {
+                        self.report_type_asymmetry(
+                            &variant.attrs,
+                            variant.span,
+                            "`#[cfg]`/`#[cfg_attr]` referencing `test` is not allowed on a production enum variant",
+                            TYPE_HELP,
+                        );
+                        self.check_struct_fields(variant.data.fields());
+                    }
                 }
             }
             _ => {}
@@ -144,41 +157,32 @@ impl CfgTestWalker<'_, '_> {
     }
 }
 
-impl<'ast> Visitor<'ast> for CfgTestWalker<'_, '_> {
+impl<'ast> Visitor<'ast> for TestIsolationWalker<'_, '_> {
     fn visit_attribute(&mut self, attr: &'ast ast::Attribute) {
         if !attr.span.from_expansion() {
-            if ast_has_cfg_attr_dylint_suppression(attr) {
+            if let Some(lib) =
+                ast_matching_dylint_suppression(attr, self.unsuppressable_dylint_libs)
+            {
                 emit_ast_lint(
                     self.cx,
                     FORBID_DYLINT_SUPPRESSION,
                     attr.span,
-                    "`#[cfg_attr(dylint_lib = \"milp_dylint\", ...)]` lint suppression is not allowed",
-                    Some(DYLINT_SUPPRESSION_HELP.into()),
+                    format!("`#[cfg_attr(dylint_lib = \"{lib}\", ...)]` lint suppression is not allowed"),
+                    Some(format!(
+                        "fix the underlying structural violation instead of suppressing `{lib}`"
+                    )),
                 );
-            } else if !self.in_test_mod && !self.in_test_fn {
-                if ast_has_cfg_attr_not_test_suppression(attr) {
-                    emit_ast_lint(
-                        self.cx,
-                        CFG_TEST_IN_PROD,
-                        attr.span,
-                        "`#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code",
-                        Some(NOT_TEST_HELP.into()),
-                    );
-                } else if let Some(meta) = attr.meta() {
-                    let mut hits = Vec::new();
-                    collect_forbidden_clippy_suppressions(&meta, &mut hits);
-                    for lint_name in hits {
-                        emit_ast_lint(
-                            self.cx,
-                            CFG_TEST_IN_PROD,
-                            attr.span,
-                            format!(
-                                "suppressing `clippy::{lint_name}` is not allowed in production code"
-                            ),
-                            Some(CLIPPY_SUPPRESSION_HELP.into()),
-                        );
-                    }
-                }
+            } else if !self.in_test_mod
+                && !self.in_test_fn
+                && ast_has_cfg_attr_not_test_suppression(attr)
+            {
+                emit_ast_lint(
+                    self.cx,
+                    CFG_TEST_IN_PROD,
+                    attr.span,
+                    "`#[cfg_attr(not(test), expect|allow(...))]` is not allowed in production code",
+                    Some(NOT_TEST_HELP.into()),
+                );
             }
         }
         visit::walk_attribute(self, attr);
@@ -204,7 +208,6 @@ impl<'ast> Visitor<'ast> for CfgTestWalker<'_, '_> {
             let attrs: &[ast::Attribute] = match &stmt.kind {
                 ast::StmtKind::Let(local) => &local.attrs,
                 ast::StmtKind::MacCall(mac_stmt) => &mac_stmt.attrs,
-                // `Expr`, `Semi`, and `Item` are checked in `visit_expr` / `visit_item`.
                 _ => &[],
             };
             self.report(
@@ -230,10 +233,11 @@ impl<'ast> Visitor<'ast> for CfgTestWalker<'_, '_> {
     }
 }
 
-impl EarlyLintPass for CfgTestInProd {
+impl EarlyLintPass for TestIsolation {
     fn check_crate(&mut self, cx: &EarlyContext<'_>, krate: &ast::Crate) {
-        let mut walker = CfgTestWalker {
+        let mut walker = TestIsolationWalker {
             cx,
+            unsuppressable_dylint_libs: &self.unsuppressable_dylint_libs,
             in_test_mod: false,
             in_test_fn: false,
         };

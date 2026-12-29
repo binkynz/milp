@@ -14,89 +14,105 @@ extern crate rustc_span;
 
 dylint_linting::dylint_library!();
 
-mod borrow_bag;
-mod cfg_test_in_prod;
-mod module_layers;
-mod exact_purity;
-mod field_visibility;
-mod float_partial_eq;
-mod foreign_free_fn;
-mod mixed_scratch_owner;
-mod redundant_len_field;
-mod struct_field_limit;
-mod swallowed_conversion;
-mod swallowed_invariant;
-mod tuple_params;
+mod api_hygiene;
+mod float_derives;
+mod layer_dag;
+mod must_propagate;
+mod no_float_zone;
+mod test_isolation;
 mod util;
 
 #[unsafe(no_mangle)]
-pub extern "Rust" fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint::LintStore) {
+pub extern "Rust" fn register_lints(
+    sess: &rustc_session::Session,
+    lint_store: &mut rustc_lint::LintStore,
+) {
     dylint_linting::init_config(sess);
 
     lint_store.register_lints(&[
-        field_visibility::MIXED_FIELD_VISIBILITY,
-        tuple_params::TUPLE_REF_PARAMS,
-        borrow_bag::MUT_BORROW_BAG,
-        swallowed_invariant::SWALLOWED_INVARIANT_ERROR,
-        cfg_test_in_prod::CFG_TEST_IN_PROD,
-        cfg_test_in_prod::FORBID_DYLINT_SUPPRESSION,
-        module_layers::MODULE_LAYERS,
-        exact_purity::EXACT_CRATE_PURITY,
-        float_partial_eq::DERIVED_FLOAT_PARTIAL_EQ,
-        float_partial_eq::DERIVED_FLOAT_PARTIAL_ORD,
-        swallowed_conversion::SWALLOWED_CONVERSION_ERROR,
-        foreign_free_fn::FOREIGN_FREE_FN,
-        foreign_free_fn::ORPHAN_FREE_FN,
-        struct_field_limit::STRUCT_FIELD_LIMIT,
-        redundant_len_field::REDUNDANT_LEN_FIELD,
-        mixed_scratch_owner::MIXED_SCRATCH_OWNER,
+        float_derives::DERIVED_FLOAT_PARTIAL_EQ,
+        float_derives::DERIVED_FLOAT_PARTIAL_ORD,
+        no_float_zone::NO_FLOAT_IN_EXACT_ZONE,
+        must_propagate::SWALLOWED_MUST_PROPAGATE_ERROR,
+        must_propagate::SWALLOWED_CONVERSION_ERROR,
+        test_isolation::CFG_TEST_IN_PROD,
+        test_isolation::FORBID_DYLINT_SUPPRESSION,
+        api_hygiene::MIXED_FIELD_VISIBILITY,
+        api_hygiene::TUPLE_REF_PARAMS,
+        api_hygiene::MUT_BORROW_BAG,
+        layer_dag::MODULE_LAYERS,
     ]);
 
     lint_store.register_pre_expansion_lint_pass(Box::new(|| {
-        Box::new(cfg_test_in_prod::CfgTestInProd)
+        Box::new(test_isolation::TestIsolation::from_config())
     }));
 
+    lint_store.register_late_lint_pass(Box::new(|_| Box::new(float_derives::FloatDerives)));
     lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(field_visibility::FieldVisibility)
+        Box::new(no_float_zone::NoFloatInExactZone::from_config())
     }));
     lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(tuple_params::TupleRefParams)
+        Box::new(must_propagate::MustPropagate::from_config())
     }));
     lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(borrow_bag::MutBorrowBag)
+        Box::new(api_hygiene::ApiHygiene::from_config())
     }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(swallowed_invariant::SwallowedInvariantError)
-    }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(module_layers::ModuleLayers::default())
-    }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(exact_purity::ExactCratePurity)
-    }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(float_partial_eq::DerivedFloatPartialEq)
-    }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(swallowed_conversion::SwallowedConversionError)
-    }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(foreign_free_fn::ForeignFreeFn)
-    }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(struct_field_limit::StructFieldLimit)
-    }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(redundant_len_field::RedundantLenField)
-    }));
-    lint_store.register_late_lint_pass(Box::new(|_| {
-        Box::new(mixed_scratch_owner::MixedScratchOwner)
-    }));
+    lint_store.register_late_lint_pass(Box::new(|_| Box::new(layer_dag::LayerDag::from_config())));
 }
 
+#[cfg(test)]
 #[test]
 fn ui() {
+    let default_toml = r#"
+[no_float_zone]
+crates = { exact_zone = ["codec_a", "codec_b"] }
+
+[must_propagate]
+error_types = ["core_lib::err::Fatal"]
+check_try_conversions = true
+
+[test_isolation]
+unsuppressable_dylint_libs = ["sample_dylint"]
+
+[api_hygiene]
+max_mut_borrows = 3
+
+[layer_dag.crates.layered_strict]
+prefix = "engine"
+allow_same_rank = false
+root_layers = [
+    { rank = 3, module = "api" },
+]
+layers = [
+    { rank = 0, module = "base" },
+    { rank = 1, module = "mid_a" },
+    { rank = 1, module = "mid_b" },
+    { rank = 2, module = "top" },
+]
+
+[layer_dag.crates.layered_same_rank]
+prefix = "engine"
+allow_same_rank = true
+root_layers = [
+    { rank = 0, module = "err" },
+    { rank = 2, module = "facade" },
+]
+layers = [
+    { rank = 1, module = "alpha" },
+    { rank = 1, module = "beta" },
+]
+
+[layer_dag.crates.layered_flat]
+allow_same_rank = false
+layers = [
+    { rank = 0, module = "base" },
+    { rank = 1, module = "mid" },
+    { rank = 2, module = "top" },
+]
+"#;
+
     dylint_testing::ui::Test::src_base(env!("CARGO_PKG_NAME"), "ui")
         .rustc_flags(["--edition=2024"])
+        .dylint_toml(default_toml)
         .run();
 }

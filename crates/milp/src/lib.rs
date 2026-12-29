@@ -13,8 +13,6 @@
 //! - `vipr`: VIPR 1.0 proof emission and independent verification through
 //!   `milp-format`.
 //! - `fs`: enables filesystem path helpers on enabled `milp-format` codecs.
-//! - `serde`: derives serialization/deserialization on public configuration and
-//!   outcome types.
 //! - `tracing`: enables structured diagnostic instrumentation via `milp-core`.
 
 #![deny(missing_docs)]

@@ -1,4 +1,4 @@
-error: struct `FourBorrows` holds 4 `&mut` fields (limit is 3)
+error: struct `FourBorrows` holds 4 `&mut` fields (max is 3)
   --> $DIR/borrow_bag.rs:28:1
    |
 LL | / struct FourBorrows<'a> {
@@ -12,7 +12,7 @@ LL | | }
    = help: group related mutable state into cohesive domain structs instead of bundling borrows
    = note: `#[deny(mut_borrow_bag)]` on by default
 
-error: struct `FourBorrowsTuple` holds 4 `&mut` fields (limit is 3)
+error: struct `FourBorrowsTuple` holds 4 `&mut` fields (max is 3)
   --> $DIR/borrow_bag.rs:35:1
    |
 LL | struct FourBorrowsTuple<'a>(&'a mut i32, &'a mut i32, &'a mut i32, &'a mut i32);
@@ -20,7 +20,7 @@ LL | struct FourBorrowsTuple<'a>(&'a mut i32, &'a mut i32, &'a mut i32, &'a mut 
    |
    = help: group related mutable state into cohesive domain structs instead of bundling borrows
 
-error: struct `FourBorrowsAlias` holds 4 `&mut` fields (limit is 3)
+error: struct `FourBorrowsAlias` holds 4 `&mut` fields (max is 3)
   --> $DIR/borrow_bag.rs:37:1
    |
 LL | / struct FourBorrowsAlias<'a> {
@@ -33,7 +33,7 @@ LL | | }
    |
    = help: group related mutable state into cohesive domain structs instead of bundling borrows
 
-error: struct `FourBorrowsWrapped` holds 4 `&mut` fields (limit is 3)
+error: struct `FourBorrowsWrapped` holds 4 `&mut` fields (max is 3)
   --> $DIR/borrow_bag.rs:44:1
    |
 LL | / struct FourBorrowsWrapped<'a> {

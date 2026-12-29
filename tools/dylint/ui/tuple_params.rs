@@ -1,4 +1,4 @@
-#![allow(dead_code, foreign_free_fn)]
+#![allow(dead_code)]
 
 fn ok_one_ref((first, second): (&mut u32, u32)) {
     *first += second;

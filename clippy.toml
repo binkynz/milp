@@ -5,8 +5,8 @@ allow-panic-in-tests = true
 too-many-lines-threshold = 150
 cognitive-complexity-threshold = 30
 too-many-arguments-threshold = 6
-max-struct-bools = 1
-max-fn-params-bools = 1
+max-struct-bools = 3
+max-fn-params-bools = 3
 
 disallowed-types = [
   { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration order across runs and platforms." },

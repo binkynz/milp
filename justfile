@@ -196,6 +196,197 @@ check-hygiene:
         echo "HYGIENE VIOLATION: banned test or assertion pattern found."
         fail=1
     fi
+
+    # Production-file LOC ratchet (warn > 500, fail > 800 outside temporary allowlist).
+    if ! python3 - <<'PY'
+    import pathlib, re, sys
+
+    warn_limit = 500
+    hard_limit = 800
+    allowlist = {
+        "crates/milp-simplex/src/engine/presolve/reduce.rs",
+        "crates/milp-simplex/src/engine/barrier/cholesky.rs",
+    }
+
+    def count_braces(text: str, state: dict) -> tuple[int, int]:
+        """Count non-comment, non-string `{` and `}` characters in one line."""
+        opens = 0
+        closes = 0
+        i = 0
+        n = len(text)
+        while i < n:
+            if state["block_comment"] > 0:
+                if text.startswith("/*", i):
+                    state["block_comment"] += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    state["block_comment"] -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if state["raw_hashes"] is not None:
+                closing = '"' + "#" * state["raw_hashes"]
+                if text.startswith(closing, i):
+                    i += len(closing)
+                    state["raw_hashes"] = None
+                else:
+                    i += 1
+                continue
+            if state["in_str"]:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    state["in_str"] = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+            if text.startswith("//", i):
+                break
+            if text.startswith("/*", i):
+                state["block_comment"] += 1
+                i += 2
+                continue
+            if text[i] == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                k = i + 1
+                while k < n and text[k] == "#":
+                    k += 1
+                if k < n and text[k] == '"':
+                    state["raw_hashes"] = k - i - 1
+                    i = k + 1
+                    continue
+            if text[i] == '"':
+                state["in_str"] = True
+                i += 1
+                continue
+            if text[i] == "'":
+                if i + 2 < n and text[i + 1] == "\\":
+                    end_q = text.find("'", i + 2)
+                    if end_q != -1 and end_q - i <= 10:
+                        i = end_q + 1
+                        continue
+                elif i + 2 < n and text[i + 2] == "'":
+                    i += 3
+                    continue
+            if text[i] == "{":
+                opens += 1
+            elif text[i] == "}":
+                closes += 1
+            i += 1
+        return opens, closes
+
+    def skip_attr_and_trivia(lines: list[str], idx: int) -> int:
+        """Advance past blank lines, comments, and (possibly multi-line) `#[...]` attributes."""
+        n = len(lines)
+        bracket_depth = 0
+        block_depth = 0
+        while idx < n:
+            s = lines[idx].strip()
+            if block_depth > 0:
+                block_depth += s.count("/*") - s.count("*/")
+                idx += 1
+                continue
+            if bracket_depth > 0:
+                bracket_depth += s.count("[") - s.count("]")
+                idx += 1
+                continue
+            if not s or s.startswith("//"):
+                idx += 1
+                continue
+            if s.startswith("/*"):
+                block_depth += s.count("/*") - s.count("*/")
+                idx += 1
+                continue
+            if s.startswith("#["):
+                bracket_depth += s.count("[") - s.count("]")
+                idx += 1
+                continue
+            break
+        return idx
+
+    def prod_loc(path: pathlib.Path) -> int:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        n = len(lines)
+        test_lines = 0
+        i = 0
+        mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\b")
+        cfg_re = re.compile(r"^\s*#\[cfg\(test\)\](.*)$")
+        while i < n:
+            m = cfg_re.match(lines[i])
+            if not m:
+                i += 1
+                continue
+            rest = m.group(1).strip()
+            if rest:
+                mod_line = i
+                mod_text = rest
+            else:
+                mod_line = skip_attr_and_trivia(lines, i + 1)
+                if mod_line >= n:
+                    break
+                mod_text = lines[mod_line]
+            if not mod_re.match(mod_text):
+                i += 1
+                continue
+            brace_line = mod_line
+            if "{" not in mod_text:
+                if ";" in mod_text:
+                    i = mod_line + 1
+                    continue
+                next_line = skip_attr_and_trivia(lines, mod_line + 1)
+                if next_line < n and lines[next_line].lstrip().startswith("{"):
+                    brace_line = next_line
+                else:
+                    i = mod_line + 1
+                    continue
+            state = {"block_comment": 0, "raw_hashes": None, "in_str": False}
+            depth = 0
+            started = False
+            j = brace_line
+            while j < n:
+                slice_text = mod_text if (j == mod_line and rest) else lines[j]
+                opens, closes = count_braces(slice_text, state)
+                if opens > 0:
+                    started = True
+                depth += opens - closes
+                if started and depth <= 0:
+                    break
+                j += 1
+            if started and depth <= 0:
+                test_lines += j - i + 1
+                i = j + 1
+            else:
+                i = mod_line + 1
+        return n - test_lines
+
+    seen_allowlisted = set()
+    failed = False
+    for p in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
+        rel = p.as_posix()
+        if "tests" in p.parts or p.name in {"tests.rs", "fixtures.rs"}:
+            continue
+        loc = prod_loc(p)
+        if loc > warn_limit:
+            print(f"WARN: prod file > {warn_limit} LOC: {rel} ({loc} LOC)")
+        if rel in allowlist:
+            seen_allowlisted.add(rel)
+            if loc <= hard_limit:
+                print(f"HYGIENE VIOLATION: allowlisted file is now <= {hard_limit} LOC ({loc}); remove from allowlist: {rel}")
+                failed = True
+        elif loc > hard_limit:
+            print(f"HYGIENE VIOLATION: prod file > {hard_limit} LOC ({loc}): {rel}")
+            failed = True
+
+    for rel in sorted(allowlist - seen_allowlisted):
+        print(f"HYGIENE VIOLATION: allowlisted file is missing; remove from allowlist: {rel}")
+        failed = True
+
+    sys.exit(1 if failed else 0)
+    PY
+    then
+        fail=1
+    fi
     exit "$fail"
 
 # Internal helper: run workspace or single-crate tests under a nextest profile (`fast` or `ci`).

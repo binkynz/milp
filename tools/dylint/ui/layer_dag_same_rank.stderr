@@ -1,0 +1,35 @@
+error: module `alpha` (layer 1) must not import from `facade` (layer 2)
+  --> $DIR/layer_dag_same_rank.rs:13:9
+   |
+LL |         use crate::facade::Facade;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: err(0) <- {alpha, beta}(1) <- facade(2)
+   = note: `#[deny(module_layers)]` on by default
+
+error: module `alpha` (layer 1) must not reference `facade` (layer 2)
+  --> $DIR/layer_dag_same_rank.rs:16:27
+   |
+LL |         fn inline_bad(_: &crate::facade::Facade) {}
+   |                           ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: dependencies must follow downward layer order: err(0) <- {alpha, beta}(1) <- facade(2)
+
+error: unclassified module `rogue_engine` in crate `layered_same_rank` has no entry in `MODULE_LAYERS`
+  --> $DIR/layer_dag_same_rank.rs:25:13
+   |
+LL |     pub mod rogue_engine {}
+   |             ^^^^^^^^^^^^
+   |
+   = help: add `rogue_engine` to the layer table: err(0) <- {alpha, beta}(1) <- facade(2)
+
+error: unclassified module `rogue_root` in crate `layered_same_rank` has no entry in `MODULE_LAYERS`
+  --> $DIR/layer_dag_same_rank.rs:35:5
+   |
+LL | mod rogue_root {}
+   |     ^^^^^^^^^^
+   |
+   = help: add `rogue_root` to the layer table: err(0) <- {alpha, beta}(1) <- facade(2)
+
+error: aborting due to 4 previous errors
+
