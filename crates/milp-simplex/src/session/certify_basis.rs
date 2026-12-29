@@ -1,6 +1,6 @@
 //! Exact basis-solve certification fallbacks and weak-duality stopped bound verification.
 
-use milp_core::clock::{CounterFamily, Deadline, DetClock, Ops};
+use milp_core::clock::{CounterFamily, DetClock};
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 use milp_core::util::i64_to_f64;
@@ -15,8 +15,7 @@ use crate::cert::{
 use crate::lp::{Scaling, WorkingView};
 use crate::simplex::EngineState;
 use crate::types::{
-    Coeff, ColumnKind, Error, LpCol, LpRow, RunControl, RunLimits, StopKind, classify_col,
-    structural_col,
+    Coeff, ColumnKind, Error, LpCol, LpRow, RunControl, StopKind, classify_col, structural_col,
 };
 
 const MAX_FARKAS_BASIS_CANDIDATES: usize = 8;
@@ -302,7 +301,7 @@ pub(super) fn try_exact_dual_bound(
     if view.model().row_count() == 0 {
         return Ok(None);
     }
-    if let Some(d_f64) = super::certify::unscale_dual_vec(view, scaling, state)
+    if let Some(d_f64) = super::certify::unscale_dual_vec(scaling, state)
         && let Some(dual) = super::certify::reconstruct_vec(&d_f64, ReconMode::Rational)
         && let Some(bound) = exact_valid_dual_bound(view, &dual)?
     {
@@ -321,21 +320,12 @@ pub(super) fn try_exact_dual_bound(
         Err(err) => return Err(err),
     };
     let weights = control.clock().weights();
-    let now = control.clock().now();
-    let mut sub_clock = match control.clock().cancel_token() {
+    let child = control.child_limits()?.without_iter_limit();
+    let mut sub_clock = match child.cancel() {
         Some(tok) => DetClock::with_cancel(control.clock().worker(), weights, tok.clone()),
         None => DetClock::new(control.clock().worker(), weights),
     };
-    let mut sub_limits = RunLimits::unbounded();
-    if let Some(rem) = control.limits().budget_deadline().remaining(now) {
-        sub_limits =
-            sub_limits.with_budget_deadline(Deadline::at(sub_clock.now().saturating_add(rem)));
-    }
-    if let Some(rem) = control.limits().stop_deadline().remaining(now) {
-        sub_limits =
-            sub_limits.with_stop_deadline(Deadline::at(sub_clock.now().saturating_add(rem)));
-    }
-    let mut sub_ctrl = RunControl::new(&mut sub_clock, sub_limits);
+    let mut sub_ctrl = RunControl::from_child(&mut sub_clock, &child);
     let sparse_y = solve_farkas_basis(
         view,
         state.basis.partition().basic_cols().as_slice(),
@@ -347,21 +337,13 @@ pub(super) fn try_exact_dual_bound(
         .tallies()
         .exact_solves
         .saturating_add(sub_tallies.exact_solves);
-    if !sub_tallies.work.is_zero() {
-        let rate = u64::from(weights.rate(CounterFamily::Factorisation));
-        let ops = if rate == 0 {
-            sub_tallies.work.get()
-        } else {
-            sub_tallies.work.get().div_ceil(rate)
-        };
-        let _ = control.record(CounterFamily::Factorisation, Ops::new(ops));
-    }
+    let _ = control.charge_work(CounterFamily::Factorisation, sub_tallies.work);
     let sparse_y = match sparse_y {
         Ok(y) => y,
         Err(
             Error::SingularBasis
             | Error::ExactOverflow
-            | Error::LimitReached
+            | Error::LimitReached(_)
             | Error::NumericalFailure { .. },
         ) => return Ok(None),
         Err(err) => return Err(err),

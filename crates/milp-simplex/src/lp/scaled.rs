@@ -5,11 +5,7 @@ use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::sparse::Lines;
 
 use super::{Scaling, WorkingView};
-use crate::types::{Coeff, Col, Error, LpCol, LpRow, Stage};
-
-fn canonical_zero(v: f64) -> f64 {
-    if v.total_cmp(&-0.0).is_eq() { 0.0 } else { v }
-}
+use crate::types::{BoundError, Coeff, Col, Error, LpCol, LpRow, Stage, canonical_zero};
 
 /// Scaled closed interval `[lower, upper]` using IEEE-754 infinities for unbounded sides
 /// (with `-0.0` normalized to `+0.0`).
@@ -26,7 +22,7 @@ impl ScaledRange {
     pub fn new(lower: f64, upper: f64) -> Result<Self, Error> {
         let (lower, upper) = (canonical_zero(lower), canonical_zero(upper));
         if lower.is_nan() || upper.is_nan() || lower.total_cmp(&upper).is_gt() {
-            return Err(Error::InvalidBound("scaled bound range is NaN or inverted"));
+            return Err(Error::InvalidBound(BoundError::InvalidScaledRange));
         }
         Ok(Self { lower, upper })
     }

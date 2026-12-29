@@ -4,12 +4,12 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::{f64_max, f64_min};
 
-use super::crossover::CrossoverOutcome;
-use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
-use super::pricing::price_row_transpose;
-use super::{ColumnView, EngineState, SimplexWorkspace, SolveContext};
+use super::CrossoverOutcome;
 use crate::basis::{Basis, RepairMode, Status};
 use crate::lp::ScaledRange;
+use crate::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
+use crate::simplex::pricing::price_row_transpose;
+use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Col, Error, Position, RunControl};
 
 struct PushLeave {
@@ -115,7 +115,7 @@ pub(super) fn primal_push(
         state
             .basis
             .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
-        price_row_transpose(lp, &ws.rho, &mut ws.work_row, ColumnView::All, control)?;
+        price_row_transpose(lp, &ws.rho, &mut ws.work_row, control)?;
         let expected_pivot = ws.work_row.get(entering).ok_or(Error::DimensionMismatch)?;
         let rc_e = *state
             .iterate

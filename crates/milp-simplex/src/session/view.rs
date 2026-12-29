@@ -8,10 +8,7 @@ use crate::basis::{BasisSnapshot, SolveScratch, Status};
 use crate::cert::{CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate};
 use crate::lp::{ScaledLp, SharedLpCore, TrailMark};
 use crate::simplex::{EdgeWeightEngine, EngineState, Iterate};
-use crate::types::{
-    Col, ColumnKind, Error, LpCol, LpRow, Policy, Position, RunControl, StopKind, classify_col,
-    structural_col,
-};
+use crate::types::{Col, Error, LpCol, LpRow, Policy, Position, RunControl, StopKind};
 
 /// Terminal or cooperatively stopped outcome returned by [`super::Session::solve`] and [`super::solve`].
 #[derive(Clone, Debug)]
@@ -36,6 +33,22 @@ pub enum LpOutcome {
 }
 
 impl LpOutcome {
+    /// Constructs a validated [`Self::Stopped`] outcome, dropping `primal` if any entry is
+    /// non-finite so callers enforce primal finiteness in one place.
+    #[must_use]
+    pub fn stopped(
+        kind: StopKind,
+        dual_bound: Option<CertValue>,
+        primal: Option<IndexVec<LpCol, f64>>,
+    ) -> Self {
+        let primal = primal.filter(|vec| vec.as_slice().iter().all(|v| v.is_finite()));
+        Self::Stopped {
+            kind,
+            dual_bound,
+            primal,
+        }
+    }
+
     /// Returns `true` when `self` carries an exact terminal proof certificate.
     #[must_use]
     pub const fn is_certified_terminal(&self) -> bool {
@@ -185,11 +198,11 @@ impl TableauView<'_> {
             .partition()
             .basic_col(pos)
             .ok_or(Error::DimensionMismatch)?;
-        let basic_exp = self.primal_scale_exp(basic_col)?;
+        let basic_exp = self.core.scaling().primal_scale_exp(basic_col)?;
         let touched: Vec<Col> = out.touched().to_vec();
         for col in touched {
             let val = out.get(col).ok_or(Error::DimensionMismatch)?;
-            let col_exp = self.primal_scale_exp(col)?;
+            let col_exp = self.core.scaling().primal_scale_exp(col)?;
             out.set(col, mul_pow2(val, basic_exp - col_exp))?;
         }
         Ok(())
@@ -203,7 +216,7 @@ impl TableauView<'_> {
             .state
             .iterate
             .primal
-            .get(structural_col(col))
+            .get(crate::types::structural_col(col))
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         self.core
@@ -228,25 +241,5 @@ impl TableauView<'_> {
             .scaling()
             .unscale_dual(row, scaled)
             .ok_or(Error::DimensionMismatch)
-    }
-
-    fn primal_scale_exp(&self, col: Col) -> Result<i32, Error> {
-        let model = self.core.model();
-        match classify_col(model.var_count(), model.row_count(), col)
-            .ok_or(Error::DimensionMismatch)?
-        {
-            ColumnKind::Structural(lp_col) => self
-                .core
-                .scaling()
-                .col_exp(lp_col)
-                .map(i32::from)
-                .ok_or(Error::DimensionMismatch),
-            ColumnKind::Logical(lp_row) => self
-                .core
-                .scaling()
-                .row_exp(lp_row)
-                .map(|e| -i32::from(e))
-                .ok_or(Error::DimensionMismatch),
-        }
     }
 }

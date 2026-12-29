@@ -88,12 +88,11 @@ allow_same_rank = false
 layers = [
     { rank = 0, module = "types" },
     { rank = 1, module = "lp" },
-    # planned:
     { rank = 2, module = "basis" },
+    { rank = 2, module = "cert" },
+    { rank = 2, module = "barrier" },
     { rank = 3, module = "presolve" },
     { rank = 3, module = "simplex" },
-    { rank = 3, module = "barrier" },
-    { rank = 4, module = "cert" },
-    # planned:
+    { rank = 4, module = "crossover" },
     { rank = 5, module = "session" },
 ]

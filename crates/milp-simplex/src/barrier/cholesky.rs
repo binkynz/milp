@@ -12,6 +12,60 @@ use super::standard::StandardForm;
 use super::symbolic::SymbolicFactor;
 use crate::types::{Error, RunControl};
 
+/// Shared immutable standard-form and symbolic-factor context across barrier Cholesky calls.
+#[derive(Clone, Copy)]
+pub(in crate::barrier) struct FactorCtx<'a> {
+    pub(in crate::barrier) std_lp: &'a StandardForm,
+    pub(in crate::barrier) symbolic: &'a SymbolicFactor,
+}
+
+/// Shared numeric parameters for sparse `LDL^T` and dense SMW factorization.
+#[derive(Clone, Copy)]
+pub(in crate::barrier) struct FactorParams<'a> {
+    pub(in crate::barrier) diag_d: &'a [f64],
+    pub(in crate::barrier) reg_d: f64,
+    pub(in crate::barrier) pivot_floor: f64,
+}
+
+/// Non-cloneable numeric `LDL^T` solver pairing factor storage with its reusable scratch buffers.
+#[derive(Debug)]
+pub(in crate::barrier) struct CholeskySolver {
+    numeric: NumericFactor,
+    work: CholeskyWork,
+}
+
+impl CholeskySolver {
+    /// Allocates numeric storage and scratch buffers matching `symbolic`.
+    #[must_use]
+    pub(in crate::barrier) fn new(symbolic: &SymbolicFactor) -> Self {
+        Self {
+            numeric: NumericFactor::new(symbolic),
+            work: CholeskyWork::new(symbolic),
+        }
+    }
+
+    /// Factorizes `A_s D_s A_s^T + reg_d I` (and optional dense SMW complement).
+    pub(in crate::barrier) fn factorize(
+        &mut self,
+        ctx: FactorCtx<'_>,
+        params: FactorParams<'_>,
+        control: &mut RunControl<'_>,
+    ) -> Result<FactorStatus, Error> {
+        self.numeric.factorize(ctx, params, &mut self.work, control)
+    }
+
+    /// Solves the factorized normal equations using the paired scratch buffers.
+    pub(in crate::barrier) fn solve(
+        &mut self,
+        ctx: FactorCtx<'_>,
+        rhs: &[f64],
+        sol: &mut [f64],
+    ) -> Result<(), Error> {
+        self.numeric
+            .solve(ctx.std_lp, ctx.symbolic, rhs, sol, &mut self.work)
+    }
+}
+
 /// Outcome metadata returned by numeric `LDL^T` + SMW factorization.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum FactorStatus {
@@ -104,20 +158,20 @@ impl NumericFactor {
     ///
     /// Returns [`Error::LimitReached`] on cooperative stop or [`Error::DimensionMismatch`] on
     /// incompatible slice lengths.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "separates reusable scratch buffers from numeric factor state"
-    )]
     pub(super) fn factorize(
         &mut self,
-        std_lp: &StandardForm,
-        symbolic: &SymbolicFactor,
-        diag_d: &[f64],
-        reg_d: f64,
-        pivot_floor: f64,
+        ctx: FactorCtx<'_>,
+        params: FactorParams<'_>,
         work: &mut CholeskyWork,
         control: &mut RunControl<'_>,
     ) -> Result<FactorStatus, Error> {
+        let FactorParams {
+            diag_d,
+            reg_d,
+            pivot_floor,
+        } = params;
+        let std_lp = ctx.std_lp;
+        let symbolic = ctx.symbolic;
         let dim = symbolic.dim;
         if diag_d.len() != std_lp.col_count() || !reg_d.is_finite() || reg_d.total_cmp(&0.0).is_lt()
         {
@@ -170,21 +224,17 @@ impl NumericFactor {
             if flop_acc >= 4096 || (new_k & 63) == 63 {
                 let charge = flop_acc.max(1);
                 flop_acc = 0;
-                if !control.charge_ops(CounterFamily::Factorisation, Ops::new(charge)) {
-                    return Err(Error::LimitReached);
-                }
+                control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(charge))?;
             }
         }
-        if flop_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(flop_acc)) {
-            return Err(Error::LimitReached);
+        if flop_acc > 0 {
+            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(flop_acc))?;
         }
 
         if let Some(mut smw) = self.smw.take() {
             let smw_status = smw.build(
-                std_lp,
-                symbolic,
-                diag_d,
-                pivot_floor,
+                ctx,
+                params,
                 work,
                 |r, o, t| self.solve_sparse_only(symbolic, r, o, t),
                 control,

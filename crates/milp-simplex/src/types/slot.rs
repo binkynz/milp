@@ -59,6 +59,15 @@ pub fn logical_col(var_count: usize, row: LpRow) -> Result<Col, Error> {
     Ok(Col::new(raw))
 }
 
+/// Converts `value` into a `u32` slot index, returning [`Error::Capacity`] on overflow.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "private module cannot use pub under unreachable_pub"
+)]
+pub(crate) fn checked_u32(value: usize, table: TableKind) -> Result<u32, Error> {
+    u32::try_from(value).map_err(|_| Error::Capacity(CapacityError::u32_overflow(table, value)))
+}
+
 /// Classifies an extended [`Col`] relative to `(var_count, row_count)`, returning `None` if out of range.
 #[must_use]
 pub fn classify_col(var_count: usize, row_count: usize, col: Col) -> Option<ColumnKind> {
@@ -75,3 +84,61 @@ pub fn classify_col(var_count: usize, row_count: usize, col: Col) -> Option<Colu
         None
     }
 }
+
+/// Sparse ray hint pairing typed index keys with floating-point magnitudes using total float
+/// equality so outcomes deriving `PartialEq` stay consistent with `-0.0` / `NaN`.
+#[derive(Clone, Debug)]
+pub struct RayHint<K>(Vec<(K, f64)>);
+
+impl<K> RayHint<K> {
+    /// Wraps a sparse `(key, value)` hint vector.
+    #[must_use]
+    pub const fn new(entries: Vec<(K, f64)>) -> Self {
+        Self(entries)
+    }
+
+    /// Borrowed slice view of the sparse hint entries.
+    #[must_use]
+    pub fn as_slice(&self) -> &[(K, f64)] {
+        &self.0
+    }
+
+    /// Unwraps the inner vector.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<(K, f64)> {
+        self.0
+    }
+}
+
+impl<K> std::ops::Deref for RayHint<K> {
+    type Target = [(K, f64)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<K> AsRef<[(K, f64)]> for RayHint<K> {
+    fn as_ref(&self) -> &[(K, f64)] {
+        &self.0
+    }
+}
+
+impl<K> From<Vec<(K, f64)>> for RayHint<K> {
+    fn from(entries: Vec<(K, f64)>) -> Self {
+        Self(entries)
+    }
+}
+
+impl<K: PartialEq> PartialEq for RayHint<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|((ka, xa), (kb, xb))| ka == kb && xa.total_cmp(xb).is_eq())
+    }
+}
+
+impl<K: Eq> Eq for RayHint<K> {}

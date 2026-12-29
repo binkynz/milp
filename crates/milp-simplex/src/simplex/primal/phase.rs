@@ -4,18 +4,18 @@
 use milp_core::domain::BoundSide;
 use milp_core::index::IndexVec;
 
-use super::overlay::PerturbOverlay;
-use super::pricing::{apply_dual_step, effective_primal_tol, price_row_transpose};
-use super::primal_pricing::EnteringCol;
-use super::{EngineState, SimplexWorkspace, SolveContext};
+use super::pricing::EnteringCol;
 use crate::basis::Status;
+use crate::simplex::overlay::PerturbOverlay;
+use crate::simplex::pricing::{apply_dual_step, effective_primal_tol, price_row_transpose};
+use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Error, Position, RunControl};
 
 const PERTURB_GEOM_STEP: f64 = 10.0;
 
 /// Active phase of primal simplex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PrimalPhase {
+pub(in crate::simplex) enum PrimalPhase {
     /// Minimizing the piecewise-linear sum of bound infeasibilities.
     PhaseOne,
     /// Optimizing the real objective over a primal-feasible basis.
@@ -25,14 +25,14 @@ pub(super) enum PrimalPhase {
 impl PrimalPhase {
     /// Returns `true` during Phase I.
     #[must_use]
-    pub(super) const fn is_phase_one(self) -> bool {
+    pub(in crate::simplex) const fn is_phase_one(self) -> bool {
         matches!(self, Self::PhaseOne)
     }
 }
 
 /// Evaluates basic primal values and Phase-I violation signs, returning the updated phase and
 /// refreshing either Phase-I or Phase-II duals and reduced costs.
-pub(super) fn evaluate_phase_and_duals(
+pub(in crate::simplex) fn evaluate_phase_and_duals(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &PerturbOverlay,
@@ -56,7 +56,7 @@ pub(super) fn evaluate_phase_and_duals(
 }
 
 /// Refreshes Phase-I violation signs incrementally after a pivot or bound flip.
-pub(super) fn refresh_phase1_state(
+pub(in crate::simplex) fn refresh_phase1_state(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &PerturbOverlay,
@@ -115,7 +115,7 @@ fn update_violation_costs(
 }
 
 /// Solves `B^T y = phase_costs` (preloaded in `ws.unit`) and refreshes reduced costs.
-pub(super) fn recompute_phase1_duals(
+pub(in crate::simplex) fn recompute_phase1_duals(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     ws: &mut SimplexWorkspace,
@@ -128,12 +128,12 @@ pub(super) fn recompute_phase1_duals(
     state
         .basis
         .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
-    price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, ctx.col_view, control)?;
+    price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, control)?;
     apply_dual_step(&mut state.iterate, &ws.rho, &ws.work_row, 1.0)
 }
 
 /// Computes `ws.edge_dots = (B^{-T} alpha)^T [A, -I]` for primal steepest-edge updates.
-pub(super) fn compute_primal_edge_dots(
+pub(in crate::simplex) fn compute_primal_edge_dots(
     ctx: SolveContext<'_>,
     state: &EngineState,
     ws: &mut SimplexWorkspace,
@@ -153,17 +153,11 @@ pub(super) fn compute_primal_edge_dots(
         &mut ws.solve,
         control,
     )?;
-    price_row_transpose(
-        ctx.lp,
-        &ws.flip_rhs,
-        &mut ws.edge_dots,
-        ctx.col_view,
-        control,
-    )
+    price_row_transpose(ctx.lp, &ws.flip_rhs, &mut ws.edge_dots, control)
 }
 
 /// Widens basic variable bounds deterministically proportional to `effective_primal_tol`.
-pub(super) fn apply_bound_perturbation(
+pub(in crate::simplex) fn apply_bound_perturbation(
     ctx: SolveContext<'_>,
     state: &EngineState,
     overlay: &mut PerturbOverlay,
@@ -171,7 +165,10 @@ pub(super) fn apply_bound_perturbation(
     let base_tol = ctx.policy.primal_tol();
     let row_count = state.basis.partition().row_count();
     for pos_idx in 0..row_count {
-        let pos = Position::new(u32::try_from(pos_idx).map_err(|_| Error::DimensionMismatch)?);
+        let pos = Position::new(crate::types::checked_u32(
+            pos_idx,
+            milp_core::index::TableKind::IndexTable,
+        )?);
         let bcol = state
             .basis
             .partition()
@@ -197,7 +194,7 @@ pub(super) fn apply_bound_perturbation(
 }
 
 /// Flips a nonbasic entering variable to its opposite bound without changing the basis.
-pub(super) fn apply_entering_flip(
+pub(in crate::simplex) fn apply_entering_flip(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &PerturbOverlay,
@@ -234,7 +231,7 @@ pub(super) fn apply_entering_flip(
 }
 
 /// Computes the squared column reference norm `1 + ||alpha||^2` for steepest-edge/Devex updates.
-pub(super) fn primal_ref_norm_sq(ws: &SimplexWorkspace) -> Result<f64, Error> {
+pub(in crate::simplex) fn primal_ref_norm_sq(ws: &SimplexWorkspace) -> Result<f64, Error> {
     let mut sum = 1.0_f64;
     for &pos in ws.alpha.touched() {
         let v = ws.alpha.get(pos).ok_or(Error::DimensionMismatch)?;
@@ -244,7 +241,7 @@ pub(super) fn primal_ref_norm_sq(ws: &SimplexWorkspace) -> Result<f64, Error> {
 }
 
 /// Restores exact nonbasic statuses (including `Status::Fixed`) after clearing bound shifts.
-pub(super) fn restore_nonbasic_bounds(
+pub(in crate::simplex) fn restore_nonbasic_bounds(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &mut PerturbOverlay,
@@ -255,7 +252,10 @@ pub(super) fn restore_nonbasic_bounds(
     overlay.clear();
     let col_count = state.basis.partition().col_count();
     for idx in 0..col_count {
-        let col = crate::types::Col::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+        let col = crate::types::Col::new(crate::types::checked_u32(
+            idx,
+            milp_core::index::TableKind::IndexTable,
+        )?);
         let status = state
             .basis
             .partition()
@@ -275,10 +275,10 @@ pub(super) fn restore_nonbasic_bounds(
 }
 
 /// Refactorizes the basis, repairing singular slots and preserving untouched primal weights.
-pub(super) fn rebuild_primal_factor(
+pub(in crate::simplex) fn rebuild_primal_factor(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
-    weights: &mut super::weights::EdgeWeightEngine<crate::types::Col>,
+    weights: &mut crate::simplex::weights::EdgeWeightEngine<crate::types::Col>,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<bool, Error> {
@@ -298,17 +298,17 @@ pub(super) fn rebuild_primal_factor(
 }
 
 /// Updates primal edge weights after an accepted pivot, resetting on overflow.
-pub(super) fn finish_primal_weights(
+pub(in crate::simplex) fn finish_primal_weights(
     ctx: SolveContext<'_>,
     state: &EngineState,
-    weights: &mut super::weights::EdgeWeightEngine<crate::types::Col>,
-    pivot: super::weights::WeightPivot<crate::types::Col>,
+    weights: &mut crate::simplex::weights::EdgeWeightEngine<crate::types::Col>,
+    pivot: crate::simplex::weights::WeightPivot<crate::types::Col>,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<(), Error> {
     let w_out = weights.update_primal(pivot, &ws.work_row, &ws.edge_dots)?;
     weights.note_devex_entering(pivot.entering);
-    if matches!(w_out, super::weights::WeightOutcome::ResetRequired) {
+    if matches!(w_out, crate::simplex::weights::WeightOutcome::ResetRequired) {
         if control.is_stopped() {
             weights.invalidate();
             return Ok(());
@@ -320,27 +320,28 @@ pub(super) fn finish_primal_weights(
 
 /// Borrowed overlay and edge-weight state passed into [`prepare_primal_pivot`].
 #[derive(Clone, Copy)]
-pub(super) struct PrimalPivotEnv<'a> {
-    pub(super) overlay: &'a PerturbOverlay,
-    pub(super) weights: &'a super::weights::EdgeWeightEngine<crate::types::Col>,
+pub(in crate::simplex) struct PrimalPivotEnv<'a> {
+    pub(in crate::simplex) overlay: &'a PerturbOverlay,
+    pub(in crate::simplex) weights:
+        &'a crate::simplex::weights::EdgeWeightEngine<crate::types::Col>,
 }
 
 /// Verified pivot data returned by [`prepare_primal_pivot`].
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PreparedPrimalPivot {
-    pub(super) expected: f64,
-    pub(super) ref_norm_sq: f64,
-    pub(super) leaving_status: Status,
-    pub(super) leaving_bound: f64,
+pub(in crate::simplex) struct PreparedPrimalPivot {
+    pub(in crate::simplex) expected: f64,
+    pub(in crate::simplex) ref_norm_sq: f64,
+    pub(in crate::simplex) leaving_status: Status,
+    pub(in crate::simplex) leaving_bound: f64,
 }
 
 /// Solves `BTRAN` and prices the pivot row, returning `Some(PreparedPrimalPivot)`
 /// when `FTRAN`/`BTRAN` pivots agree within `1e-7`, or `None` on disagreement.
-pub(super) fn prepare_primal_pivot(
+pub(in crate::simplex) fn prepare_primal_pivot(
     ctx: SolveContext<'_>,
     state: &EngineState,
     env: PrimalPivotEnv<'_>,
-    pair: (EnteringCol, super::ratio::PrimalBreakpoint),
+    pair: (EnteringCol, crate::simplex::ratio::PrimalBreakpoint),
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<Option<PreparedPrimalPivot>, Error> {
@@ -352,18 +353,18 @@ pub(super) fn prepare_primal_pivot(
     state
         .basis
         .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
-    price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, ctx.col_view, control)?;
+    price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, control)?;
     let expected = ws
         .work_row
         .get(entering.col)
         .ok_or(Error::DimensionMismatch)?;
-    if !super::pricing::pivots_agree(pivot_alpha, expected) {
+    if !crate::simplex::pricing::pivots_agree(pivot_alpha, expected) {
         return Ok(None);
     }
     let ref_norm_sq = primal_ref_norm_sq(ws)?;
     if matches!(
         weights.state(),
-        super::weights::WeightState::SteepestEdge { .. }
+        crate::simplex::weights::WeightState::SteepestEdge { .. }
     ) {
         compute_primal_edge_dots(ctx, state, ws, control)?;
     }

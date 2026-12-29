@@ -40,7 +40,10 @@ impl PresolvePass for ImpliedFree {
             if let Some(stop) = control.check_stop() {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let col = LpCol::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+            let col = LpCol::new(crate::types::checked_u32(
+                idx,
+                milp_core::index::TableKind::Columns,
+            )?);
             if !state.is_col_active(col) {
                 continue;
             }
@@ -200,32 +203,22 @@ fn try_substitute_free_col(
     let Some(cand) = chosen else {
         return Ok(());
     };
-    commit_substitution(
-        state,
-        col,
-        cand.row,
-        cand.coeff,
-        cand.rhs,
-        cand.row_entries,
-        col_entries,
-        tallies,
-    )
+    commit_substitution(state, col, cand, col_entries, tallies)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "atomic pre-validated substitution commit avoids bundling transient borrow-bags"
-)]
 fn commit_substitution(
     state: &mut PresolveState,
     col: LpCol,
-    pivot_row: LpRow,
-    coeff: Coeff,
-    rhs: Coeff,
-    pivot_entries: Vec<(LpCol, Coeff)>,
+    cand: SubstCandidate,
     col_entries: Vec<(LpRow, Coeff)>,
     tallies: &mut PassStats,
 ) -> Result<(), Error> {
+    let SubstCandidate {
+        row: pivot_row,
+        coeff,
+        rhs,
+        row_entries: pivot_entries,
+    } = cand;
     let sign = i128::from(coeff.get()); // ±1
     let min_obj_col = state.min_obj(col)?;
     let col_other_entries: Vec<(LpRow, Coeff)> = col_entries

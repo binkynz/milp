@@ -1,14 +1,13 @@
 //! Rank-3 exact-recoverable LP presolve pipeline and postsolve interfaces.
 //!
 //! This module depends strictly on [`crate::types`], [`crate::lp`], and [`crate::basis`]; exact
-//! certificate verification remains in rank-4 certification and is invoked by session logic.
+//! certificate verification remains in rank-2 certification and is invoked by session logic.
 //! Every reduction emits a reversible [`RecoveryOp`] so primal values, dual multipliers, Farkas
 //! rays, and unbounded recession rays postsolve exactly back to the original model.
 
 mod activity;
 mod basis_map;
 mod dualize;
-mod exact_val;
 mod ops;
 mod passes;
 mod postsolve;
@@ -24,8 +23,7 @@ use milp_core::index::IndexVec;
 use milp_core::util::usize_to_u64;
 
 pub use self::basis_map::BasisMap;
-pub use self::dualize::{DualizedModel, PresolvedDualLp, try_dualize_model};
-pub use self::exact_val::{ExactVal, PostsolveScalar};
+pub use self::dualize::{DualizedModel, try_dualize_model};
 pub use self::ops::{ForcedVar, RecoveryOp};
 pub use self::postsolve::{Postsolve, PrimalDualPair, UnboundedPair};
 #[expect(
@@ -33,6 +31,7 @@ pub use self::postsolve::{Postsolve, PrimalDualPair, UnboundedPair};
     reason = "canonical presolve state type"
 )]
 pub use self::state::PresolveState;
+use crate::cert::CertValue;
 use crate::lp::Model;
 use crate::types::{Error, LpCol, LpRow, RunControl, StopKind};
 
@@ -49,8 +48,8 @@ pub enum Orientation {
     ///
     /// Falls back to [`Self::Primal`] when dualization is unsupported (ranged rows or nonzero
     /// finite variable bounds) or when dual presolve reports dual infeasibility. Reduced dual
-    /// models are returned via [`PresolveResult::ReducedDualized`] carrying their
-    /// [`DualizedModel`] transform so uncrushing cannot skip back to the wrong coordinates.
+    /// models are returned via [`PresolveResult::Reduced`] with the [`DualizedModel`] transform
+    /// folded inside [`Postsolve`].
     Dualized,
 }
 
@@ -150,25 +149,25 @@ pub enum PresolveTerminal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawSolution {
     /// Primal values indexed by original [`LpCol`].
-    pub primal: IndexVec<LpCol, ExactVal>,
+    pub primal: IndexVec<LpCol, CertValue>,
     /// Minimization-oriented dual multipliers indexed by original [`LpRow`].
-    pub dual: IndexVec<LpRow, ExactVal>,
+    pub dual: IndexVec<LpRow, CertValue>,
 }
 
 /// Exact Farkas dual ray postsolved back to the original model coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawFarkas {
     /// Sparse nonzero `(row, multiplier)` pairs indexed by original [`LpRow`].
-    pub dual_ray: Vec<(LpRow, ExactVal)>,
+    pub dual_ray: Vec<(LpRow, CertValue)>,
 }
 
 /// Exact unboundedness proof (base point + recession ray) in original model coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawRay {
     /// Feasible base point indexed by original [`LpCol`].
-    pub base_point: IndexVec<LpCol, ExactVal>,
+    pub base_point: IndexVec<LpCol, CertValue>,
     /// Sparse nonzero `(col, direction)` pairs indexed by original [`LpCol`].
-    pub ray: Vec<(LpCol, ExactVal)>,
+    pub ray: Vec<(LpCol, CertValue)>,
 }
 
 /// Reduced LP model bundled with its exact postsolve stack and orientation.
@@ -176,7 +175,8 @@ pub struct RawRay {
 pub struct PresolvedLp {
     /// Compacted reduced immutable exact LP model.
     pub model: Model,
-    /// Reversible exact undo stack and original-to-reduced basis map.
+    /// Reversible exact undo stack (including optional outermost dualization transform) and
+    /// original-to-reduced basis map.
     pub postsolve: Postsolve,
     /// Aggregate reduction statistics.
     pub stats: PresolveStats,
@@ -191,11 +191,9 @@ pub struct PresolvedLp {
     reason = "canonical presolve result enum"
 )]
 pub enum PresolveResult {
-    /// Reduced primal model requiring downstream optimization and postsolve.
+    /// Reduced model requiring downstream optimization and postsolve (dualized models carry their
+    /// transform inside [`PresolvedLp::postsolve`]).
     Reduced(Box<PresolvedLp>),
-    /// Reduced dual model carrying its [`DualizedModel`] transform for exact uncrushing back to
-    /// the original primal model.
-    ReducedDualized(Box<PresolvedDualLp>),
     /// Completely solved during presolve (postsolved to original coordinates).
     Solved(RawSolution),
     /// Proven primal-infeasible during presolve (postsolved to original coordinates).

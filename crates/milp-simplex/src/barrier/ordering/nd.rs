@@ -5,7 +5,7 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::usize_to_u64;
 
-use super::ordering::{Adjacency, Ordering, charge_if_large, dense_hub_threshold, next_stamp};
+use super::{Adjacency, Ordering, charge_if_large, dense_hub_threshold, next_stamp};
 use crate::types::{Error, RunControl};
 
 const ND_BASE_SIZE: usize = 64;
@@ -355,7 +355,7 @@ impl NdWork {
 ///
 /// Returns [`Error::DimensionMismatch`] on malformed adjacency indices or when BFS depth exceeds
 /// `u32::MAX`, or [`Error::LimitReached`] when `control` stops.
-pub(super) fn compute_nd_ordering(
+pub(in crate::barrier) fn compute_nd_ordering(
     adj: &Adjacency,
     control: &mut RunControl<'_>,
 ) -> Result<Ordering, Error> {
@@ -406,8 +406,8 @@ pub(super) fn compute_nd_ordering(
         }
         charge_if_large(&mut ops_acc, 4096, CounterFamily::Factorisation, control)?;
     }
-    if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
-        return Err(Error::LimitReached);
+    if ops_acc > 0 {
+        control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
     }
     Ordering::new(work.perm, work.inv_perm)
 }

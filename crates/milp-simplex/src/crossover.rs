@@ -1,21 +1,50 @@
-//! Barrier-to-simplex crossover converting a Tier-0 [`BarrierPoint`] into a clean vertex
+//! Barrier-to-simplex crossover converting a [`BarrierPoint`] into a clean vertex
 //! [`EngineState`] via batched primal push and dual push, reusing live [`Basis`] and
-//! `super::pivot::apply_pivot_tx` with zero duplicate pivot or cleanup simplex logic.
+//! `crate::simplex::pivot::apply_pivot_tx` with zero duplicate pivot or cleanup simplex logic.
+
+mod dual;
+mod push;
+#[cfg(test)]
+mod tests;
 
 use milp_core::util::f64_max;
 
-use super::crossover_dual::{dual_push, swap_fixed_logicals};
-use super::crossover_push::primal_push;
-use super::pricing::resting_value;
-use super::{EngineState, SimplexWorkspace, SolveContext, classify_error_stop};
+use self::dual::{dual_push, swap_fixed_logicals};
+use self::push::primal_push;
+use crate::barrier::BarrierPoint;
 use crate::basis::{Basis, Partition, RepairMode, Status};
 use crate::lp::ScaledRange;
-use crate::types::{BarrierPoint, Col, Error, RunControl, Stage, StopKind};
+use crate::simplex::pricing::resting_value;
+use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
+use crate::types::{Col, Error, RunControl, Stage, StopKind};
 
-pub(super) const BOUND_PUSH_REL: f64 = 1e-5;
+const BOUND_PUSH_REL: f64 = 1e-5;
+
+/// Maps recoverable crossover errors to terminal [`CrossoverOutcome`] variants.
+fn classify_error_stop(err: Error) -> Result<CrossoverOutcome, Error> {
+    match err {
+        Error::LimitReached(kind) => Ok(CrossoverOutcome::Stopped(kind)),
+        Error::SingularBasis | Error::NumericalFailure { .. } => {
+            Ok(CrossoverOutcome::Breakdown(Stage::Barrier))
+        }
+        Error::Invariant(_)
+        | Error::Sparse(_)
+        | Error::Capacity(_)
+        | Error::DimensionMismatch
+        | Error::InvalidPolicy(_)
+        | Error::InvalidModel(_)
+        | Error::InvalidBound(_)
+        | Error::ExactOverflow
+        | Error::InvalidCertificate(_) => Err(err),
+    }
+}
 
 /// Suggested cleanup simplex engine after crossover produces a clean vertex basis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "canonical public crossover cleanup selector"
+)]
 pub enum CrossoverCleanup {
     /// Vertex appears primal-feasible; run primal simplex cleanup.
     Primal,
@@ -25,6 +54,10 @@ pub enum CrossoverCleanup {
 
 /// Outcome returned by [`crossover`] and [`crossover_from_barrier`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "canonical public crossover outcome enum"
+)]
 pub enum CrossoverOutcome {
     /// Clean vertex partition ready for simplex cleanup to exact working tolerances.
     Ready(CrossoverCleanup),
@@ -39,6 +72,10 @@ pub enum CrossoverOutcome {
 /// # Errors
 ///
 /// Propagates non-recoverable structural errors (`DimensionMismatch`, `Capacity`, `InvalidModel`).
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "canonical public crossover entrypoint"
+)]
 pub fn crossover_from_barrier(
     ctx: SolveContext<'_>,
     point: &BarrierPoint,
@@ -88,34 +125,34 @@ pub fn crossover(
         &mut ws.lu,
         control,
     ) {
-        return classify_error_stop(err, control);
+        return classify_error_stop(err);
     }
 
     match primal_push(ctx, state, ws, control) {
         Ok(Some(stop)) => return Ok(stop),
         Ok(None) => {}
-        Err(err) => return classify_error_stop(err, control),
+        Err(err) => return classify_error_stop(err),
     }
 
     match swap_fixed_logicals(ctx, state, ws, control) {
         Ok(Some(stop)) => return Ok(stop),
         Ok(None) => {}
-        Err(err) => return classify_error_stop(err, control),
+        Err(err) => return classify_error_stop(err),
     }
 
     if let Err(err) = refresh_state(ctx, state, ws, RepairMode::EjectToSuperBasic, control) {
-        return classify_error_stop(err, control);
+        return classify_error_stop(err);
     }
 
     match dual_push(ctx, state, ws, control) {
         Ok(Some(stop)) => return Ok(stop),
         Ok(None) => {}
-        Err(err) => return classify_error_stop(err, control),
+        Err(err) => return classify_error_stop(err),
     }
 
     snap_remaining_superbasics(ctx, state)?;
     if let Err(err) = refresh_state(ctx, state, ws, RepairMode::RestingBound, control) {
-        return classify_error_stop(err, control);
+        return classify_error_stop(err);
     }
     state.basis.partition().validate()?;
     if state
@@ -148,7 +185,10 @@ fn init_partition_and_iterate(
 
     let mut statuses = Vec::with_capacity(var_count);
     for idx in 0..var_count {
-        let col = Col::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+        let col = Col::new(crate::types::checked_u32(
+            idx,
+            milp_core::index::TableKind::Columns,
+        )?);
         let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
         let x = *point.primal().get(col).ok_or(Error::DimensionMismatch)?;
         statuses.push(classify_initial_status(range, x, base_tol));

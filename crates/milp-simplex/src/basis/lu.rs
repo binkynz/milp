@@ -2,15 +2,19 @@
 //! [`milp_core::sparse::Lines`] storage for `L`, [`PeerMatrix`]-backed mutable `U`, and dense
 //! trailing partial-pivoting LU.
 
+pub(super) mod active;
+pub(super) mod build;
+mod select;
+
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::sparse::Lines;
 use milp_core::util::{f64_max, u32_to_usize};
 
+use self::active::{Active, LoadScratch, SchurLimits};
+use self::build::{PivotState, RawLines, build_lower_factor, build_upper_core};
 use super::dd_refine::DdBasis;
 use super::dense::{DenseLimits, DenseSink, DenseTrailingLu};
 use super::eta::EtaArena;
-use super::lu_active::{Active, LoadScratch, SchurLimits};
-use super::lu_build::{PivotState, RawLines, build_lower_factor, build_upper_core};
 use super::peer::PeerMatrix;
 use crate::types::{Error, LpRow, Policy, Position, Stage};
 

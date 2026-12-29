@@ -8,7 +8,7 @@ use std::ops::Neg;
 
 use milp_core::domain::{Endpoint, Interval};
 
-use super::error::Error;
+use super::error::{BoundError, Error, ModelError};
 
 /// Exact `i64` coefficient or finite bound endpoint guaranteed not to equal `i64::MIN`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,7 +26,7 @@ impl Coeff {
     /// Returns [`Error::InvalidModel`] when `value == i64::MIN`.
     pub const fn new(value: i64) -> Result<Self, Error> {
         if value == i64::MIN {
-            Err(Error::InvalidModel("i64 value cannot be i64::MIN"))
+            Err(Error::InvalidModel(ModelError::MinIntCoeff))
         } else {
             Ok(Self(value))
         }
@@ -68,7 +68,7 @@ impl Coeff {
     pub fn from_interval(interval: Interval<i64>) -> Result<Interval<Self>, Error> {
         let lower = Self::from_endpoint(*interval.lower())?;
         let upper = Self::from_endpoint(*interval.upper())?;
-        Interval::new(lower, upper).map_err(|_| Error::InvalidBound("inverted bounds"))
+        Interval::new(lower, upper).map_err(|_| Error::InvalidBound(BoundError::Inverted))
     }
 
     /// Converts an `Endpoint<i64>` into `Endpoint<Coeff>` at a validation boundary.
@@ -78,9 +78,7 @@ impl Coeff {
     /// Returns [`Error::InvalidBound`] if `endpoint` is `Endpoint::Finite(i64::MIN)`.
     pub const fn from_endpoint(endpoint: Endpoint<i64>) -> Result<Endpoint<Self>, Error> {
         match endpoint {
-            Endpoint::Finite(i64::MIN) => Err(Error::InvalidBound(
-                "finite bound endpoint cannot be i64::MIN",
-            )),
+            Endpoint::Finite(i64::MIN) => Err(Error::InvalidBound(BoundError::MinIntEndpoint)),
             Endpoint::Finite(v) => Ok(Endpoint::Finite(Self(v))),
             Endpoint::Unbounded => Ok(Endpoint::Unbounded),
         }

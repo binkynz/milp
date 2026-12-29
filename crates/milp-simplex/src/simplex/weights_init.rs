@@ -132,9 +132,10 @@ impl EdgeWeightEngine<Col> {
                 weights.try_fill(partition.col_count(), 1.0)?;
                 if all_logical {
                     for col_idx in 0..var_count {
-                        let lp_col = LpCol::new(
-                            u32::try_from(col_idx).map_err(|_| Error::DimensionMismatch)?,
-                        );
+                        let lp_col = LpCol::new(crate::types::checked_u32(
+                            col_idx,
+                            milp_core::index::TableKind::Columns,
+                        )?);
                         let norm = match col_norm_sq(lp, lp_col)? {
                             NormSq::Finite(ns) if (1.0 + ns).is_finite() => 1.0 + ns,
                             NormSq::Finite(_) | NormSq::Overflow => OVERFLOW_WEIGHT_CAP,

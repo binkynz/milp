@@ -4,19 +4,19 @@
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
-use super::standard::{StandardForm, VarKind};
+use crate::barrier::standard::{StandardForm, VarKind};
 use crate::types::{Error, Stage};
 
 /// Strictly interior HSD primal/dual/homogenizing state.
 #[derive(Clone, Debug)]
-pub(super) struct HsdPoint {
-    pub(super) x: Vec<f64>,
-    pub(super) w: Vec<f64>,
-    pub(super) y: Vec<f64>,
-    pub(super) z: Vec<f64>,
-    pub(super) v: Vec<f64>,
-    pub(super) tau: f64,
-    pub(super) kappa: f64,
+pub(in crate::barrier) struct HsdPoint {
+    pub(in crate::barrier) x: Vec<f64>,
+    pub(in crate::barrier) w: Vec<f64>,
+    pub(in crate::barrier) y: Vec<f64>,
+    pub(in crate::barrier) z: Vec<f64>,
+    pub(in crate::barrier) v: Vec<f64>,
+    pub(in crate::barrier) tau: f64,
+    pub(in crate::barrier) kappa: f64,
 }
 
 impl HsdPoint {
@@ -25,7 +25,7 @@ impl HsdPoint {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] if any boxed variable index is out of bounds.
-    pub(super) fn initial(std_lp: &StandardForm) -> Result<Self, Error> {
+    pub(in crate::barrier) fn initial(std_lp: &StandardForm) -> Result<Self, Error> {
         let cols = std_lp.col_count();
         let rows = std_lp.row_count;
         let boxed = std_lp.boxed_count();
@@ -75,7 +75,7 @@ impl HsdPoint {
 
     /// Number of complementarity pairs `(x_j z_j)`, `(w_k v_k)`, and `(tau kappa)`.
     #[must_use]
-    pub(super) fn comp_count(std_lp: &StandardForm) -> usize {
+    pub(in crate::barrier) fn comp_count(std_lp: &StandardForm) -> usize {
         let lb = std_lp
             .kinds
             .iter()
@@ -85,7 +85,7 @@ impl HsdPoint {
     }
 
     /// Computes complementarity average `mu` and verifies all barrier variables are finite.
-    pub(super) fn complementarity(&self, std_lp: &StandardForm) -> Result<f64, Error> {
+    pub(in crate::barrier) fn complementarity(&self, std_lp: &StandardForm) -> Result<f64, Error> {
         let mut sum = self.tau * self.kappa;
         for (&kind, (&xj, &zj)) in std_lp.kinds.iter().zip(self.x.iter().zip(&self.z)) {
             if !matches!(kind, VarKind::Free) {
@@ -96,7 +96,11 @@ impl HsdPoint {
             sum += wk * vk;
         }
         let count = Self::comp_count(std_lp);
-        let mu = sum / f64::from(u32::try_from(count).map_err(|_| Error::DimensionMismatch)?);
+        let mu = sum
+            / f64::from(crate::types::checked_u32(
+                count,
+                milp_core::index::TableKind::IndexTable,
+            )?);
         if !mu.is_finite() || mu.total_cmp(&0.0).is_lt() {
             return Err(Error::NumericalFailure {
                 stage: Stage::Barrier,
@@ -108,21 +112,21 @@ impl HsdPoint {
 
 /// Reusable residual buffers and summary norms for one HSD iterate.
 #[derive(Clone, Debug)]
-pub(super) struct HsdResiduals {
-    pub(super) r_p: Vec<f64>,
-    pub(super) r_d: Vec<f64>,
-    pub(super) r_u: Vec<f64>,
-    pub(super) r_g: f64,
-    pub(super) p_norm: f64,
-    pub(super) d_norm: f64,
-    pub(super) u_norm: f64,
-    pub(super) mu: f64,
+pub(in crate::barrier) struct HsdResiduals {
+    pub(in crate::barrier) r_p: Vec<f64>,
+    pub(in crate::barrier) r_d: Vec<f64>,
+    pub(in crate::barrier) r_u: Vec<f64>,
+    pub(in crate::barrier) r_g: f64,
+    pub(in crate::barrier) p_norm: f64,
+    pub(in crate::barrier) d_norm: f64,
+    pub(in crate::barrier) u_norm: f64,
+    pub(in crate::barrier) mu: f64,
 }
 
 impl HsdResiduals {
     /// Allocates reusable residual buffers sized for `std_lp`.
     #[must_use]
-    pub(super) fn new(std_lp: &StandardForm) -> Self {
+    pub(in crate::barrier) fn new(std_lp: &StandardForm) -> Self {
         Self {
             r_p: vec![0.0_f64; std_lp.row_count],
             r_d: vec![0.0_f64; std_lp.col_count()],
@@ -141,7 +145,11 @@ impl HsdResiduals {
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] or [`Error::NumericalFailure`] on non-finite state.
-    pub(super) fn evaluate(&mut self, std_lp: &StandardForm, pt: &HsdPoint) -> Result<(), Error> {
+    pub(in crate::barrier) fn evaluate(
+        &mut self,
+        std_lp: &StandardForm,
+        pt: &HsdPoint,
+    ) -> Result<(), Error> {
         let tau = pt.tau;
 
         // r_p = tau * b - A * x
@@ -226,7 +234,7 @@ impl HsdResiduals {
 }
 
 /// Computes `out = A * (diag_d * (A^T * x)) + reg_d * x` directly from unfactored `std_lp`.
-pub(super) fn apply_normal_op(
+pub(in crate::barrier) fn apply_normal_op(
     std_lp: &StandardForm,
     diag_d: &[f64],
     reg_d: f64,
@@ -255,7 +263,7 @@ pub(super) fn apply_normal_op(
 }
 
 /// Computes `rhs = base_p + A * (diag_d * vec_d)` in a single pass.
-pub(super) fn assemble_normal_rhs(
+pub(in crate::barrier) fn assemble_normal_rhs(
     std_lp: &StandardForm,
     base_p: &[f64],
     diag_d: &[f64],

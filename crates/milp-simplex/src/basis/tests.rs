@@ -14,8 +14,8 @@ use super::api::check_refactor_trigger;
 use super::degree::DegreeList;
 use super::dense::DenseTrailingLu;
 use super::eta::EtaArena;
+use super::lu::active::{Active, LoadScratch};
 use super::lu::{FactorResult, Factorization, LuWork, factorize_basis};
-use super::lu_active::{Active, LoadScratch};
 use super::peer::{ABSENT, PeerMatrix};
 use super::solve::DfsScratch;
 use super::{
@@ -1947,8 +1947,8 @@ fn lu_dense_and_ft_retain_small_multiplier_against_large_u_entry() {
     dense
         .load_from_active(&active, &mut load.col_map)
         .expect("dense load");
-    let mut raw_l = super::lu_build::RawLines::default();
-    let mut raw_u = super::lu_build::RawLines::default();
+    let mut raw_l = super::lu::build::RawLines::default();
+    let mut raw_u = super::lu::build::RawLines::default();
     raw_l.reset(2, 4);
     raw_u.reset(2, 4);
     let mut pivots = Vec::new();

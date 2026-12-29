@@ -148,8 +148,7 @@ fn singleton_and_implied_free_col_elimination() {
             assert!(reduced.stats.cols_removed >= 1 && reduced.stats.rows_removed >= 1);
         }
         PresolveResult::Solved(_) => {}
-        other @ (PresolveResult::ReducedDualized(_)
-        | PresolveResult::Infeasible(_)
+        other @ (PresolveResult::Infeasible(_)
         | PresolveResult::Unbounded(_)
         | PresolveResult::Stopped(_)) => panic!("unexpected presolve result: {other:?}"),
     }
@@ -418,39 +417,6 @@ fn obj_offset_overflow_is_never_silently_dropped() {
     // Reduced objective offset stays exact (0, both overflowing fixes skipped).
     assert_eq!(red.model.obj_offset().get(), 0);
     assert!(red.model.var_count() >= 4);
-
-    // Direct CompactParts::build with out-of-range Wide offset returns ExactOverflow.
-    let mut active_cols = milp_core::index::BitSet::new(1);
-    let _ = active_cols.insert(crate::types::LpCol::new(0));
-    let mut active_rows = milp_core::index::BitSet::new(0);
-    let _ = &mut active_rows;
-    let parts = super::basis_map::CompactParts {
-        sense: ObjSense::Minimize,
-        orig_var_count: 1,
-        orig_row_count: 0,
-        active_cols,
-        active_rows,
-        active_col_count: 1,
-        active_row_count: 0,
-        min_obj: IndexVec::try_constant(1, crate::types::Coeff::ZERO).unwrap(),
-        obj_offset: milp_exact::wide::Wide::from_i128(i128::from(i64::MAX) + 1),
-        var_bounds: IndexVec::try_constant(
-            1,
-            Interval::new(
-                Endpoint::Finite(crate::types::Coeff::ZERO),
-                Endpoint::Finite(crate::types::Coeff::ZERO),
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-        row_bounds: IndexVec::new(),
-        by_row: IndexVec::new(),
-        ops: Vec::new(),
-    };
-    assert_eq!(
-        parts.build().unwrap_err(),
-        crate::types::Error::ExactOverflow
-    );
 }
 
 #[test]
@@ -648,14 +614,14 @@ fn farkas_and_unbounded_postsolve_reject_duplicates_and_certify() {
         red.postsolve
             .postsolve_farkas(&[(r0, Value::ONE), (r0, Value::ONE)])
             .unwrap_err(),
-        crate::types::Error::InvalidCertificate("duplicate row in Farkas ray")
+        crate::types::Error::InvalidCertificate(crate::types::CertError::DuplicateRow)
     );
     let base = IndexVec::try_constant(red.model.var_count(), Value::ZERO).unwrap();
     assert_eq!(
         red.postsolve
             .postsolve_unbounded_ray(&base, &[(col0, Value::ONE), (col0, Value::ONE)])
             .unwrap_err(),
-        crate::types::Error::InvalidCertificate("duplicate column in ray")
+        crate::types::Error::InvalidCertificate(crate::types::CertError::DuplicateCol)
     );
 }
 
@@ -811,10 +777,12 @@ fn check_dualize_exact_roundtrip(model: &Model) {
         panic!("expected optimal dual LP");
     };
 
-    let red_p = crate::cert::narrow_vec(dual_cert.primal())
+    let red_p = crate::cert::CertValue::narrow_vec(dual_cert.primal())
         .unwrap()
         .unwrap();
-    let red_d = crate::cert::narrow_vec(dual_cert.dual()).unwrap().unwrap();
+    let red_d = crate::cert::CertValue::narrow_vec(dual_cert.dual())
+        .unwrap()
+        .unwrap();
     let (uncrushed_p, uncrushed_d) = dualized
         .uncrush_primal_dual::<Value>(&red_p, &red_d)
         .unwrap();
@@ -839,60 +807,29 @@ fn verify_raw_solution_on_model(
     model: &Model,
     raw: &super::RawSolution,
 ) -> crate::cert::OptimalityCertificate {
-    let mut cp = IndexVec::with_capacity(raw.primal.len());
-    for (_, v) in raw.primal.iter() {
-        let _ = cp
-            .push(crate::cert::CertValue::from_value(v.to_value().unwrap()))
-            .unwrap();
-    }
-    let mut cd = IndexVec::with_capacity(raw.dual.len());
-    for (_, v) in raw.dual.iter() {
-        let _ = cd
-            .push(crate::cert::CertValue::from_value(v.to_value().unwrap()))
-            .unwrap();
-    }
-    crate::cert::OptimalityCertificate::verify(crate::lp::WorkingView::from_model(model), cp, cd)
-        .unwrap()
+    crate::cert::OptimalityCertificate::verify(
+        crate::lp::WorkingView::from_model(model),
+        raw.primal.clone(),
+        raw.dual.clone(),
+    )
+    .unwrap()
 }
 
 fn verify_raw_farkas_on_model(
     model: &Model,
     raw: super::RawFarkas,
 ) -> crate::cert::FarkasCertificate {
-    let ray: Vec<_> = raw
-        .dual_ray
-        .into_iter()
-        .map(|(r, v)| (r, crate::cert::CertValue::from_value(v.to_value().unwrap())))
-        .collect();
-    crate::cert::FarkasCertificate::verify(crate::lp::WorkingView::from_model(model), ray).unwrap()
+    crate::cert::FarkasCertificate::verify(crate::lp::WorkingView::from_model(model), raw.dual_ray)
+        .unwrap()
 }
 
-fn verify_value_solution_on_model(
-    model: &Model,
-    primal: &IndexVec<crate::types::LpCol, Value>,
-    dual: &IndexVec<crate::types::LpRow, Value>,
-) -> crate::cert::OptimalityCertificate {
-    let mut cert_p = IndexVec::with_capacity(primal.len());
-    for (_, &v) in primal.iter() {
-        let _ = cert_p.push(crate::cert::CertValue::from_value(v)).unwrap();
-    }
-    let mut cert_d = IndexVec::with_capacity(dual.len());
-    for (_, &v) in dual.iter() {
-        let _ = cert_d.push(crate::cert::CertValue::from_value(v)).unwrap();
-    }
-    crate::cert::OptimalityCertificate::verify(
-        crate::lp::WorkingView::from_model(model),
-        cert_p,
-        cert_d,
-    )
-    .unwrap()
-}
-
-fn solve_and_verify_reduced_dualized(model: &Model, dp: &super::PresolvedDualLp) {
+fn solve_and_verify_reduced_dualized(model: &Model, dp: &super::PresolvedLp) {
+    assert_eq!(dp.orientation, Orientation::Dualized);
+    let dualized = dp.postsolve.dualized().expect("dualized transform");
     assert_eq!(dp.stats.orig_vars, model.var_count());
     assert_eq!(dp.stats.orig_rows, model.row_count());
-    assert_eq!(dp.dualized.orig_var_count(), model.var_count());
-    assert_eq!(dp.dualized.orig_row_count(), model.row_count());
+    assert_eq!(dualized.orig_var_count(), model.var_count());
+    assert_eq!(dualized.orig_row_count(), model.row_count());
 
     let off_pol = Policy::new().with_presolve(PresolveMode::Off);
     let mut c_orig = clock();
@@ -905,18 +842,25 @@ fn solve_and_verify_reduced_dualized(model: &Model, dp: &super::PresolvedDualLp)
 
     match (orig_out, red_out) {
         (LpOutcome::Optimal(orig_cert), LpOutcome::Optimal(red_cert)) => {
-            let red_p = crate::cert::narrow_vec(red_cert.primal()).unwrap().unwrap();
-            let red_d = crate::cert::narrow_vec(red_cert.dual()).unwrap().unwrap();
-            let (orig_p, orig_d) = dp.uncrush_primal_dual::<Value>(&red_p, &red_d).unwrap();
-            let verified = verify_value_solution_on_model(model, &orig_p, &orig_d);
+            let (orig_p, orig_d) = dp
+                .postsolve
+                .postsolve_cert_primal_dual(red_cert.primal(), red_cert.dual())
+                .unwrap();
+            let verified = crate::cert::OptimalityCertificate::verify(
+                crate::lp::WorkingView::from_model(model),
+                orig_p,
+                orig_d,
+            )
+            .unwrap();
             assert_eq!(verified.objective(), orig_cert.objective());
         }
         (LpOutcome::Infeasible(_), LpOutcome::Unbounded(red_unb)) => {
-            let red_base = crate::cert::narrow_vec(red_unb.base_point())
+            let red_base = crate::cert::CertValue::narrow_vec(red_unb.base_point())
                 .unwrap()
                 .unwrap();
-            let red_ray = crate::cert::narrow_pairs(red_unb.ray()).unwrap();
+            let red_ray = crate::cert::CertValue::narrow_pairs(red_unb.ray()).unwrap();
             let farkas = dp
+                .postsolve
                 .uncrush_unbounded_to_farkas::<Value>(&red_base, &red_ray)
                 .unwrap();
             let cert_farkas: Vec<_> = farkas
@@ -966,7 +910,7 @@ fn dualize_wide_lp_reduces_and_recovers_exact_primal_dual() {
         let mut c = clock();
         let mut ctrl = RunControl::new(&mut c, RunLimits::unbounded());
         match presolve(&model, Orientation::Dualized, &mut ctrl).unwrap() {
-            PresolveResult::ReducedDualized(dp) => {
+            PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
                 assert!(
                     dp.stats.rows_removed > 0 || dp.stats.cols_removed > 0,
                     "expected dual presolve to reduce the free-row/fixed-col dual"
@@ -1004,7 +948,7 @@ fn dualize_reduced_infeasible_uncrushes_farkas_and_respects_work_budget() {
     let mut c = clock();
     let mut ctrl = RunControl::new(&mut c, RunLimits::unbounded());
     match presolve(&m_inf, Orientation::Dualized, &mut ctrl).unwrap() {
-        PresolveResult::ReducedDualized(dp) => {
+        PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
             solve_and_verify_reduced_dualized(&m_inf, &dp);
         }
         PresolveResult::Infeasible(raw) => {
@@ -1055,7 +999,9 @@ fn dualize_maximize_empty_rows_cols_and_extreme_offsets() {
             let cert = verify_raw_solution_on_model(&m_sol, &raw);
             assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(-11));
         }
-        PresolveResult::ReducedDualized(dp) => solve_and_verify_reduced_dualized(&m_sol, &dp),
+        PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
+            solve_and_verify_reduced_dualized(&m_sol, &dp);
+        }
         other @ (PresolveResult::Reduced(_)
         | PresolveResult::Infeasible(_)
         | PresolveResult::Unbounded(_)
@@ -1074,7 +1020,9 @@ fn dualize_maximize_empty_rows_cols_and_extreme_offsets() {
         PresolveResult::Infeasible(raw) => {
             let _ = verify_raw_farkas_on_model(&m_inf, raw);
         }
-        PresolveResult::ReducedDualized(dp) => solve_and_verify_reduced_dualized(&m_inf, &dp),
+        PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
+            solve_and_verify_reduced_dualized(&m_inf, &dp);
+        }
         other @ (PresolveResult::Reduced(_)
         | PresolveResult::Solved(_)
         | PresolveResult::Unbounded(_)
@@ -1115,7 +1063,9 @@ fn dualize_maximize_empty_rows_cols_and_extreme_offsets() {
             let cert = verify_raw_solution_on_model(&m_empty, &raw);
             assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(0));
         }
-        PresolveResult::ReducedDualized(dp) => solve_and_verify_reduced_dualized(&m_empty, &dp),
+        PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
+            solve_and_verify_reduced_dualized(&m_empty, &dp);
+        }
         other @ (PresolveResult::Reduced(_)
         | PresolveResult::Infeasible(_)
         | PresolveResult::Unbounded(_)
@@ -1154,7 +1104,9 @@ fn dualize_maximize_empty_rows_cols_and_extreme_offsets() {
                 let cert = verify_raw_solution_on_model(&model, &raw);
                 assert_eq!(cert.objective(), &crate::cert::CertValue::from_i64(offset));
             }
-            PresolveResult::ReducedDualized(dp) => solve_and_verify_reduced_dualized(&model, &dp),
+            PresolveResult::Reduced(dp) if dp.orientation == Orientation::Dualized => {
+                solve_and_verify_reduced_dualized(&model, &dp);
+            }
             other @ (PresolveResult::Reduced(_)
             | PresolveResult::Infeasible(_)
             | PresolveResult::Unbounded(_)
@@ -1205,8 +1157,7 @@ fn forcing_row_tighten_commits_fixings_and_handles_wide_overflow() {
                 );
             }
             PresolveResult::Solved(_) => {}
-            other @ (PresolveResult::ReducedDualized(_)
-            | PresolveResult::Infeasible(_)
+            other @ (PresolveResult::Infeasible(_)
             | PresolveResult::Unbounded(_)
             | PresolveResult::Stopped(_)) => {
                 panic!("unexpected forcing/tighten outcome: {other:?}")
@@ -1297,7 +1248,7 @@ fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
     .unwrap() else {
         panic!("expected dual of infeasible LP to be unbounded");
     };
-    let ray_vals = crate::cert::narrow_pairs(dual_unb.ray()).unwrap();
+    let ray_vals = crate::cert::CertValue::narrow_pairs(dual_unb.ray()).unwrap();
     let orig_farkas = d_inf.uncrush_farkas::<Value>(&ray_vals).unwrap();
     let cert_farkas: Vec<_> = orig_farkas
         .into_iter()
@@ -1362,7 +1313,7 @@ fn dualize_proves_infeasibility_and_handles_solved_and_unbounded() {
         d_inf
             .uncrush_farkas(&[(col0, Value::ONE), (col0, Value::ONE)])
             .unwrap_err(),
-        crate::types::Error::InvalidCertificate("duplicate row in Farkas ray")
+        crate::types::Error::InvalidCertificate(crate::types::CertError::DuplicateRow)
     );
 }
 
@@ -1375,12 +1326,12 @@ fn exact_val_normalization_and_bigint_postsolve_escalation() {
     use milp_exact::Rational;
 
     assert_eq!(
-        super::ExactVal::from_rational(Rational::from(0)),
-        super::ExactVal::ZERO
+        crate::cert::CertValue::from_rational(Rational::from(0)),
+        crate::cert::CertValue::ZERO
     );
     assert_eq!(
-        super::ExactVal::from_rational(Rational::from(1)),
-        super::ExactVal::ONE
+        crate::cert::CertValue::from_rational(Rational::from(1)),
+        crate::cert::CertValue::ONE
     );
 
     let mut builder = Model::builder();
@@ -1400,8 +1351,7 @@ fn exact_val_normalization_and_bigint_postsolve_escalation() {
             let map = super::BasisMap::empty(2, 1).unwrap();
             super::Postsolve::new(map, Vec::new())
         }
-        other @ (PresolveResult::ReducedDualized(_)
-        | PresolveResult::Infeasible(_)
+        other @ (PresolveResult::Infeasible(_)
         | PresolveResult::Unbounded(_)
         | PresolveResult::Stopped(_)) => panic!("unexpected presolve result: {other:?}"),
     };
@@ -1415,16 +1365,16 @@ fn exact_val_normalization_and_bigint_postsolve_escalation() {
     assert_eq!(op.len(), 2);
 
     // Negating 2^383 (`-Value::MIN`) normalizes back to Small(Value::MIN) with matching Hash/Eq.
-    let hash_of = |val: &super::ExactVal| {
+    let hash_of = |val: &crate::cert::CertValue| {
         let mut hasher = DefaultHasher::new();
         val.hash(&mut hasher);
         hasher.finish()
     };
     let v_min = Value::new(milp_exact::wide::Wide::MIN, milp_exact::wide::Wide::ONE).unwrap();
-    let pos_min = super::ExactVal::from_rational(-v_min.to_rational());
+    let pos_min = crate::cert::CertValue::from_rational(-v_min.to_rational());
     assert!(pos_min.to_value().is_none(), "2^383 must be Big");
-    let neg = pos_min.negate().unwrap();
-    let expected_min = super::ExactVal::from_value(v_min);
+    let neg = pos_min.checked_neg().unwrap();
+    let expected_min = crate::cert::CertValue::from_value(v_min);
     assert_eq!(neg.to_value(), Some(v_min));
     assert_eq!(neg, expected_min);
     assert_eq!(hash_of(&neg), hash_of(&expected_min));

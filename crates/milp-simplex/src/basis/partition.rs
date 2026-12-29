@@ -4,7 +4,9 @@ use milp_core::domain::{Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 
 use crate::lp::ScaledRange;
-use crate::types::{Coeff, Col, ColumnKind, Error, LpRow, Position, classify_col, logical_col};
+use crate::types::{
+    Coeff, Col, ColumnKind, Error, LpRow, ModelError, Position, classify_col, logical_col,
+};
 
 /// Partition status of an extended column relative to the active simplex basis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +72,17 @@ impl Status {
             (Self::AtUpper, _, true) | (_, false, true) => Self::AtUpper,
             (_, true, _) => Self::AtLower,
             (_, false, false) => Self::Free,
+        }
+    }
+
+    /// Clamps a nonbasic status to one valid for exact interval `bounds`, preserving valid statuses.
+    #[must_use]
+    pub(crate) fn sanitize_nonbasic_exact(self, bounds: Interval<Coeff>) -> Self {
+        match (self, bounds.lower().as_finite(), bounds.upper().as_finite()) {
+            (_, Some(lo), Some(hi)) if lo == hi => Self::Fixed,
+            (Self::AtUpper, _, Some(_)) | (_, None, Some(_)) => Self::AtUpper,
+            (_, Some(_), _) => Self::AtLower,
+            (_, None, None) => Self::Free,
         }
     }
 
@@ -200,9 +213,7 @@ impl Partition {
 
         for status in statuses {
             if status.is_basic() {
-                return Err(Error::InvalidModel(
-                    "initial structural status cannot be basic",
-                ));
+                return Err(Error::InvalidModel(ModelError::ExpectedNonbasicStatus));
             }
             let _ = col_status.push(status)?;
         }
@@ -260,7 +271,7 @@ impl Partition {
         leaving_status: Status,
     ) -> Result<Col, Error> {
         if leaving_status.is_basic() {
-            return Err(Error::InvalidModel("leaving status cannot be basic"));
+            return Err(Error::InvalidModel(ModelError::ExpectedNonbasicStatus));
         }
         let entering_state = self
             .col_status
@@ -268,7 +279,7 @@ impl Partition {
             .copied()
             .ok_or(Error::DimensionMismatch)?;
         if entering_state.is_basic() {
-            return Err(Error::InvalidModel("entering column is already basic"));
+            return Err(Error::InvalidModel(ModelError::ColumnAlreadyBasic));
         }
         let header_slot = self
             .basis_header
@@ -296,14 +307,14 @@ impl Partition {
     /// if either the current or requested status is basic.
     pub fn set_nonbasic_status(&mut self, col: Col, status: Status) -> Result<(), Error> {
         if status.is_basic() {
-            return Err(Error::InvalidModel("nonbasic status cannot be basic"));
+            return Err(Error::InvalidModel(ModelError::ExpectedNonbasicStatus));
         }
         let slot = self
             .col_status
             .get_mut(col)
             .ok_or(Error::DimensionMismatch)?;
         if slot.is_basic() {
-            return Err(Error::InvalidModel("cannot reclassify a basic column"));
+            return Err(Error::InvalidModel(ModelError::ColumnAlreadyBasic));
         }
         *slot = status;
         Ok(())

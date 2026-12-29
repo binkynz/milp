@@ -18,7 +18,7 @@ pub use self::overlay::{BoundOverlay, CutRow, CutRows, TrailMark};
 pub use self::scale::Scaling;
 #[expect(
     clippy::module_name_repetitions,
-    reason = "canonical public re-export name at crate root"
+    reason = "canonical public re-export name at module root"
 )]
 pub use self::scaled::{ScaledLp, ScaledRange};
 use crate::types::{
@@ -87,7 +87,7 @@ impl SharedLpCore {
 #[derive(Clone, Debug)]
 #[expect(
     clippy::module_name_repetitions,
-    reason = "canonical public type name re-exported at crate root"
+    reason = "canonical public type name re-exported at module root"
 )]
 pub struct LpDeltas {
     /// Reversible bound tightenings keyed uniformly by extended [`Col`].
@@ -128,33 +128,6 @@ impl LpDeltas {
         }
         self.obj_override = Some(parsed);
         Ok(())
-    }
-}
-
-/// Lightweight `Copy` context bundling an immutable core, active deltas, and solver policy.
-#[derive(Clone, Copy, Debug)]
-#[expect(
-    clippy::module_name_repetitions,
-    reason = "canonical public type name re-exported at crate root"
-)]
-pub struct LpContext<'a> {
-    /// Shared immutable LP core.
-    pub core: &'a SharedLpCore,
-    /// Active bound, cut, and objective deltas.
-    pub deltas: &'a LpDeltas,
-    /// Solver tuning policy.
-    pub policy: &'a Policy,
-}
-
-impl<'a> LpContext<'a> {
-    /// Unified read-only [`WorkingView`] reflecting active bounds and objective.
-    #[must_use]
-    pub fn working_view(self) -> WorkingView<'a> {
-        WorkingView::from_parts(
-            self.core.model(),
-            Some(&self.deltas.bounds),
-            self.deltas.obj_override.as_ref().map(IndexVec::as_slice),
-        )
     }
 }
 

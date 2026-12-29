@@ -29,7 +29,10 @@ impl PresolvePass for DualFix {
             if let Some(stop) = control.check_stop() {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let col = LpCol::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+            let col = LpCol::new(crate::types::checked_u32(
+                idx,
+                milp_core::index::TableKind::Columns,
+            )?);
             if !state.is_col_active(col) || state.col_degree(col)? == 0 {
                 continue;
             }

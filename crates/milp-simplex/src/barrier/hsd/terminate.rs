@@ -3,10 +3,11 @@
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min};
 
-use super::hsd_space::{HsdPoint, HsdResiduals};
-use super::standard::StandardForm;
+use super::space::{HsdPoint, HsdResiduals};
+use crate::barrier::point::BarrierOutcome;
+use crate::barrier::standard::StandardForm;
 use crate::lp::ScaledLp;
-use crate::types::{BarrierOutcome, ColumnKind, Error, LpCol, LpRow, Policy, classify_col};
+use crate::types::{ColumnKind, Error, LpCol, LpRow, Policy, classify_col};
 
 const RAY_ZERO_TOL: f64 = 1e-10;
 const INFEAS_REL_TOL: f64 = 1e-7;
@@ -62,14 +63,18 @@ pub(super) fn check_termination(
                 let d_ray_res = dual_ray_residual(std_lp, pt)?;
                 if (d_ray_res / d_obj).total_cmp(&INFEAS_REL_TOL).is_le() {
                     let hint = build_dual_ray_hint(&pt.y)?;
-                    return Ok(Some(BarrierOutcome::PrimalInfeasible { ray_hint: hint }));
+                    return Ok(Some(BarrierOutcome::PrimalInfeasible {
+                        ray_hint: hint.map(Into::into),
+                    }));
                 }
             }
             if cx.total_cmp(&0.0).is_lt() {
                 let p_ray_res = primal_ray_residual(std_lp, pt)?;
                 if (p_ray_res / (-cx)).total_cmp(&INFEAS_REL_TOL).is_le() {
                     let hint = build_primal_ray_hint(lp, std_lp, &pt.x);
-                    return Ok(Some(BarrierOutcome::DualInfeasible { ray_hint: hint }));
+                    return Ok(Some(BarrierOutcome::DualInfeasible {
+                        ray_hint: hint.map(Into::into),
+                    }));
                 }
             }
         }
@@ -82,7 +87,7 @@ fn dual_ray_residual(std_lp: &StandardForm, pt: &HsdPoint) -> Result<f64, Error>
     let mut peak = Peak::ZERO;
     for (j, (&zj, &kind)) in pt.z.iter().zip(&std_lp.kinds).enumerate() {
         let mut val = -zj;
-        if let super::standard::VarKind::Boxed { box_idx, .. } = kind {
+        if let crate::barrier::standard::VarKind::Boxed { box_idx, .. } = kind {
             val += *pt.v.get(box_idx).ok_or(Error::DimensionMismatch)?;
         }
         let (rows, coeffs) = std_lp.col(j)?;
@@ -133,7 +138,7 @@ fn build_dual_ray_hint(y: &[f64]) -> Result<Option<Vec<(LpRow, f64)>>, Error> {
     for (idx, &v) in y.iter().enumerate() {
         let s = v / norm;
         if s.abs().total_cmp(&RAY_ZERO_TOL).is_gt() {
-            let raw = u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?;
+            let raw = crate::types::checked_u32(idx, milp_core::index::TableKind::IndexTable)?;
             ray.push((LpRow::new(raw), s));
         }
     }

@@ -1,4 +1,4 @@
-//! Rank-4 exact verification, rational reconstruction, exact basis linear solves, and
+//! Rank-2 exact verification, rational reconstruction, exact basis linear solves, and
 //! self-checking LP proof certificates.
 //!
 //! Public verifiers execute one generic kernel over [`milp_exact::ExactScalar`]: 384-bit
@@ -23,7 +23,7 @@ use milp_exact::value::Value;
 
 #[expect(
     clippy::module_name_repetitions,
-    reason = "canonical public re-export name at crate root"
+    reason = "canonical public re-export name at module root"
 )]
 pub use self::recon::{ReconMode, reconstruct_f64_cert};
 pub use self::solve::{solve_basis_exact, solve_basis_pair, solve_farkas_basis};
@@ -32,15 +32,12 @@ pub use self::solve::{solve_basis_exact, solve_basis_pair, solve_farkas_basis};
     reason = "canonical certificate scalar name exported at crate root"
 )]
 pub use self::value::CertValue;
-#[cfg(feature = "bigint")]
-pub(crate) use self::value::{lift_pairs_big, lift_vec_big};
-pub(crate) use self::value::{narrow_pairs, narrow_vec};
 pub use self::verify::{exact_objective, exact_residuals};
 use crate::lp::WorkingView;
-use crate::types::{Error, LpCol, LpRow};
+use crate::types::{CertError, Error, LpCol, LpRow};
 
-/// Crate-private extension trait over [`ExactScalar`] powering generic verification and CF
-/// reconstruction without duplicating `Value` vs `Rational` code paths.
+/// Crate-private extension trait over [`ExactScalar`] powering generic verification, postsolve,
+/// and CF reconstruction without duplicating `Value` vs `Rational` code paths.
 pub(crate) trait CertScalar: ExactScalar + Ord {
     fn from_i64(value: i64) -> Self;
     fn from_dyadic(dyadic: Dyadic) -> Option<Self>;
@@ -157,13 +154,13 @@ impl OptimalityCertificate {
     ) -> Result<Self, Error> {
         let residuals = exact_residuals(view, &primal, &dual)?;
         if !residuals.is_primal_feasible() {
-            return Err(Error::InvalidCertificate("primal feasibility violated"));
+            return Err(Error::InvalidCertificate(CertError::PrimalInfeasible));
         }
         if !residuals.is_dual_feasible() {
-            return Err(Error::InvalidCertificate("dual feasibility violated"));
+            return Err(Error::InvalidCertificate(CertError::DualInfeasible));
         }
         if !residuals.duality_gap.is_zero() {
-            return Err(Error::InvalidCertificate("duality gap is nonzero"));
+            return Err(Error::InvalidCertificate(CertError::NonzeroGap));
         }
         let objective = exact_objective(view, &primal)?;
         Ok(Self {
@@ -179,7 +176,7 @@ impl OptimalityCertificate {
     pub fn verify_against(&self, view: WorkingView<'_>) -> Result<(), Error> {
         let checked = Self::verify(view, self.primal.clone(), self.dual.clone())?;
         if checked.objective != self.objective {
-            return Err(Error::InvalidCertificate("objective value mismatch"));
+            return Err(Error::InvalidCertificate(CertError::ObjectiveMismatch));
         }
         Ok(())
     }
@@ -223,7 +220,7 @@ impl FarkasCertificate {
     /// Returns [`Error`] if verification fails against `view`.
     pub fn verify_against(&self, view: WorkingView<'_>) -> Result<(), Error> {
         if self::verify::verify_farkas(view, &self.dual_ray)? != self.margin {
-            return Err(Error::InvalidCertificate("farkas margin mismatch"));
+            return Err(Error::InvalidCertificate(CertError::FarkasMarginMismatch));
         }
         Ok(())
     }
@@ -272,9 +269,7 @@ impl UnboundedRayCertificate {
     pub fn verify_against(&self, view: WorkingView<'_>) -> Result<(), Error> {
         if self::verify::verify_unbounded(view, &self.base_point, &self.ray)? != self.objective_rate
         {
-            return Err(Error::InvalidCertificate(
-                "unbounded objective rate mismatch",
-            ));
+            return Err(Error::InvalidCertificate(CertError::UnboundedRateMismatch));
         }
         Ok(())
     }

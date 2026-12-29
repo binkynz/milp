@@ -7,8 +7,8 @@ use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::util::{u32_to_usize, u64_to_f64, usize_to_u64};
 
 use super::lu::SingularInfo;
-use super::lu_active::Active;
-use super::lu_build::RawLines;
+use super::lu::active::Active;
+use super::lu::build::RawLines;
 use super::peer::ABSENT;
 use crate::types::{Error, LpRow, Position, Stage};
 

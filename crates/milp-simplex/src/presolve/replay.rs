@@ -1,10 +1,14 @@
 //! Exact scalar replay kernels for [`RecoveryOp`] primal/dual and Farkas recovery.
 
 use milp_core::domain::BoundSide;
-use milp_core::index::IndexVec;
+use milp_core::index::{IndexVec, Key};
+#[cfg(feature = "bigint")]
+use milp_exact::Rational;
+use milp_exact::value::Value;
 
-use super::PostsolveScalar;
 use super::ops::{ForcedVar, RecoveryOp};
+use super::{Postsolve, RawFarkas, RawRay, RawSolution};
+use crate::cert::{CertScalar, CertValue};
 use crate::types::{Coeff, Error, LpCol, LpRow};
 
 #[derive(Clone, Copy)]
@@ -13,7 +17,7 @@ pub(super) enum DualMode {
     Farkas,
 }
 
-pub(super) fn reduced_cost_of<S: PostsolveScalar>(
+pub(super) fn reduced_cost_of<S: CertScalar>(
     min_obj: Coeff,
     entries: &[(LpRow, Coeff)],
     dual: &IndexVec<LpRow, S>,
@@ -31,7 +35,7 @@ pub(super) fn reduced_cost_of<S: PostsolveScalar>(
     Ok(rc)
 }
 
-pub(super) fn recover_substituted_primal<S: PostsolveScalar>(
+pub(super) fn recover_substituted_primal<S: CertScalar>(
     coeff: Coeff,
     rhs: Coeff,
     row_entries: &[(LpCol, Coeff)],
@@ -51,7 +55,7 @@ pub(super) fn recover_substituted_primal<S: PostsolveScalar>(
         .ok_or(Error::ExactOverflow)
 }
 
-pub(super) fn compute_forcing_multiplier<S: PostsolveScalar>(
+pub(super) fn compute_forcing_multiplier<S: CertScalar>(
     binding_side: BoundSide,
     row_entries: &[(LpCol, Coeff)],
     forced_vars: &[ForcedVar],
@@ -85,7 +89,7 @@ pub(super) fn compute_forcing_multiplier<S: PostsolveScalar>(
     Ok(best)
 }
 
-pub(super) fn apply_primal_dual_op<S: PostsolveScalar>(
+pub(super) fn apply_primal_dual_op<S: CertScalar>(
     op: &RecoveryOp,
     primal: &mut IndexVec<LpCol, S>,
     dual: &mut IndexVec<LpRow, S>,
@@ -122,14 +126,14 @@ pub(super) fn apply_primal_dual_op<S: PostsolveScalar>(
     Ok(())
 }
 
-pub(super) fn apply_farkas_op<S: PostsolveScalar>(
+pub(super) fn apply_farkas_op<S: CertScalar>(
     op: &RecoveryOp,
     dual: &mut IndexVec<LpRow, S>,
 ) -> Result<(), Error> {
     apply_dual_op(op, DualMode::Farkas, None, dual)
 }
 
-fn apply_dual_op<S: PostsolveScalar>(
+fn apply_dual_op<S: CertScalar>(
     op: &RecoveryOp,
     mode: DualMode,
     primal: Option<&IndexVec<LpCol, S>>,
@@ -244,4 +248,101 @@ fn apply_dual_op<S: PostsolveScalar>(
         RecoveryOp::FixCol { .. } | RecoveryOp::DropRedundantRow { .. } => {}
     }
     Ok(())
+}
+
+pub(super) fn map_cert_vec<K: Key, S: CertScalar>(
+    src: &IndexVec<K, S>,
+) -> Result<IndexVec<K, CertValue>, Error> {
+    let mut out = IndexVec::with_capacity(src.len());
+    for (_, v) in src.iter() {
+        let _ = out.push(v.to_cert_value())?;
+    }
+    Ok(out)
+}
+
+impl Postsolve {
+    pub(super) fn postsolve_terminal_solution(&self) -> Result<RawSolution, Error> {
+        CertValue::escalate(
+            || Ok(Some(self.terminal_solution_with::<Value>())),
+            #[cfg(feature = "bigint")]
+            || self.terminal_solution_with::<Rational>(),
+        )
+    }
+
+    fn terminal_solution_with<S: CertScalar>(&self) -> Result<RawSolution, Error> {
+        let (p, d) = self.postsolve_primal_dual::<S>(&IndexVec::new(), &IndexVec::new())?;
+        Ok(RawSolution {
+            primal: map_cert_vec(&p)?,
+            dual: map_cert_vec(&d)?,
+        })
+    }
+
+    pub(super) fn postsolve_terminal_farkas(
+        &self,
+        orig_ray: &[(LpRow, i64)],
+    ) -> Result<RawFarkas, Error> {
+        CertValue::escalate(
+            || Ok(Some(self.terminal_farkas_with::<Value>(orig_ray))),
+            #[cfg(feature = "bigint")]
+            || self.terminal_farkas_with::<Rational>(orig_ray),
+        )
+    }
+
+    fn terminal_farkas_with<S: CertScalar>(
+        &self,
+        orig_ray: &[(LpRow, i64)],
+    ) -> Result<RawFarkas, Error> {
+        let mut dual = IndexVec::try_constant(self.orig_row_count(), S::zero())?;
+        for &(r, v) in orig_ray {
+            *dual.get_mut(r).ok_or(Error::DimensionMismatch)? = S::from_i64(v);
+        }
+        self.apply_farkas_ops(&mut dual)?;
+        Ok(RawFarkas {
+            dual_ray: dual
+                .iter()
+                .filter(|(_, v)| !v.is_zero())
+                .map(|(r, v)| (r, v.to_cert_value()))
+                .collect(),
+        })
+    }
+
+    pub(super) fn postsolve_terminal_unbounded(
+        &self,
+        orig_base: &IndexVec<LpCol, i64>,
+        col: LpCol,
+        dir: i64,
+    ) -> Result<RawRay, Error> {
+        CertValue::escalate(
+            || {
+                Ok(Some(
+                    self.terminal_unbounded_with::<Value>(orig_base, col, dir),
+                ))
+            },
+            #[cfg(feature = "bigint")]
+            || self.terminal_unbounded_with::<Rational>(orig_base, col, dir),
+        )
+    }
+
+    fn terminal_unbounded_with<S: CertScalar>(
+        &self,
+        orig_base: &IndexVec<LpCol, i64>,
+        col: LpCol,
+        dir: i64,
+    ) -> Result<RawRay, Error> {
+        let mut base = IndexVec::with_capacity(orig_base.len());
+        for (_, &v) in orig_base.iter() {
+            let _ = base.push(S::from_i64(v))?;
+        }
+        let mut ray = IndexVec::try_constant(self.orig_var_count(), S::zero())?;
+        *ray.get_mut(col).ok_or(Error::DimensionMismatch)? = S::from_i64(dir);
+        self.apply_unbounded_ops(&mut base, &mut ray)?;
+        Ok(RawRay {
+            base_point: map_cert_vec(&base)?,
+            ray: ray
+                .iter()
+                .filter(|(_, v)| !v.is_zero())
+                .map(|(c, v)| (c, v.to_cert_value()))
+                .collect(),
+        })
+    }
 }

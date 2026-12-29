@@ -4,8 +4,8 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::usize_to_u64;
 
+use super::ordering::cost::select_best_ordering;
 use super::ordering::{Adjacency, DenseSplit, Ordering};
-use super::ordering_cost::select_best_ordering;
 use super::standard::StandardForm;
 use crate::types::{Error, RunControl};
 
@@ -170,9 +170,7 @@ impl SymbolicFactor {
 
             if new_k.trailing_zeros() >= 4 || ops > 64 {
                 let charge = usize_to_u64(ops.saturating_add(stack.len()).max(1));
-                if !control.charge_ops(CounterFamily::Factorisation, Ops::new(charge)) {
-                    return Err(Error::LimitReached);
-                }
+                control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(charge))?;
             }
         }
 
@@ -248,13 +246,11 @@ fn build_adjacency_graph(
         if ops_acc >= 512 || (old_k & 31) == 31 {
             let charge = ops_acc;
             ops_acc = 0;
-            if !control.charge_ops(CounterFamily::Factorisation, Ops::new(charge)) {
-                return Err(Error::LimitReached);
-            }
+            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(charge))?;
         }
     }
-    if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
-        return Err(Error::LimitReached);
+    if ops_acc > 0 {
+        control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
     }
     Adjacency::new(ptr, idx)
 }

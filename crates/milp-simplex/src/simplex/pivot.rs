@@ -14,31 +14,39 @@ use crate::types::{Col, Error, Policy, Position, RunControl};
 ///
 /// Bound flips to execute are read from `ws.ratio.flips[..flip_count]`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PivotRequest {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared within crate with rank-4 crossover"
+)]
+pub(crate) struct PivotRequest {
     /// Basis slot being vacated.
-    pub(super) leaving: Position,
+    pub(crate) leaving: Position,
     /// Nonbasic column entering the basis at `leaving`.
-    pub(super) entering: Col,
+    pub(crate) entering: Col,
     /// Nonbasic status assigned to the leaving column.
-    pub(super) leaving_status: Status,
+    pub(crate) leaving_status: Status,
     /// Finite primal value assigned to the leaving column.
-    pub(super) leaving_bound: f64,
+    pub(crate) leaving_bound: f64,
     /// Primal step applied to the entering column (`x_B -= primal_step * alpha`).
-    pub(super) primal_step: f64,
+    pub(crate) primal_step: f64,
     /// Dual step applied along `rho` and `work_row`.
-    pub(super) dual_step: f64,
+    pub(crate) dual_step: f64,
     /// Number of BFRT flips present in `ws.ratio.flips[..flip_count]`.
-    pub(super) flip_count: usize,
+    pub(crate) flip_count: usize,
     /// Expected pivot element computed from the opposite solve (`BTRAN` vs `FTRAN`).
-    pub(super) expected_pivot: f64,
+    pub(crate) expected_pivot: f64,
     /// Strict lower bound on `|pivot_elem|` required for this exchange (`policy.pivot_tol()`
     /// unless a validated dual retry relaxed the floor).
-    pub(super) pivot_floor: f64,
+    pub(crate) pivot_floor: f64,
 }
 
 /// Summary of an applied transactional pivot (changed rows are stored in `ws.ratio.changed_rows()`).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct UpdateDelta {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared within crate with rank-4 crossover"
+)]
+pub(crate) struct UpdateDelta {
     /// Basis slot vacated by the leaving column and now occupied by `entering`.
     pub(super) leaving_pos: Position,
     /// Column that entered the basis.
@@ -49,7 +57,11 @@ pub(super) struct UpdateDelta {
 
 /// Result returned by [`apply_pivot_tx`].
 #[derive(Clone, Copy, Debug)]
-pub(super) enum PivotOutcome {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared within crate with rank-4 crossover"
+)]
+pub(crate) enum PivotOutcome {
     /// Pivot applied cleanly; `refactor` is `Some` when the basis requests refactorization.
     Applied {
         /// Applied pivot metadata.
@@ -66,7 +78,11 @@ pub(super) enum PivotOutcome {
 /// # Errors
 /// Returns [`Error::DimensionMismatch`], [`Error::InvalidModel`], [`Error::Capacity`], or
 /// [`Error::LimitReached`] on structural or budget failures.
-pub(super) fn apply_pivot_tx(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared within crate with rank-4 crossover"
+)]
+pub(crate) fn apply_pivot_tx(
     lp: &ScaledLp,
     state: &mut EngineState,
     ws: &mut SimplexWorkspace,
@@ -106,14 +122,16 @@ pub(super) fn apply_pivot_tx(
 
     let basis_outcome = state.basis.pivot_with_floor(
         lp,
-        PivotSpec {
-            leaving: req.leaving,
-            entering: req.entering,
-            leaving_status: req.leaving_status,
-            residual: drift,
+        crate::basis::FloorPivot {
+            spec: PivotSpec {
+                leaving: req.leaving,
+                entering: req.entering,
+                leaving_status: req.leaving_status,
+                residual: drift,
+            },
+            floor: req.pivot_floor,
         },
         policy,
-        req.pivot_floor,
         &mut ws.solve,
         control,
     )?;

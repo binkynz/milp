@@ -7,7 +7,9 @@ use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::exec::Execution;
 use milp_simplex::cert::CertValue;
 use milp_simplex::lp::{Model, WorkingView};
-use milp_simplex::types::{EngineKind, Error, LpCol, Policy, RunControl, RunLimits, ScalingMode};
+use milp_simplex::types::{
+    BoundError, EngineKind, Error, LpCol, Policy, RunControl, RunLimits, ScalingMode,
+};
 use milp_simplex::{LpOutcome, solve};
 use milp_testkit::lp_gen::{LpFamily, MultiScaleLpGenerator, RawLpSpec};
 
@@ -23,7 +25,7 @@ enum CertifiedTag {
 fn iv(lo: Option<i64>, hi: Option<i64>) -> Result<Interval<i64>, Error> {
     let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
     let h = hi.map_or(Endpoint::Unbounded, Endpoint::Finite);
-    Interval::new(l, h).map_err(|_| Error::InvalidBound("invalid test interval"))
+    Interval::new(l, h).map_err(|_| Error::InvalidBound(BoundError::Inverted))
 }
 
 fn spec_to_model(spec: &RawLpSpec) -> Result<Model, Error> {

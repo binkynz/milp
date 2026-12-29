@@ -4,7 +4,7 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::usize_to_u64;
 
-use super::ordering::{Adjacency, ElemStats, ScoreQueue, charge_if_large, next_stamp};
+use super::{Adjacency, ElemStats, ScoreQueue, charge_if_large, next_stamp};
 use crate::types::{Error, RunControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,8 +127,8 @@ impl QuotientGraph {
             ops_acc = ops_acc.saturating_add(usize_to_u64(deg.max(1)));
             charge_if_large(&mut ops_acc, 1024, CounterFamily::Factorisation, control)?;
         }
-        if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
-            return Err(Error::LimitReached);
+        if ops_acc > 0 {
+            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
         }
 
         let live_total = pool.len();
@@ -299,15 +299,14 @@ impl QuotientGraph {
         };
 
         self.compute_external_weights(scratch, &mut ops_acc, control)?;
-        self.update_neighbors(
+        let mut nctx = NeighborUpdate {
             e_new,
             lp_stamp,
             scratch,
             queue,
-            &score_fn,
-            &mut ops_acc,
-            control,
-        )?;
+            ops_acc: &mut ops_acc,
+        };
+        self.update_neighbors(&mut nctx, &score_fn, control)?;
         Ok(ops_acc)
     }
 
@@ -358,20 +357,17 @@ impl QuotientGraph {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "disjoint borrows keep scratch buffers out of QuotientGraph state"
-    )]
     fn update_neighbors(
         &mut self,
-        e_new: Option<usize>,
-        lp_stamp: usize,
-        scratch: &mut QuotientScratch,
-        queue: &mut ScoreQueue,
+        ctx: &mut NeighborUpdate<'_>,
         score_fn: &impl Fn(&ElemStats, usize) -> u64,
-        ops_acc: &mut u64,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
+        let e_new = ctx.e_new;
+        let lp_stamp = ctx.lp_stamp;
+        let scratch = &mut *ctx.scratch;
+        let queue = &mut *ctx.queue;
+        let ops_acc = &mut *ctx.ops_acc;
         let lp_ext = if e_new.is_some() {
             scratch.work_lp.len().saturating_sub(1)
         } else {
@@ -451,4 +447,12 @@ impl QuotientGraph {
         }
         Ok(())
     }
+}
+
+struct NeighborUpdate<'a> {
+    e_new: Option<usize>,
+    lp_stamp: usize,
+    scratch: &'a mut QuotientScratch,
+    queue: &'a mut ScoreQueue,
+    ops_acc: &'a mut u64,
 }

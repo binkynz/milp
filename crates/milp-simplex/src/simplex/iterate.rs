@@ -3,12 +3,13 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::IndexVec;
 use milp_core::units::Peak;
-use milp_core::util::{f64_max, f64_min, usize_to_u64};
+use milp_core::util::usize_to_u64;
+use milp_exact::dyadic::mul_pow2;
 
 use super::SimplexWorkspace;
 use super::pricing::resting_value;
 use crate::basis::{Basis, Partition, Status};
-use crate::lp::ScaledLp;
+use crate::lp::{ScaledLp, Scaling};
 use crate::types::{
     Col, ColumnKind, Error, LpCol, LpRow, Policy, RunControl, Stage, classify_col, logical_col,
     structural_col,
@@ -38,6 +39,79 @@ impl Iterate {
             dual: IndexVec::try_constant(row_count, 0.0)?,
             reduced_costs: IndexVec::try_constant(total, 0.0)?,
         })
+    }
+
+    /// Transforms primal, dual, and reduced-cost iterate vectors between unscaled model space and
+    /// `scaling` space (`to_scaled = true` multiplies by the scaling powers; `false` unscales).
+    pub(crate) fn rescale_into(
+        &self,
+        scaling: &Scaling,
+        var_count: usize,
+        row_count: usize,
+        to_scaled: bool,
+        dst: &mut Self,
+    ) -> Result<(), Error> {
+        let total = var_count
+            .checked_add(row_count)
+            .ok_or(Error::DimensionMismatch)?;
+        if self.primal.len() != total
+            || dst.primal.len() != total
+            || self.dual.len() != row_count
+            || dst.dual.len() != row_count
+            || self.reduced_costs.len() != total
+            || dst.reduced_costs.len() != total
+        {
+            return Err(Error::DimensionMismatch);
+        }
+        let sign = if to_scaled { 1_i32 } else { -1_i32 };
+        let cost_exp = i32::from(scaling.cost_exp());
+        for (lp_row, (&src_y, dst_y)) in self
+            .dual
+            .as_slice()
+            .iter()
+            .zip(dst.dual.as_mut_slice())
+            .enumerate()
+        {
+            let row = LpRow::new(crate::types::checked_u32(
+                lp_row,
+                milp_core::index::TableKind::Rows,
+            )?);
+            let r_exp = i32::from(scaling.row_exp(row).ok_or(Error::DimensionMismatch)?);
+            *dst_y = mul_pow2(src_y, sign * (cost_exp - r_exp));
+        }
+        for (idx, ((&src_x, dst_x), (&src_rc, dst_rc))) in self
+            .primal
+            .as_slice()
+            .iter()
+            .zip(dst.primal.as_mut_slice())
+            .zip(
+                self.reduced_costs
+                    .as_slice()
+                    .iter()
+                    .zip(dst.reduced_costs.as_mut_slice()),
+            )
+            .enumerate()
+        {
+            let col = Col::new(crate::types::checked_u32(
+                idx,
+                milp_core::index::TableKind::IndexTable,
+            )?);
+            let (x_exp, rc_exp) = match classify_col(var_count, row_count, col)
+                .ok_or(Error::DimensionMismatch)?
+            {
+                ColumnKind::Structural(lp_col) => {
+                    let c_exp = i32::from(scaling.col_exp(lp_col).ok_or(Error::DimensionMismatch)?);
+                    (-c_exp, c_exp + cost_exp)
+                }
+                ColumnKind::Logical(lp_row) => {
+                    let r_exp = i32::from(scaling.row_exp(lp_row).ok_or(Error::DimensionMismatch)?);
+                    (r_exp, cost_exp - r_exp)
+                }
+            };
+            *dst_x = mul_pow2(src_x, sign * x_exp);
+            *dst_rc = mul_pow2(src_rc, sign * rc_exp);
+        }
+        Ok(())
     }
 
     /// Synchronizes one nonbasic column's primal value with its scaled resting bound.
@@ -166,7 +240,10 @@ impl Iterate {
         basis.btran_with(&ws.unit, &mut ws.rho, policy, &mut ws.solve, control)?;
 
         for row_idx in 0..row_count {
-            let row = LpRow::new(u32::try_from(row_idx).map_err(|_| Error::DimensionMismatch)?);
+            let row = LpRow::new(crate::types::checked_u32(
+                row_idx,
+                milp_core::index::TableKind::Rows,
+            )?);
             let y = ws.rho.get(row).ok_or(Error::DimensionMismatch)?;
             if !y.is_finite() {
                 return Err(Error::NumericalFailure {
@@ -179,7 +256,7 @@ impl Iterate {
         let var_count = lp.var_count();
         let mut visited = 0_usize;
         for col_idx in 0..var_count {
-            let raw = u32::try_from(col_idx).map_err(|_| Error::DimensionMismatch)?;
+            let raw = crate::types::checked_u32(col_idx, milp_core::index::TableKind::Columns)?;
             let lp_col = LpCol::new(raw);
             let col = structural_col(lp_col);
             let rc = if partition.is_basic(col) {
@@ -204,7 +281,10 @@ impl Iterate {
                 .ok_or(Error::DimensionMismatch)? = rc;
         }
         for row_idx in 0..row_count {
-            let row = LpRow::new(u32::try_from(row_idx).map_err(|_| Error::DimensionMismatch)?);
+            let row = LpRow::new(crate::types::checked_u32(
+                row_idx,
+                milp_core::index::TableKind::Rows,
+            )?);
             let col = logical_col(var_count, row)?;
             let rc = if partition.is_basic(col) {
                 0.0
@@ -343,109 +423,5 @@ impl Iterate {
             }
         }
         obj
-    }
-
-    /// Conservative Lagrangian lower bound for cutoff checks when dual-feasible.
-    ///
-    /// Returns `None` if basic dual residuals exceed `dual_tol`, if any variable has a
-    /// sign-violating reduced cost (including cancellation error) on an unbounded side,
-    /// or if any term is non-finite.
-    #[must_use]
-    pub(super) fn safe_dual_lower_bound(
-        &self,
-        lp: &ScaledLp,
-        partition: &Partition,
-        dual_tol: f64,
-    ) -> Option<f64> {
-        let dual_res = self.max_dual_residual(lp, partition);
-        if !dual_res.is_finite() || dual_res.total_cmp(&dual_tol).is_gt() {
-            return None;
-        }
-        let var_count = lp.var_count();
-        let row_count = lp.row_count();
-        let mut lb = 0.0_f64;
-        let mut mag_sum = 1.0_f64;
-        for (col, &status) in partition.col_status().iter() {
-            let range = lp.col_bounds(col)?;
-            let (rc, abs_sum, nnz) = match classify_col(var_count, row_count, col)? {
-                ColumnKind::Structural(lp_col) => {
-                    let cost = lp.min_cost(col)?;
-                    let (rows, vals) = lp.col(lp_col)?;
-                    let mut val = cost;
-                    let mut sum = cost.abs();
-                    for (&row, &a) in rows.iter().zip(vals) {
-                        let prod = a * (*self.dual.get(row)?);
-                        val -= prod;
-                        sum += prod.abs();
-                    }
-                    let rc = if status.is_basic() {
-                        val
-                    } else {
-                        *self.reduced_costs.get(col)?
-                    };
-                    (rc, f64_max(sum, rc.abs()), rows.len())
-                }
-                ColumnKind::Logical(row) => {
-                    let y = *self.dual.get(row)?;
-                    let rc = if status.is_basic() {
-                        y
-                    } else {
-                        *self.reduced_costs.get(col)?
-                    };
-                    (rc, f64_max(y.abs(), rc.abs()), 1)
-                }
-            };
-            if !rc.is_finite() || !abs_sum.is_finite() {
-                return None;
-            }
-            let factor = f64_max(
-                1e-12,
-                f64::from(u32::try_from(nnz.saturating_add(2)).ok()?) * f64::EPSILON,
-            );
-            let rc_err = factor * abs_sum;
-            if rc == 0.0 && rc_err == 0.0 {
-                continue;
-            }
-            let r_lo = rc - rc_err;
-            let r_hi = rc + rc_err;
-            if !(r_lo.is_finite() && r_hi.is_finite()) {
-                return None;
-            }
-            let (term, abs_term) = if range.is_fixed() {
-                let bound = range.lower();
-                let (c0, c1) = (r_lo * bound, r_hi * bound);
-                (f64_min(c0, c1), f64_max(c0.abs(), c1.abs()))
-            } else if range.is_lower_finite() && range.is_upper_finite() {
-                let (lo, hi) = (range.lower(), range.upper());
-                let (c0, c1, c2, c3) = (r_lo * lo, r_lo * hi, r_hi * lo, r_hi * hi);
-                (
-                    f64_min(f64_min(c0, c1), f64_min(c2, c3)),
-                    f64_max(f64_max(c0.abs(), c1.abs()), f64_max(c2.abs(), c3.abs())),
-                )
-            } else if range.is_lower_finite() {
-                if r_lo.total_cmp(&0.0).is_le() {
-                    return None;
-                }
-                let lo = range.lower();
-                let (c0, c1) = (r_lo * lo, r_hi * lo);
-                (f64_min(c0, c1), f64_max(c0.abs(), c1.abs()))
-            } else if range.is_upper_finite() {
-                if r_hi.total_cmp(&0.0).is_ge() {
-                    return None;
-                }
-                let hi = range.upper();
-                let (c0, c1) = (r_lo * hi, r_hi * hi);
-                (f64_min(c0, c1), f64_max(c0.abs(), c1.abs()))
-            } else {
-                return None;
-            };
-            if !(term.is_finite() && abs_term.is_finite()) {
-                return None;
-            }
-            lb += term;
-            mag_sum += abs_term;
-        }
-        let safe = lb - 1e-10 * mag_sum;
-        safe.is_finite().then_some(safe)
     }
 }

@@ -1,0 +1,75 @@
+//! Compaction of active [`PresolveState`] arrays into a reduced immutable [`Model`] and
+//! matching [`Postsolve`] stack.
+
+use milp_core::index::{CapacityError, IndexVec, TableKind};
+
+use super::{PresolveState, orient_cost};
+use crate::lp::Model;
+use crate::presolve::activity::wide_to_coeff;
+use crate::presolve::basis_map::BasisMap;
+use crate::presolve::postsolve::Postsolve;
+use crate::types::{Error, LpCol, LpRow};
+
+impl PresolveState {
+    pub(in crate::presolve) fn into_reduced_model(self) -> Result<(Model, Postsolve), Error> {
+        let mut orig_to_red_col = IndexVec::try_constant(self.orig_var_count, None)?;
+        let mut red_to_orig_col = IndexVec::with_capacity(self.active_col_count);
+        let mut builder = Model::builder().with_sense(self.sense);
+        let offset = wide_to_coeff(self.obj_offset).ok_or(Error::ExactOverflow)?;
+        builder.set_obj_offset_coeff(orient_cost(self.sense, offset));
+        for idx in 0..self.orig_var_count {
+            let raw = u32::try_from(idx)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Columns, idx))?;
+            let orig = LpCol::new(raw);
+            if !self.active_cols.contains(orig) {
+                continue;
+            }
+            let bounds = *self.var_bounds.get(orig).ok_or(Error::DimensionMismatch)?;
+            let min_c = *self.min_obj.get(orig).ok_or(Error::DimensionMismatch)?;
+            let red = builder.add_var_coeff(bounds, orient_cost(self.sense, min_c))?;
+            *orig_to_red_col
+                .get_mut(orig)
+                .ok_or(Error::DimensionMismatch)? = Some(red);
+            let _ = red_to_orig_col.push(orig)?;
+        }
+        let mut orig_to_red_row = IndexVec::try_constant(self.orig_row_count, None)?;
+        let mut red_to_orig_row = IndexVec::with_capacity(self.active_row_count);
+        for idx in 0..self.orig_row_count {
+            let raw = u32::try_from(idx)
+                .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, idx))?;
+            let orig = LpRow::new(raw);
+            if !self.active_rows.contains(orig) {
+                continue;
+            }
+            let bounds = *self.row_bounds.get(orig).ok_or(Error::DimensionMismatch)?;
+            let row_raw = self.by_row.get(orig).ok_or(Error::DimensionMismatch)?;
+            let mut entries = Vec::with_capacity(row_raw.len());
+            for &(orig_c, coeff) in row_raw {
+                if !self.active_cols.contains(orig_c) || coeff.is_zero() {
+                    continue;
+                }
+                let red_c = orig_to_red_col
+                    .get(orig_c)
+                    .copied()
+                    .flatten()
+                    .ok_or(Error::DimensionMismatch)?;
+                entries.push((red_c, coeff));
+            }
+            let red = builder.add_row_entries_coeff(bounds, &entries)?;
+            *orig_to_red_row
+                .get_mut(orig)
+                .ok_or(Error::DimensionMismatch)? = Some(red);
+            let _ = red_to_orig_row.push(orig)?;
+        }
+        let model = builder.build()?;
+        let map = BasisMap::new(
+            self.orig_var_count,
+            self.orig_row_count,
+            orig_to_red_col,
+            red_to_orig_col,
+            orig_to_red_row,
+            red_to_orig_row,
+        )?;
+        Ok((model, Postsolve::new(map, self.ops)))
+    }
+}

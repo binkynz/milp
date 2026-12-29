@@ -6,8 +6,8 @@ use milp_core::sparse::Scattered;
 use milp_core::util::{f64_max, u32_to_usize, u64_to_f64, usize_to_u64};
 
 use super::Basis;
+use super::lu::build::RawLines;
 use super::lu::{Factorization, SingularInfo};
-use super::lu_build::RawLines;
 use super::partition::{Partition, Status};
 use super::solve::SolveScratch;
 use crate::lp::{ScaledLp, WorkingView};
@@ -137,7 +137,22 @@ impl Basis {
     pub const fn precision(&self) -> FactorPrecision {
         self.precision
     }
+}
 
+/// Pivot specification paired with an explicit pivot magnitude floor.
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::basis"
+)]
+pub(crate) struct FloorPivot {
+    /// Basis exchange specification.
+    pub(crate) spec: PivotSpec,
+    /// Strict lower bound on `|pivot|` required for this exchange.
+    pub(crate) floor: f64,
+}
+
+impl Basis {
     /// Configures the factorization precision tier. Switching to [`FactorPrecision::Dd`] clears
     /// any cached factor that lacks a basis-column snapshot while preserving the active partition.
     pub fn set_precision(&mut self, precision: FactorPrecision) {
@@ -151,21 +166,20 @@ impl Basis {
 
     /// Applies one basis exchange using an explicit pivot magnitude floor for the eta update.
     ///
-    /// Callers accepting a sub-`policy.pivot_tol()` floor must still verify iterates on a fresh
-    /// factorization before certification.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "explicit pivot_floor and workspace threading matches Basis::pivot_with"
-    )]
+    /// Strictly non-stopping on deterministic limits during mutation (`control.record`); callers
+    /// should invoke `control.check_stop()` after completing atomic iterate and weight commits.
     pub(crate) fn pivot_with_floor(
         &mut self,
         lp: &ScaledLp,
-        spec: PivotSpec,
+        req: FloorPivot,
         policy: &Policy,
-        pivot_floor: f64,
         scratch: &mut SolveScratch,
         control: &mut RunControl<'_>,
     ) -> Result<PivotOutcome, Error> {
+        let FloorPivot {
+            spec,
+            floor: pivot_floor,
+        } = req;
         if !pivot_floor.is_finite() || pivot_floor.total_cmp(&0.0).is_le() {
             return Err(Error::NumericalFailure {
                 stage: Stage::Factorization,
@@ -173,9 +187,6 @@ impl Basis {
         }
         let _ = self.require_factor()?;
         validate_pivot_spec(&self.partition, spec)?;
-        if control.is_stopped() {
-            return Err(Error::LimitReached);
-        }
         let mut spike = std::mem::replace(&mut scratch.marks_row, Scattered::new(0));
         let update_res = Self::extract_col_scaled(lp, spec.entering, &mut spike).and_then(|()| {
             let factor = self.factor.as_mut().ok_or(Error::NumericalFailure {
@@ -223,7 +234,6 @@ impl Basis {
                         }
                         None => PivotOutcome::Applied,
                     };
-                let _ = control.check_stop();
                 Ok(outcome)
             }
             Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {
@@ -305,13 +315,17 @@ pub(super) fn repair_singular_slots(
 
 pub(super) fn validate_pivot_spec(partition: &Partition, spec: PivotSpec) -> Result<(), Error> {
     if spec.leaving_status.is_basic() {
-        return Err(Error::InvalidModel("leaving status cannot be basic"));
+        return Err(Error::InvalidModel(
+            crate::types::ModelError::ExpectedNonbasicStatus,
+        ));
     }
     let entering = partition
         .status(spec.entering)
         .ok_or(Error::DimensionMismatch)?;
     if entering.is_basic() {
-        return Err(Error::InvalidModel("entering column is already basic"));
+        return Err(Error::InvalidModel(
+            crate::types::ModelError::ColumnAlreadyBasic,
+        ));
     }
     if partition.basic_col(spec.leaving).is_none() {
         return Err(Error::DimensionMismatch);

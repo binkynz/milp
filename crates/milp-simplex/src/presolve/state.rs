@@ -1,6 +1,8 @@
 //! Mutable presolve workspace with soft-deleted CSC/CSR incidence lists, bounds, costs, and
 //! the reversible [`RecoveryOp`] log.
 
+mod compact;
+
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::index::{BitSet, IndexVec};
 use milp_exact::wide::Wide;
@@ -11,7 +13,7 @@ use super::basis_map::BasisMap;
 use super::ops::RecoveryOp;
 use super::postsolve::Postsolve;
 use crate::lp::Model;
-use crate::types::{Coeff, Error, LpCol, LpRow};
+use crate::types::{BoundError, Coeff, Error, LpCol, LpRow};
 
 /// Mutable presolve state owning active masks, bounds, minimization-oriented costs, dynamic
 /// CSC/CSR incidence lists, incremental `RowBoundsCache`, and the reversible [`RecoveryOp`] log.
@@ -42,8 +44,8 @@ impl PresolveState {
     /// Returns [`Error::Capacity`] or [`Error::DimensionMismatch`] on invalid model sizes.
     pub fn from_model(model: &Model) -> Result<Self, Error> {
         let (var_count, row_count) = (model.var_count(), model.row_count());
-        let var_u32 = u32::try_from(var_count).map_err(|_| Error::DimensionMismatch)?;
-        let row_u32 = u32::try_from(row_count).map_err(|_| Error::DimensionMismatch)?;
+        let var_u32 = crate::types::checked_u32(var_count, milp_core::index::TableKind::Columns)?;
+        let row_u32 = crate::types::checked_u32(row_count, milp_core::index::TableKind::Rows)?;
         let mut active_cols = BitSet::new(var_u32);
         let mut active_rows = BitSet::new(row_u32);
         let mut min_obj = IndexVec::with_capacity(var_count);
@@ -57,8 +59,10 @@ impl PresolveState {
             let _ = var_bounds.push(model.var_bounds(col).ok_or(Error::DimensionMismatch)?)?;
             let (rows, coeffs) = model.col(col).ok_or(Error::DimensionMismatch)?;
             let entries: Vec<_> = rows.iter().zip(coeffs).map(|(&r, &c)| (r, c)).collect();
-            let _ = col_deg
-                .push(u32::try_from(entries.len()).map_err(|_| Error::DimensionMismatch)?)?;
+            let _ = col_deg.push(crate::types::checked_u32(
+                entries.len(),
+                milp_core::index::TableKind::Nonzeros,
+            )?)?;
             let _ = by_col.push(entries)?;
         }
         let mut row_bounds = IndexVec::with_capacity(row_count);
@@ -70,8 +74,10 @@ impl PresolveState {
             let _ = row_bounds.push(model.row_bounds(row).ok_or(Error::DimensionMismatch)?)?;
             let (cols, coeffs) = model.row(row).ok_or(Error::DimensionMismatch)?;
             let entries: Vec<_> = cols.iter().zip(coeffs).map(|(&c, &v)| (c, v)).collect();
-            let _ = row_deg
-                .push(u32::try_from(entries.len()).map_err(|_| Error::DimensionMismatch)?)?;
+            let _ = row_deg.push(crate::types::checked_u32(
+                entries.len(),
+                milp_core::index::TableKind::Nonzeros,
+            )?)?;
             cache.reset_row(row, &entries, &active_cols, &var_bounds)?;
             let _ = by_row.push(entries)?;
         }
@@ -341,7 +347,7 @@ impl PresolveState {
         }
         self.deactivate_col(col)?;
         let fixed = Interval::new(Endpoint::Finite(value), Endpoint::Finite(value))
-            .map_err(|_| Error::InvalidBound("fixed interval"))?;
+            .map_err(|_| Error::InvalidBound(BoundError::Inverted))?;
         *self
             .var_bounds
             .get_mut(col)
@@ -380,7 +386,7 @@ impl PresolveState {
             *deg = deg.saturating_add(1);
         }
         *self.row_deg.get_mut(row).ok_or(Error::DimensionMismatch)? =
-            u32::try_from(new_entries.len()).map_err(|_| Error::DimensionMismatch)?;
+            crate::types::checked_u32(new_entries.len(), milp_core::index::TableKind::Nonzeros)?;
         *self
             .row_bounds
             .get_mut(row)
@@ -395,7 +401,10 @@ impl PresolveState {
         let mut unbounded: Option<(LpCol, i64)> = None;
         let mut active_cols = Vec::with_capacity(self.active_col_count);
         for idx in 0..self.orig_var_count {
-            let col = LpCol::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+            let col = LpCol::new(crate::types::checked_u32(
+                idx,
+                milp_core::index::TableKind::IndexTable,
+            )?);
             if !self.active_cols.contains(col) {
                 continue;
             }
@@ -448,25 +457,6 @@ impl PresolveState {
             BasisMap::empty(self.orig_var_count, self.orig_row_count)?,
             self.ops,
         ))
-    }
-
-    pub(super) fn into_reduced_model(self) -> Result<(Model, Postsolve), Error> {
-        let parts = super::basis_map::CompactParts {
-            sense: self.sense,
-            orig_var_count: self.orig_var_count,
-            orig_row_count: self.orig_row_count,
-            active_cols: self.active_cols,
-            active_rows: self.active_rows,
-            active_col_count: self.active_col_count,
-            active_row_count: self.active_row_count,
-            min_obj: self.min_obj,
-            obj_offset: self.obj_offset,
-            var_bounds: self.var_bounds,
-            row_bounds: self.row_bounds,
-            by_row: self.by_row,
-            ops: self.ops,
-        };
-        parts.build()
     }
 }
 

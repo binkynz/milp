@@ -3,40 +3,32 @@
 //!
 //! Roster: `W >= 3` executes `(Dual, Primal, Barrier)`; `W == 2` executes `(Dual, Barrier)` on
 //! large/wide or large/dense structural profiles and `(Dual, Primal)` otherwise.
-//! Workers share an `Arc<AtomicU64>` ceiling
-//! lowered by every certified terminal outcome. After the synchronous epoch drains, the
-//! certified winner with minimum `(finish_work, WorkerId)` is selected, worker [`ClockDelta`]s
-//! are merged in ascending [`WorkerId`] order with losing work clamped at the winning mark,
-//! and the winner's [`EngineState`] and edge weights are installed back into the parent session.
+//! Workers share an `Arc<AtomicU64>` ceiling lowered by every certified terminal outcome. After
+//! the synchronous epoch drains, terminal events (`Certified | Invariant`) are ordered strictly by
+//! `(finish_work, kind_rank, WorkerId)` (with `Error::Invariant` ranking ahead of certified
+//! outcomes on exact `finish_work` ties) so scheduling-dependent invariant overrides are
+//! impossible, worker
+//! [`ClockDelta`]s are merged in ascending [`WorkerId`] order with losing work clamped at the
+//! winning mark, and the winner's [`WarmEngine`] is installed back into the parent session.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use milp_core::clock::{
-    CancelToken, ClockDelta, CounterFamily, Deadline, DetClock, FamilyWeights, GlobalClock, Ops,
-    UnweightedStats, Work, WorkMark,
+    ClockDelta, CounterFamily, DetClock, FamilyWeights, GlobalClock, UnweightedStats, Work,
 };
 use milp_core::coord::WorkerId;
 use milp_core::exec::{Execution, WorkerCount};
 
-use super::barrier_run::solve_with_barrier;
 use super::dispatch::{EngineChoice, LpProfile, SimplexEngine};
+use super::warm::WarmEngine;
 use super::{LpOutcome, Session};
-use crate::simplex::{EdgeWeightEngine, EngineState};
-use crate::types::{Col, Error, Position, RunControl, RunLimits, Stage, StopKind, Tallies};
-
-/// Worker state snapshot returned to the parent session so warm basis and edge weights persist.
-pub(super) struct WorkerWarmState {
-    state: EngineState,
-    dual_weights: EdgeWeightEngine<Position>,
-    primal_weights: EdgeWeightEngine<Col>,
-}
+use crate::types::{ChildLimits, Error, RunControl, Stage, StopKind, Tallies};
 
 struct RaceConfig<'a> {
     weights: FamilyWeights,
-    limits: RunLimits,
+    child: &'a ChildLimits,
     ceiling: &'a AtomicU64,
-    cancel: Option<&'a milp_core::clock::CancelToken>,
 }
 
 pub(super) struct WorkerReport {
@@ -45,7 +37,7 @@ pub(super) struct WorkerReport {
     pub(super) delta: ClockDelta,
     pub(super) tallies: Tallies,
     pub(super) result: Result<LpOutcome, Error>,
-    pub(super) warm: Option<WorkerWarmState>,
+    pub(super) warm: Option<WarmEngine>,
 }
 
 /// Returns the deterministic, profile-aware concurrent engine roster for `workers`.
@@ -68,50 +60,8 @@ pub(super) fn worker_roster(workers: WorkerCount, profile: LpProfile) -> Vec<Eng
     }
 }
 
-fn relative_limits(control: &RunControl<'_>) -> Result<RunLimits, Error> {
-    let now = control.clock().now();
-    let parent = control.limits();
-    let mut limits = RunLimits::unbounded();
-    if let Some(iter_limit) = parent.iter_limit() {
-        limits = limits.with_iter_limit(iter_limit.saturating_sub(control.tallies().iterations));
-    }
-    let mut rem_budget = parent.budget_deadline().remaining(now);
-    if let Some(frame_budget) = control.clock().stack().current_budget_remaining() {
-        rem_budget = Some(rem_budget.map_or(frame_budget, |cur| cur.min(frame_budget)));
-    }
-    if let Some(rem) = rem_budget {
-        limits = limits.with_budget_deadline(Deadline::at(WorkMark::ZERO.saturating_add(rem)));
-    }
-    let mut rem_stop = parent.stop_deadline().remaining(now);
-    if let Some(frame_stop) = control.clock().stack().current_stop_deadline() {
-        let frame_rem = frame_stop.saturating_since(now);
-        rem_stop = Some(rem_stop.map_or(frame_rem, |cur| cur.min(frame_rem)));
-    }
-    if let Some(rem) = rem_stop {
-        limits = limits.with_stop_deadline(Deadline::at(WorkMark::ZERO.saturating_add(rem)));
-    }
-    if let Some(cutoff) = parent.cutoff() {
-        limits = limits.with_cutoff(cutoff.get())?;
-    }
-    Ok(limits)
-}
-
-fn combined_cancel_token(control: &RunControl<'_>) -> Option<CancelToken> {
-    match (control.clock().cancel_token(), control.cancel_token()) {
-        (Some(a), Some(b)) => {
-            let (a, b) = (a.clone(), b.clone());
-            Some(CancelToken::with_hook(move || {
-                a.is_cancelled() || b.is_cancelled()
-            }))
-        }
-        (Some(a), None) => Some(a.clone()),
-        (None, Some(b)) => Some(b.clone()),
-        (None, None) => None,
-    }
-}
-
-/// Executes a deterministic concurrent race, installing the winning warm
-/// basis, iterate, and edge weights directly back into `session`.
+/// Executes a deterministic concurrent race, installing the winning [`WarmEngine`] directly back
+/// into `session`.
 /// # Errors
 /// Returns [`Error`] if epoch execution fails or an unrecoverable/invariant error occurs.
 pub(super) fn solve_concurrent(
@@ -120,11 +70,7 @@ pub(super) fn solve_concurrent(
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
     if let Some(stop) = control.check_stop() {
-        return Ok(LpOutcome::Stopped {
-            kind: stop,
-            dual_bound: None,
-            primal: None,
-        });
+        return Ok(LpOutcome::stopped(stop, None, None));
     }
     let roster = worker_roster(exec.workers(), session.profile());
     if roster.len() <= 1 {
@@ -140,8 +86,8 @@ pub(super) fn solve_concurrent(
     let solve_id = sub_exec.next_solve_id();
     let ceiling = Arc::new(AtomicU64::new(u64::MAX));
     let weights = control.clock().weights();
-    let limits = relative_limits(control)?;
-    let cancel = combined_cancel_token(control);
+    let child = control.child_limits()?;
+    let cancel = child.cancel().cloned();
     let roster = Arc::new(roster);
     let template = Arc::new(session.fork());
 
@@ -149,13 +95,12 @@ pub(super) fn solve_concurrent(
         let ceiling = Arc::clone(&ceiling);
         let roster = Arc::clone(&roster);
         let template = Arc::clone(&template);
-        let cancel = cancel.clone();
+        let child = child.clone();
         move |worker| {
             let cfg = RaceConfig {
                 weights,
-                limits,
+                child: &child,
                 ceiling: &ceiling,
-                cancel: cancel.as_ref(),
             };
             let Some(&engine) = roster.get(worker.index()) else {
                 return WorkerReport {
@@ -172,11 +117,7 @@ pub(super) fn solve_concurrent(
     }) {
         Ok(reports) => reports,
         Err(milp_core::exec::Error::Cancelled { .. }) => {
-            return Ok(LpOutcome::Stopped {
-                kind: StopKind::Cancelled,
-                dual_bound: None,
-                primal: None,
-            });
+            return Ok(LpOutcome::stopped(StopKind::Cancelled, None, None));
         }
         Err(_) => {
             return Err(Error::NumericalFailure {
@@ -196,7 +137,7 @@ fn run_choice(
     match choice {
         EngineChoice::Dual => session.solve_single(SimplexEngine::Dual, control),
         EngineChoice::Primal => session.solve_single(SimplexEngine::Primal, control),
-        EngineChoice::Barrier => solve_with_barrier(session, control),
+        EngineChoice::Barrier => session.solve_with_barrier(control),
     }
 }
 
@@ -206,11 +147,11 @@ fn run_worker(
     template: &Session,
     cfg: &RaceConfig<'_>,
 ) -> WorkerReport {
-    let mut clock = match cfg.cancel {
+    let mut clock = match cfg.child.cancel() {
         Some(tok) => DetClock::with_cancel(worker, cfg.weights, tok.clone()),
         None => DetClock::new(worker, cfg.weights),
     };
-    let mut control = RunControl::new(&mut clock, cfg.limits).with_ceiling(cfg.ceiling);
+    let mut control = RunControl::from_child(&mut clock, cfg.child).with_ceiling(cfg.ceiling);
     let mut forked = template.fork();
     let result = run_choice(&mut forked, choice, &mut control);
     let finish_work = control.clock().now().get();
@@ -223,38 +164,19 @@ fn run_worker(
     }
     let tallies = control.into_tallies();
     let delta = clock.take_delta();
-    let warm = Some(WorkerWarmState {
-        state: forked.state,
-        dual_weights: forked.dual_weights,
-        primal_weights: forked.primal_weights,
-    });
     WorkerReport {
         worker,
         finish_work,
         delta,
         tallies,
         result,
-        warm,
+        warm: Some(forked.warm),
     }
-}
-
-fn install_warm(session: &mut Session, warm: WorkerWarmState) {
-    session.state = warm.state;
-    session.dual_weights = warm.dual_weights;
-    session.primal_weights = warm.primal_weights;
 }
 
 fn charge_merged_work(control: &mut RunControl<'_>, merged_work: Work, merged_tallies: &Tallies) {
     let base_tallies = *control.tallies();
-    let rate = u64::from(control.clock().weights().rate(CounterFamily::Engine));
-    if !merged_work.is_zero() {
-        let ops = if rate == 0 {
-            merged_work.get()
-        } else {
-            merged_work.get().div_ceil(rate)
-        };
-        let _ = control.record(CounterFamily::Engine, Ops::new(ops));
-    }
+    let _ = control.charge_work(CounterFamily::Engine, merged_work);
     let mut combined = base_tallies;
     combined.merge(merged_tallies);
     *control.tallies_mut() = combined;
@@ -268,14 +190,33 @@ pub(super) fn reduce_reports(
 ) -> Result<LpOutcome, Error> {
     reports.sort_by_key(|r| r.worker);
 
-    let winner_idx = reports
+    // Order terminal events (`Certified | Invariant`) strictly by
+    // `(finish_work, kind_rank, worker)` with `Error::Invariant` (0) ahead of certified outcomes
+    // (1) on exact `finish_work` ties so scheduling-dependent invariant overrides are impossible.
+    let first_terminal = reports
         .iter()
         .enumerate()
-        .filter(|(_, r)| matches!(&r.result, Ok(outcome) if outcome.is_certified_terminal()))
-        .min_by_key(|(_, r)| (r.finish_work, r.worker))
+        .filter(|(_, r)| {
+            matches!(&r.result, Ok(outcome) if outcome.is_certified_terminal())
+                || matches!(&r.result, Err(Error::Invariant(_)))
+        })
+        .min_by_key(|(_, r)| {
+            let kind_rank = u8::from(!matches!(r.result, Err(Error::Invariant(_))));
+            (r.finish_work, kind_rank, r.worker)
+        })
         .map(|(idx, _)| idx);
 
-    let win_work = winner_idx
+    let winner_idx = first_terminal.filter(|&idx| {
+        reports
+            .get(idx)
+            .is_some_and(|r| matches!(&r.result, Ok(o) if o.is_certified_terminal()))
+    });
+    let inv_idx = first_terminal.filter(|&idx| {
+        reports
+            .get(idx)
+            .is_some_and(|r| matches!(r.result, Err(Error::Invariant(_))))
+    });
+    let win_work = first_terminal
         .and_then(|idx| reports.get(idx))
         .map(|r| r.finish_work);
 
@@ -287,7 +228,7 @@ pub(super) fn reduce_reports(
                 Ok(LpOutcome::Stopped {
                     kind: StopKind::RaceCeiling,
                     ..
-                }) | Err(Error::LimitReached)
+                }) | Err(Error::LimitReached(StopKind::RaceCeiling))
             );
             let capped = if hit_ceiling {
                 Work::new(cap)
@@ -305,21 +246,8 @@ pub(super) fn reduce_reports(
     });
     global.merge_deltas(deltas);
 
-    // Internal invariant violations must never be masked by a sibling worker unless
-    // they occur strictly after a certified winner has already completed.
-    if let Some(inv_idx) = reports.iter().position(|r| {
-        matches!(r.result, Err(Error::Invariant(_)))
-            && win_work.is_none_or(|cap| r.finish_work <= cap)
-    }) {
-        let mut merged = if win_work.is_some() {
-            reports.get(inv_idx).map(|r| r.tallies).unwrap_or_default()
-        } else {
-            let mut acc = Tallies::default();
-            for report in &reports {
-                acc.merge(&report.tallies);
-            }
-            acc
-        };
+    if let Some(inv_idx) = inv_idx {
+        let mut merged = reports.get(inv_idx).map(|r| r.tallies).unwrap_or_default();
         merged.work = global.level_work();
         charge_merged_work(control, global.level_work(), &merged);
         let failed = reports
@@ -342,7 +270,7 @@ pub(super) fn reduce_reports(
         merged.work = global.level_work();
         charge_merged_work(control, global.level_work(), &merged);
         if let Some(warm) = winner.warm {
-            install_warm(session, warm);
+            session.warm.replace_with(warm);
         }
         return winner.result;
     }
@@ -364,7 +292,7 @@ pub(super) fn reduce_reports(
             stage: Stage::Solve,
         })?;
     if let Some(warm) = chosen.warm {
-        install_warm(session, warm);
+        session.warm.replace_with(warm);
     }
     chosen.result
 }

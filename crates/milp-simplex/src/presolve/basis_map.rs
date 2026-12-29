@@ -1,18 +1,10 @@
 //! Original-to-reduced [`BasisMap`] with deterministic basis crush and uncrush projections.
 
-use milp_core::domain::{Interval, ObjSense};
-use milp_core::index::{BitSet, IndexVec};
-use milp_exact::wide::Wide;
+use milp_core::index::IndexVec;
 
-use super::activity::wide_to_coeff;
-use super::ops::RecoveryOp;
-use super::postsolve::Postsolve;
-use super::state::orient_cost;
-use crate::basis::{BasisSnapshot, Partition, Status};
+use crate::basis::{BasisSnapshot, Partition};
 use crate::lp::Model;
-use crate::types::{
-    Coeff, ColumnKind, Error, LpCol, LpRow, classify_col, logical_col, structural_col,
-};
+use crate::types::{ColumnKind, Error, LpCol, LpRow, classify_col, logical_col, structural_col};
 
 /// Bijection between surviving reduced variables/rows and the original model space.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,7 +130,10 @@ impl BasisMap {
                 let target_iv = red_model
                     .var_bounds(red_c)
                     .ok_or(Error::DimensionMismatch)?;
-                part.set_nonbasic_status(structural_col(red_c), sanitize_nonbasic(st, target_iv))?;
+                part.set_nonbasic_status(
+                    structural_col(red_c),
+                    st.sanitize_nonbasic_exact(target_iv),
+                )?;
             }
         }
         for (red_r, &orig_r) in self.red_to_orig_row.iter() {
@@ -150,7 +145,7 @@ impl BasisMap {
                 let target_iv = red_model
                     .row_bounds(red_r)
                     .ok_or(Error::DimensionMismatch)?;
-                vacated.push((pos, sanitize_nonbasic(st, target_iv)));
+                vacated.push((pos, st.sanitize_nonbasic_exact(target_iv)));
             }
         }
         let mut slots = vacated.into_iter();
@@ -196,7 +191,10 @@ impl BasisMap {
                 let target_iv = orig_model
                     .var_bounds(orig_c)
                     .ok_or(Error::DimensionMismatch)?;
-                part.set_nonbasic_status(structural_col(orig_c), sanitize_nonbasic(st, target_iv))?;
+                part.set_nonbasic_status(
+                    structural_col(orig_c),
+                    st.sanitize_nonbasic_exact(target_iv),
+                )?;
             }
         }
         for (red_r, &orig_r) in self.red_to_orig_row.iter() {
@@ -208,7 +206,7 @@ impl BasisMap {
                 let target_iv = orig_model
                     .row_bounds(orig_r)
                     .ok_or(Error::DimensionMismatch)?;
-                vacated.push((pos, sanitize_nonbasic(st, target_iv)));
+                vacated.push((pos, st.sanitize_nonbasic_exact(target_iv)));
             }
         }
         let mut slots = vacated.into_iter();
@@ -221,105 +219,5 @@ impl BasisMap {
             }
         }
         Ok(part.snapshot())
-    }
-}
-
-/// Owned snapshot of active presolve arrays consumed to build the compacted [`Model`].
-pub(super) struct CompactParts {
-    pub(super) sense: ObjSense,
-    pub(super) orig_var_count: usize,
-    pub(super) orig_row_count: usize,
-    pub(super) active_cols: BitSet<LpCol>,
-    pub(super) active_rows: BitSet<LpRow>,
-    pub(super) active_col_count: usize,
-    pub(super) active_row_count: usize,
-    pub(super) min_obj: IndexVec<LpCol, Coeff>,
-    pub(super) obj_offset: Wide,
-    pub(super) var_bounds: IndexVec<LpCol, Interval<Coeff>>,
-    pub(super) row_bounds: IndexVec<LpRow, Interval<Coeff>>,
-    pub(super) by_row: IndexVec<LpRow, Vec<(LpCol, Coeff)>>,
-    pub(super) ops: Vec<RecoveryOp>,
-}
-
-impl CompactParts {
-    pub(super) fn build(self) -> Result<(Model, Postsolve), Error> {
-        let mut orig_to_red_col = IndexVec::try_constant(self.orig_var_count, None)?;
-        let mut red_to_orig_col = IndexVec::with_capacity(self.active_col_count);
-        let mut builder = Model::builder().with_sense(self.sense);
-        let offset = wide_to_coeff(self.obj_offset).ok_or(Error::ExactOverflow)?;
-        builder.set_obj_offset(orient_cost(self.sense, offset).get())?;
-        for idx in 0..self.orig_var_count {
-            let orig = LpCol::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
-            if !self.active_cols.contains(orig) {
-                continue;
-            }
-            let iv = self.var_bounds.get(orig).ok_or(Error::DimensionMismatch)?;
-            let bounds = Interval::new(iv.lower().map(Coeff::get), iv.upper().map(Coeff::get))
-                .map_err(|_| Error::InvalidBound("inverted bound"))?;
-            let min_c = *self.min_obj.get(orig).ok_or(Error::DimensionMismatch)?;
-            let red = builder.add_var(bounds, orient_cost(self.sense, min_c).get())?;
-            *orig_to_red_col
-                .get_mut(orig)
-                .ok_or(Error::DimensionMismatch)? = Some(red);
-            let _ = red_to_orig_col.push(orig)?;
-        }
-        let mut orig_to_red_row = IndexVec::try_constant(self.orig_row_count, None)?;
-        let mut red_to_orig_row = IndexVec::with_capacity(self.active_row_count);
-        for idx in 0..self.orig_row_count {
-            let orig = LpRow::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
-            if !self.active_rows.contains(orig) {
-                continue;
-            }
-            let iv = self.row_bounds.get(orig).ok_or(Error::DimensionMismatch)?;
-            let bounds = Interval::new(iv.lower().map(Coeff::get), iv.upper().map(Coeff::get))
-                .map_err(|_| Error::InvalidBound("inverted row bound"))?;
-            let row_raw = self.by_row.get(orig).ok_or(Error::DimensionMismatch)?;
-            let mut entries = Vec::with_capacity(row_raw.len());
-            for &(orig_c, coeff) in row_raw {
-                if !self.active_cols.contains(orig_c) || coeff.is_zero() {
-                    continue;
-                }
-                let red_c = orig_to_red_col
-                    .get(orig_c)
-                    .copied()
-                    .flatten()
-                    .ok_or(Error::DimensionMismatch)?;
-                entries.push((red_c, coeff.get()));
-            }
-            let red = builder.add_row_with_entries(bounds, &entries)?;
-            *orig_to_red_row
-                .get_mut(orig)
-                .ok_or(Error::DimensionMismatch)? = Some(red);
-            let _ = red_to_orig_row.push(orig)?;
-        }
-        let model = builder.build()?;
-        let map = BasisMap::new(
-            self.orig_var_count,
-            self.orig_row_count,
-            orig_to_red_col,
-            red_to_orig_col,
-            orig_to_red_row,
-            red_to_orig_row,
-        )?;
-        Ok((model, Postsolve::new(map, self.ops)))
-    }
-}
-
-fn sanitize_nonbasic(status: Status, bounds: Interval<Coeff>) -> Status {
-    match status {
-        Status::AtLower if bounds.lower().is_finite() => Status::AtLower,
-        Status::AtUpper if bounds.upper().is_finite() => Status::AtUpper,
-        Status::Fixed if bounds.lower().is_finite() && bounds.lower() == bounds.upper() => {
-            Status::Fixed
-        }
-        Status::Free if bounds.lower().is_unbounded() && bounds.upper().is_unbounded() => {
-            Status::Free
-        }
-        Status::Basic(_)
-        | Status::AtLower
-        | Status::AtUpper
-        | Status::Fixed
-        | Status::Free
-        | Status::SuperBasic => Status::default_nonbasic(bounds),
     }
 }

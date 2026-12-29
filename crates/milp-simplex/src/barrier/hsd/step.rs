@@ -3,14 +3,13 @@
 
 use milp_core::util::{f64_max, f64_min};
 
-use super::cholesky::{CholeskyWork, FactorStatus, NumericFactor};
-use super::hsd_space::{HsdPoint, HsdResiduals, assemble_normal_rhs};
-use super::hsd_step_dir::{
-    RefineBuffers, StepDirection, apply_step, build_scaling, compute_dx_component,
+use super::space::{HsdPoint, HsdResiduals, assemble_normal_rhs};
+use super::step_dir::{
+    RefineBuffers, RefineIo, StepDirection, apply_step, build_scaling, compute_dx_component,
     compute_homog_denom, max_step_lengths, projected_mu,
 };
-use super::standard::{StandardForm, VarKind};
-use super::symbolic::SymbolicFactor;
+use crate::barrier::cholesky::{CholeskySolver, FactorCtx, FactorParams, FactorStatus};
+use crate::barrier::standard::{StandardForm, VarKind};
 use crate::types::{Error, RunControl};
 
 const MAX_REG_RETRIES: usize = 5;
@@ -20,30 +19,31 @@ const FRAC_TO_BOUNDARY: f64 = 0.99;
 
 /// Reusable working memory and adaptive regularization state for Mehrotra steps.
 #[derive(Clone, Debug)]
-pub(super) struct StepState {
-    pub(super) reg_p: f64,
-    pub(super) reg_d: f64,
-    pub(super) diag_d: Vec<f64>,
-    pub(super) c_hat: Vec<f64>,
-    pub(super) p_rhs: Vec<f64>,
-    pub(super) p_vec: Vec<f64>,
-    pub(super) d_xp: Vec<f64>,
-    pub(super) q_rhs: Vec<f64>,
-    pub(super) q_vec: Vec<f64>,
-    pub(super) d_xq: Vec<f64>,
-    pub(super) r_hat_d: Vec<f64>,
-    pub(super) r_xz: Vec<f64>,
-    pub(super) r_wv: Vec<f64>,
-    pub(super) r_p_scaled: Vec<f64>,
-    pub(super) refine: RefineBuffers,
-    pub(super) aff: StepDirection,
-    pub(super) corr: StepDirection,
+pub(in crate::barrier) struct StepState {
+    pub(in crate::barrier) reg_p: f64,
+    pub(in crate::barrier) reg_d: f64,
+    pub(in crate::barrier) diag_d: Vec<f64>,
+    /// Dual-eliminated cost term `c - (v / w) * u` for boxed variables.
+    pub(in crate::barrier) c_dual_hat: Vec<f64>,
+    pub(in crate::barrier) p_rhs: Vec<f64>,
+    pub(in crate::barrier) p_vec: Vec<f64>,
+    pub(in crate::barrier) d_xp: Vec<f64>,
+    pub(in crate::barrier) q_rhs: Vec<f64>,
+    pub(in crate::barrier) q_vec: Vec<f64>,
+    pub(in crate::barrier) d_xq: Vec<f64>,
+    pub(in crate::barrier) r_hat_d: Vec<f64>,
+    pub(in crate::barrier) r_xz: Vec<f64>,
+    pub(in crate::barrier) r_wv: Vec<f64>,
+    pub(in crate::barrier) r_p_scaled: Vec<f64>,
+    pub(in crate::barrier) refine: RefineBuffers,
+    pub(in crate::barrier) aff: StepDirection,
+    pub(in crate::barrier) corr: StepDirection,
 }
 
 #[derive(Clone, Copy)]
-struct FactorCtx<'a> {
-    std_lp: &'a StandardForm,
-    symbolic: &'a SymbolicFactor,
+struct StepPoint<'a> {
+    pt: &'a HsdPoint,
+    res: &'a HsdResiduals,
 }
 
 #[derive(Clone, Copy)]
@@ -63,7 +63,7 @@ struct FactorMeta {
 impl StepState {
     /// Allocates step scratch buffers with conservative initial regularization.
     #[must_use]
-    pub(super) fn new(std_lp: &StandardForm) -> Self {
+    pub(in crate::barrier) fn new(std_lp: &StandardForm) -> Self {
         let n = std_lp.col_count();
         let m = std_lp.row_count;
         let nb = std_lp.boxed_count();
@@ -71,7 +71,7 @@ impl StepState {
             reg_p: 1e-10,
             reg_d: 1e-10,
             diag_d: vec![0.0; n],
-            c_hat: vec![0.0; n],
+            c_dual_hat: vec![0.0; n],
             p_rhs: vec![0.0; m],
             p_vec: vec![0.0; m],
             d_xp: vec![0.0; n],
@@ -90,28 +90,16 @@ impl StepState {
 
     /// Computes a full Mehrotra predictor-corrector step and applies split primal/dual step
     /// lengths `(alpha_p, alpha_d)` to `pt`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "disjoint mutable borrows keep domain state separate from scratch buffers"
-    )]
-    pub(super) fn compute_and_apply(
+    pub(in crate::barrier) fn compute_and_apply(
         &mut self,
-        std_lp: &StandardForm,
-        symbolic: &SymbolicFactor,
-        numeric: &mut NumericFactor,
-        chol_work: &mut CholeskyWork,
+        ctx: FactorCtx<'_>,
+        solver: &mut CholeskySolver,
         pt: &mut HsdPoint,
         res: &HsdResiduals,
         control: &mut RunControl<'_>,
     ) -> Result<bool, Error> {
-        let Some(meta) = self.factor_and_homog(
-            FactorCtx { std_lp, symbolic },
-            numeric,
-            chol_work,
-            pt,
-            control,
-        )?
-        else {
+        let std_lp = ctx.std_lp;
+        let Some(meta) = self.factor_and_homog(ctx, solver, pt, control)? else {
             return Ok(false);
         };
 
@@ -127,19 +115,13 @@ impl StepState {
         for ((dst, &wk), &vk) in self.r_wv.iter_mut().zip(&pt.w).zip(&pt.v) {
             *dst = -wk * vk;
         }
-        if !self.solve_step_direction(
-            std_lp,
-            symbolic,
-            numeric,
-            chol_work,
-            pt,
-            res,
-            1.0,
-            -pt.tau * pt.kappa,
+        let aff_req = StepReq {
+            eta: 1.0,
+            r_tk: -pt.tau * pt.kappa,
             meta,
-            DirectionSlot::Affine,
-            control,
-        )? {
+            slot: DirectionSlot::Affine,
+        };
+        if !self.solve_step_direction(ctx, solver, StepPoint { pt, res }, aff_req, control)? {
             return Ok(false);
         }
 
@@ -177,19 +159,14 @@ impl StepState {
             *dst = target_mu - wk * vk - dwa * dva;
         }
         let r_tk_corr = target_mu - pt.tau * pt.kappa - self.aff.dtau * self.aff.dkappa;
-        let ok = self.solve_step_direction(
-            std_lp,
-            symbolic,
-            numeric,
-            chol_work,
-            pt,
-            res,
-            1.0 - sigma,
-            r_tk_corr,
+        let corr_req = StepReq {
+            eta: 1.0 - sigma,
+            r_tk: r_tk_corr,
             meta,
-            DirectionSlot::Corrector,
-            control,
-        )?;
+            slot: DirectionSlot::Corrector,
+        };
+        let ok =
+            self.solve_step_direction(ctx, solver, StepPoint { pt, res }, corr_req, control)?;
         // Apply deferred regularization update only after all solves against the current factor finish.
         self.apply_reg_update(meta.reg_update);
         if !ok {
@@ -218,8 +195,7 @@ impl StepState {
     fn factor_and_homog(
         &mut self,
         ctx: FactorCtx<'_>,
-        numeric: &mut NumericFactor,
-        chol_work: &mut CholeskyWork,
+        solver: &mut CholeskySolver,
         pt: &HsdPoint,
         control: &mut RunControl<'_>,
     ) -> Result<Option<FactorMeta>, Error> {
@@ -238,15 +214,15 @@ impl StepState {
                 pt,
                 factored_reg_p,
                 &mut self.diag_d,
-                &mut self.c_hat,
+                &mut self.c_dual_hat,
             )?;
-            let status = numeric.factorize(
-                std_lp,
-                symbolic,
-                &self.diag_d,
-                factored_reg_d,
-                factored_reg_d * 1e-3,
-                chol_work,
+            let status = solver.factorize(
+                ctx,
+                FactorParams {
+                    diag_d: &self.diag_d,
+                    reg_d: factored_reg_d,
+                    pivot_floor: factored_reg_d * 1e-3,
+                },
                 control,
             )?;
             match status {
@@ -272,25 +248,24 @@ impl StepState {
             std_lp,
             &std_lp.rhs,
             &self.diag_d,
-            &self.c_hat,
+            &self.c_dual_hat,
             &mut self.p_rhs,
         )?;
         self.refine.solve_refined(
-            std_lp,
-            symbolic,
-            numeric,
-            chol_work,
-            &self.diag_d,
-            factored_reg_d,
-            &self.p_rhs,
-            &mut self.p_vec,
+            ctx,
+            solver,
+            (&self.diag_d, factored_reg_d),
+            RefineIo {
+                rhs: &self.p_rhs,
+                sol: &mut self.p_vec,
+            },
             control,
         )?;
         compute_dx_component(
             std_lp,
             &self.diag_d,
             &self.p_vec,
-            &self.c_hat,
+            &self.c_dual_hat,
             &mut self.d_xp,
         )?;
 
@@ -329,24 +304,22 @@ impl StepState {
         self.reg_d = f64_min(MAX_REG, self.reg_d * 10.0);
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "passes disjoint mutable buffers cleanly without borrow bags"
-    )]
     fn solve_step_direction(
         &mut self,
-        std_lp: &StandardForm,
-        symbolic: &SymbolicFactor,
-        numeric: &NumericFactor,
-        chol_work: &mut CholeskyWork,
-        pt: &HsdPoint,
-        res: &HsdResiduals,
-        eta: f64,
-        r_tk: f64,
-        meta: FactorMeta,
-        slot: DirectionSlot,
+        ctx: FactorCtx<'_>,
+        solver: &mut CholeskySolver,
+        point: StepPoint<'_>,
+        req: StepReq,
         control: &mut RunControl<'_>,
     ) -> Result<bool, Error> {
+        let StepPoint { pt, res } = point;
+        let std_lp = ctx.std_lp;
+        let StepReq {
+            eta,
+            r_tk,
+            meta,
+            slot,
+        } = req;
         for (dst, &rp) in self.r_p_scaled.iter_mut().zip(&res.r_p) {
             *dst = eta * rp;
         }
@@ -383,14 +356,13 @@ impl StepState {
             &mut self.q_rhs,
         )?;
         self.refine.solve_refined(
-            std_lp,
-            symbolic,
-            numeric,
-            chol_work,
-            &self.diag_d,
-            meta.reg_d,
-            &self.q_rhs,
-            &mut self.q_vec,
+            ctx,
+            solver,
+            (&self.diag_d, meta.reg_d),
+            RefineIo {
+                rhs: &self.q_rhs,
+                sol: &mut self.q_vec,
+            },
             control,
         )?;
         compute_dx_component(
@@ -405,9 +377,10 @@ impl StepState {
         for (&b, &q) in std_lp.rhs.iter().zip(&self.q_vec) {
             btq += b * q;
         }
-        let mut ctdx = 0.0_f64;
+        let mut gap_ctdx = 0.0_f64;
         for ((&kind, &cj), &dxq) in std_lp.kinds.iter().zip(&std_lp.costs).zip(&self.d_xq) {
-            let c_tilde = match kind {
+            // Distinct sign from `c_dual_hat = c - (v / w) * u`: the gap equation uses `+ (v / w) * u`.
+            let c_gap_hat = match kind {
                 VarKind::Boxed { upper, box_idx } => {
                     let wk = *pt.w.get(box_idx).ok_or(Error::DimensionMismatch)?;
                     let vk = *pt.v.get(box_idx).ok_or(Error::DimensionMismatch)?;
@@ -415,9 +388,9 @@ impl StepState {
                 }
                 VarKind::Lower | VarKind::Free => cj,
             };
-            ctdx += c_tilde * dxq;
+            gap_ctdx += c_gap_hat * dxq;
         }
-        let dtau = (r_hat_g - btq + ctdx) / meta.denom;
+        let dtau = (r_hat_g - btq + gap_ctdx) / meta.denom;
         if !dtau.is_finite() {
             return Ok(false);
         }
@@ -486,6 +459,14 @@ impl StepState {
         }
         Ok(true)
     }
+}
+
+#[derive(Clone, Copy)]
+struct StepReq {
+    eta: f64,
+    r_tk: f64,
+    meta: FactorMeta,
+    slot: DirectionSlot,
 }
 
 #[derive(Clone, Copy)]

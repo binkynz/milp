@@ -11,9 +11,6 @@ mod dense;
 mod eta;
 mod eta_arena;
 mod lu;
-mod lu_active;
-mod lu_build;
-mod lu_select;
 mod partition;
 mod peer;
 mod solve;
@@ -26,6 +23,7 @@ use milp_core::index::{BitSet, CapacityError, TableKind};
 use milp_core::sparse::Scattered;
 use milp_core::util::usize_to_u64;
 
+pub(crate) use self::api::FloorPivot;
 pub use self::api::{
     FactorPrecision, PivotOutcome, PivotSpec, RefactorReason, RepairMode, RepairReport,
 };
@@ -314,12 +312,14 @@ impl Basis {
     ) -> Result<(), Error> {
         let factor = self.require_factor()?;
         extract_tableau_row_impl(
-            factor,
-            lp,
-            &self.partition,
+            self::solve_sweep::TableauRowCtx {
+                factor,
+                lp,
+                partition: &self.partition,
+                precision: self.precision,
+                zero_tol: policy.zero_tol(),
+            },
             pos,
-            self.precision,
-            policy.zero_tol(),
             out,
             scratch,
             control,
@@ -339,7 +339,16 @@ impl Basis {
         scratch: &mut SolveScratch,
         control: &mut RunControl<'_>,
     ) -> Result<PivotOutcome, Error> {
-        self.pivot_with_floor(lp, spec, policy, policy.pivot_tol(), scratch, control)
+        self.pivot_with_floor(
+            lp,
+            self::api::FloorPivot {
+                spec,
+                floor: policy.pivot_tol(),
+            },
+            policy,
+            scratch,
+            control,
+        )
     }
 
     /// Resets the basis to all-logical and immediately factorizes it.
@@ -372,9 +381,7 @@ impl Basis {
         control.tallies_mut().refactorizations =
             control.tallies().refactorizations.saturating_add(1);
         let ops = Ops::new(usize_to_u64(lu_work.basis_nnz().max(dim)));
-        if !control.charge_ops(CounterFamily::Factorisation, ops) {
-            return Err(Error::LimitReached);
-        }
+        control.charge_ops_or_stop(CounterFamily::Factorisation, ops)?;
         let mut res = factorize_basis(dim, policy, policy.markowitz_tol(), lu_work)?;
         if self.precision == FactorPrecision::Dd
             && let FactorResult::Factored(factor) = &mut res
@@ -398,14 +405,10 @@ impl Basis {
     }
 
     fn charge_solve(control: &mut RunControl<'_>, touched: usize) -> Result<(), Error> {
-        if control.charge_ops(
+        control.charge_ops_or_stop(
             CounterFamily::Engine,
             Ops::new(usize_to_u64(touched.max(1))),
-        ) {
-            Ok(())
-        } else {
-            Err(Error::LimitReached)
-        }
+        )
     }
 
     fn install_factor(

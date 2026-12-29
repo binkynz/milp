@@ -5,8 +5,8 @@ use milp_core::index::IndexVec;
 use proptest::prelude::*;
 
 use super::{
-    BoundOverlay, CutRows, LpContext, LpDeltas, Model, ScaledLp, ScaledRange, Scaling,
-    SharedLpCore, WorkingView,
+    BoundOverlay, CutRows, LpDeltas, Model, ScaledLp, ScaledRange, Scaling, SharedLpCore,
+    WorkingView,
 };
 use crate::types::{
     Coeff, Col, Error, LpCol, LpRow, MAX_SCALING_EXP, Policy, ScalingMode, logical_col,
@@ -274,17 +274,17 @@ fn cut_rows_lifecycle_and_signed_zero_scaled_range() {
     assert_eq!(cuts.active_count(), 2);
     let remap = cuts.compact();
     assert_eq!(remap.len(), 2);
-    assert_eq!(
-        remap.first().copied(),
-        Some((id0, milp_core::index::Key::from_index(0)))
-    );
-    assert_eq!(
-        remap.get(1).copied(),
-        Some((id2, milp_core::index::Key::from_index(1)))
-    );
+    assert_eq!(remap.first().copied(), Some((id0, id0)));
+    assert_eq!(remap.get(1).copied(), Some((id2, id2)));
     assert_eq!(cuts.total_count(), 2);
+    // New cut after compact() receives a strictly monotonic CutId (never recycling id1/id2).
+    let Ok(id3) = cuts.add_row(Interval::point(5), &[(LpCol::new(1), 2)]) else {
+        panic!("cut id3");
+    };
+    assert!(id3 > id2);
+    assert!(cuts.row(id1).is_none());
 
-    // LpContext + WorkingView with objective override.
+    // WorkingView with objective override.
     let policy = Policy::new();
     let Ok(core) = SharedLpCore::new(model, &policy) else {
         panic!("shared core");
@@ -296,12 +296,11 @@ fn cut_rows_lifecycle_and_signed_zero_scaled_range() {
     assert!(ov_obj.push(9).is_ok());
     assert!(ov_obj.push(-11).is_ok());
     assert_eq!(deltas.set_obj_override(core.model(), &ov_obj), Ok(()));
-    let ctx = LpContext {
-        core: &core,
-        deltas: &deltas,
-        policy: &policy,
-    };
-    let view = ctx.working_view();
+    let view = WorkingView::from_parts(
+        core.model(),
+        Some(&deltas.bounds),
+        deltas.obj_override.as_ref().map(IndexVec::as_slice),
+    );
     assert_eq!(view.col_obj(c0), Some(c(9)));
     assert_eq!(view.col_obj(r0), Some(Coeff::ZERO));
 }

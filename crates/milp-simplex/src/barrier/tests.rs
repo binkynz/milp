@@ -6,13 +6,14 @@ use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 
 use super::cholesky::{CholeskyWork, FactorStatus, NumericFactor};
-use super::hsd_space::apply_normal_op;
+use super::hsd::space::apply_normal_op;
 use super::ordering::{DenseSplit, Ordering};
+use super::point::{BarrierOutcome, BarrierPoint};
 use super::solve_barrier;
 use super::standard::{StandardForm, StandardResult};
 use super::symbolic::SymbolicFactor;
 use crate::lp::{Model, ScaledLp, Scaling, WorkingView};
-use crate::types::{BarrierOutcome, BarrierPoint, Col, Policy, RunControl, RunLimits, StopKind};
+use crate::types::{Col, Policy, RunControl, RunLimits, StopKind};
 
 fn is_valid_ordering(ordering: &Ordering, dim: usize) -> bool {
     let perm = ordering.perm();
@@ -171,7 +172,17 @@ fn amd_ordering_and_sparse_ldlt_solve_accurate_with_dense_smw() {
     let reg_d = 1e-8;
     let status = numeric
         .factorize(
-            &std_lp, &symbolic, &diag_d, reg_d, 1e-13, &mut work, &mut ctrl,
+            super::cholesky::FactorCtx {
+                std_lp: &std_lp,
+                symbolic: &symbolic,
+            },
+            super::cholesky::FactorParams {
+                diag_d: &diag_d,
+                reg_d,
+                pivot_floor: 1e-13,
+            },
+            &mut work,
+            &mut ctrl,
         )
         .expect("factor");
     assert!(matches!(status, FactorStatus::Ok { .. }));
@@ -397,7 +408,17 @@ fn sparse_ldlt_handles_etree_ancestor_chains_with_pattern_len_gt_1() {
     let reg_d = 1e-6;
     let status = numeric
         .factorize(
-            &std_lp, &symbolic, &diag_d, reg_d, 1e-13, &mut work, &mut ctrl,
+            super::cholesky::FactorCtx {
+                std_lp: &std_lp,
+                symbolic: &symbolic,
+            },
+            super::cholesky::FactorParams {
+                diag_d: &diag_d,
+                reg_d,
+                pivot_floor: 1e-13,
+            },
+            &mut work,
+            &mut ctrl,
         )
         .expect("factor");
     assert!(matches!(status, FactorStatus::Ok { .. }));
@@ -464,7 +485,19 @@ fn handles_redundant_zero_equality_row_and_zero_pivot_guard() {
     let mut work = CholeskyWork::new(&symbolic);
     let diag_d = vec![1.0; std_lp.col_count()];
     let status = numeric
-        .factorize(&std_lp, &symbolic, &diag_d, 0.0, 0.0, &mut work, &mut ctrl2)
+        .factorize(
+            super::cholesky::FactorCtx {
+                std_lp: &std_lp,
+                symbolic: &symbolic,
+            },
+            super::cholesky::FactorParams {
+                diag_d: &diag_d,
+                reg_d: 0.0,
+                pivot_floor: 0.0,
+            },
+            &mut work,
+            &mut ctrl2,
+        )
         .expect("factor");
     assert!(matches!(status, FactorStatus::Singular));
 }
@@ -613,7 +646,7 @@ fn quotient_amd_handles_star_grid_hub_over_128_without_postponing() {
             .all(|&v| (1..=140).contains(&v)),
         "expected all 140 leaves first"
     );
-    let cost = super::ordering_cost::estimate_ordering_cost(&adj, &ord, &mut ctrl).expect("cost");
+    let cost = super::ordering::cost::estimate_ordering_cost(&adj, &ord, &mut ctrl).expect("cost");
     assert!(
         cost.l_nnz <= 200,
         "unexpected fill on star+path: {}",
@@ -633,15 +666,15 @@ fn amf_and_nd_are_valid_bijections_and_deterministic_across_topologies() {
         let dim = adj.dim();
         let mut c1 = make_clock();
         let mut ct1 = RunControl::new(&mut c1, RunLimits::unbounded());
-        let amf1 = super::ordering_amf::compute_amf_ordering(&adj, &mut ct1).expect("amf1");
-        let nd1 = super::ordering_nd::compute_nd_ordering(&adj, &mut ct1).expect("nd1");
+        let amf1 = super::ordering::amf::compute_amf_ordering(&adj, &mut ct1).expect("amf1");
+        let nd1 = super::ordering::nd::compute_nd_ordering(&adj, &mut ct1).expect("nd1");
         assert!(is_valid_ordering(&amf1, dim), "amf invalid on {name}");
         assert!(is_valid_ordering(&nd1, dim), "nd invalid on {name}");
 
         let mut c2 = make_clock();
         let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
-        let amf2 = super::ordering_amf::compute_amf_ordering(&adj, &mut ct2).expect("amf2");
-        let nd2 = super::ordering_nd::compute_nd_ordering(&adj, &mut ct2).expect("nd2");
+        let amf2 = super::ordering::amf::compute_amf_ordering(&adj, &mut ct2).expect("amf2");
+        let nd2 = super::ordering::nd::compute_nd_ordering(&adj, &mut ct2).expect("nd2");
         assert_eq!(amf1, amf2, "amf nondeterministic on {name}");
         assert_eq!(nd1, nd2, "nd nondeterministic on {name}");
     }
@@ -656,19 +689,19 @@ fn ordering_tournament_and_column_count_estimator_match_symbolic_and_beat_identi
 
     let id = Ordering::identity(dim);
     let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
-    let amf = super::ordering_amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
-    let nd = super::ordering_nd::compute_nd_ordering(&adj, &mut ctrl).expect("nd");
-    let best = super::ordering_cost::select_best_ordering(&adj, &mut ctrl).expect("tournament");
+    let amf = super::ordering::amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+    let nd = super::ordering::nd::compute_nd_ordering(&adj, &mut ctrl).expect("nd");
+    let best = super::ordering::cost::select_best_ordering(&adj, &mut ctrl).expect("tournament");
 
-    let cost_id = super::ordering_cost::estimate_ordering_cost(&adj, &id, &mut ctrl).expect("id");
+    let cost_id = super::ordering::cost::estimate_ordering_cost(&adj, &id, &mut ctrl).expect("id");
     let cost_deg =
-        super::ordering_cost::estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("amd");
+        super::ordering::cost::estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("amd");
     let cost_fill =
-        super::ordering_cost::estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("amf");
+        super::ordering::cost::estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("amf");
     let cost_dissect =
-        super::ordering_cost::estimate_ordering_cost(&adj, &nd, &mut ctrl).expect("nd");
+        super::ordering::cost::estimate_ordering_cost(&adj, &nd, &mut ctrl).expect("nd");
     let cost_best =
-        super::ordering_cost::estimate_ordering_cost(&adj, &best, &mut ctrl).expect("best");
+        super::ordering::cost::estimate_ordering_cost(&adj, &best, &mut ctrl).expect("best");
 
     assert!(cost_best.flop_count <= cost_id.flop_count);
     assert!(cost_best.flop_count <= cost_deg.flop_count);
@@ -906,7 +939,7 @@ fn postorder_tree_first_matches_min_subtree_postorder() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     let mut ops_acc = 0_u64;
-    let po = super::ordering_cost::postorder_tree(&parent, &mut ops_acc, &mut ctrl).expect("po");
+    let po = super::ordering::cost::postorder_tree(&parent, &mut ops_acc, &mut ctrl).expect("po");
     let dim = parent.len();
     assert_eq!(po.order.len(), dim);
     assert_eq!(po.inv.len(), dim);
@@ -949,8 +982,8 @@ fn complete_and_bipartite_topologies_valid_for_amd_amf_nd() {
         let mut c1 = make_clock();
         let mut ct1 = RunControl::new(&mut c1, RunLimits::unbounded());
         let amd1 = super::ordering::compute_amd_ordering(&adj, &mut ct1).expect("amd1");
-        let fill1 = super::ordering_amf::compute_amf_ordering(&adj, &mut ct1).expect("amf1");
-        let nd1 = super::ordering_nd::compute_nd_ordering(&adj, &mut ct1).expect("nd1");
+        let fill1 = super::ordering::amf::compute_amf_ordering(&adj, &mut ct1).expect("amf1");
+        let nd1 = super::ordering::nd::compute_nd_ordering(&adj, &mut ct1).expect("nd1");
         assert!(is_valid_ordering(&amd1, dim), "amd invalid on {name}");
         assert!(is_valid_ordering(&fill1, dim), "amf invalid on {name}");
         assert!(is_valid_ordering(&nd1, dim), "nd invalid on {name}");
@@ -958,8 +991,8 @@ fn complete_and_bipartite_topologies_valid_for_amd_amf_nd() {
         let mut c2 = make_clock();
         let mut ct2 = RunControl::new(&mut c2, RunLimits::unbounded());
         let amd2 = super::ordering::compute_amd_ordering(&adj, &mut ct2).expect("amd2");
-        let fill2 = super::ordering_amf::compute_amf_ordering(&adj, &mut ct2).expect("amf2");
-        let nd2 = super::ordering_nd::compute_nd_ordering(&adj, &mut ct2).expect("nd2");
+        let fill2 = super::ordering::amf::compute_amf_ordering(&adj, &mut ct2).expect("amf2");
+        let nd2 = super::ordering::nd::compute_nd_ordering(&adj, &mut ct2).expect("nd2");
         assert_eq!(amd1, amd2, "amd nondeterministic on {name}");
         assert_eq!(fill1, fill2, "amf nondeterministic on {name}");
         assert_eq!(nd1, nd2, "nd nondeterministic on {name}");
@@ -981,12 +1014,13 @@ fn quotient_graph_compaction_with_isolated_vertices() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
-    let amf = super::ordering_amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+    let amf = super::ordering::amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
     assert!(is_valid_ordering(&amd, total));
     assert!(is_valid_ordering(&amf, total));
-    let c_amd = super::ordering_cost::estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("c_amd");
+    let c_amd =
+        super::ordering::cost::estimate_ordering_cost(&adj, &amd, &mut ctrl).expect("c_amd");
     let c_fill =
-        super::ordering_cost::estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("c_amf");
+        super::ordering::cost::estimate_ordering_cost(&adj, &amf, &mut ctrl).expect("c_amf");
     let k = clique_nodes.len();
     let expected_nnz = k * (k - 1) / 2;
     assert_eq!(c_amd.l_nnz, expected_nnz);
@@ -1025,10 +1059,10 @@ fn estimate_ordering_cost_matches_symbolic_across_topologies() {
         let empty_dense = DenseSplit::empty(u32::try_from(std_lp.col_count()).expect("u32"));
         let id = Ordering::identity(adj.dim());
         let amd = super::ordering::compute_amd_ordering(&adj, &mut ctrl).expect("amd");
-        let amf = super::ordering_amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
-        let nd = super::ordering_nd::compute_nd_ordering(&adj, &mut ctrl).expect("nd");
+        let amf = super::ordering::amf::compute_amf_ordering(&adj, &mut ctrl).expect("amf");
+        let nd = super::ordering::nd::compute_nd_ordering(&adj, &mut ctrl).expect("nd");
         for (ord_name, ord) in [("id", id), ("amd", amd), ("amf", amf), ("nd", nd)] {
-            let est = super::ordering_cost::estimate_ordering_cost(&adj, &ord, &mut ctrl)
+            let est = super::ordering::cost::estimate_ordering_cost(&adj, &ord, &mut ctrl)
                 .expect("estimate");
             let sym = SymbolicFactor::from_ordering(&std_lp, ord, empty_dense.clone(), &mut ctrl)
                 .expect("sym");
@@ -1051,13 +1085,12 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
         let mut ctrl = RunControl::new(&mut clock, tight_limits);
         let res = match label {
             "amd" => super::ordering::compute_amd_ordering(&adj, &mut ctrl),
-            "amf" => super::ordering_amf::compute_amf_ordering(&adj, &mut ctrl),
-            _ => super::ordering_nd::compute_nd_ordering(&adj, &mut ctrl),
+            "amf" => super::ordering::amf::compute_amf_ordering(&adj, &mut ctrl),
+            _ => super::ordering::nd::compute_nd_ordering(&adj, &mut ctrl),
         };
-        assert_eq!(
-            res,
-            Err(crate::types::Error::LimitReached),
-            "expected LimitReached for {label}"
+        assert!(
+            matches!(res, Err(crate::types::Error::LimitReached(_))),
+            "expected LimitReached for {label}, got {res:?}"
         );
     }
 
@@ -1104,15 +1137,19 @@ fn ordering_and_smw_respect_cooperative_work_budget() {
         )),
     );
     let err = numeric.factorize(
-        &std_lp,
-        &sym,
-        &diag_d,
-        1e-8,
-        1e-13,
+        super::cholesky::FactorCtx {
+            std_lp: &std_lp,
+            symbolic: &sym,
+        },
+        super::cholesky::FactorParams {
+            diag_d: &diag_d,
+            reg_d: 1e-8,
+            pivot_floor: 1e-13,
+        },
         &mut work,
         &mut lim_ctrl,
     );
-    assert!(matches!(err, Err(crate::types::Error::LimitReached)));
+    assert!(matches!(err, Err(crate::types::Error::LimitReached(_))));
 }
 
 #[test]
@@ -1153,7 +1190,19 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
     let diag_d = vec![1.0; std_lp.col_count()];
     let reg_d = 1e-8;
     let status = numeric
-        .factorize(&std_lp, &sym, &diag_d, reg_d, 1e-13, &mut work, &mut ctrl)
+        .factorize(
+            super::cholesky::FactorCtx {
+                std_lp: &std_lp,
+                symbolic: &sym,
+            },
+            super::cholesky::FactorParams {
+                diag_d: &diag_d,
+                reg_d,
+                pivot_floor: 1e-13,
+            },
+            &mut work,
+            &mut ctrl,
+        )
         .expect("factor");
     assert!(matches!(status, FactorStatus::Ok { .. }));
 
@@ -1181,7 +1230,19 @@ fn dense_smw_handles_multiple_and_dependent_dense_columns() {
     let d_col = *sym.dense.cols().first().expect("d0");
     *bad_d.get_mut(d_col).expect("slot") = 0.0;
     let bad_status = numeric
-        .factorize(&std_lp, &sym, &bad_d, reg_d, 1e-13, &mut work, &mut ctrl)
+        .factorize(
+            super::cholesky::FactorCtx {
+                std_lp: &std_lp,
+                symbolic: &sym,
+            },
+            super::cholesky::FactorParams {
+                diag_d: &bad_d,
+                reg_d,
+                pivot_floor: 1e-13,
+            },
+            &mut work,
+            &mut ctrl,
+        )
         .expect("bad factor");
     assert!(matches!(bad_status, FactorStatus::Singular));
 }
@@ -1205,9 +1266,8 @@ fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
     let symbolic = SymbolicFactor::build(&std_lp, &mut ctrl).expect("symbolic");
-    let mut numeric = NumericFactor::new(&symbolic);
-    let mut chol_work = CholeskyWork::new(&symbolic);
-    let mut pt = super::hsd_space::HsdPoint {
+    let mut solver = super::cholesky::CholeskySolver::new(&symbolic);
+    let mut pt = super::hsd::space::HsdPoint {
         x: vec![0.5],
         w: vec![1.5],
         y: vec![0.0],
@@ -1216,16 +1276,17 @@ fn hsd_boxed_affine_dtau_matches_analytical_value_and_converges() {
         tau: 1.0,
         kappa: 1.0,
     };
-    let mut res = super::hsd_space::HsdResiduals::new(&std_lp);
+    let mut res = super::hsd::space::HsdResiduals::new(&std_lp);
     res.evaluate(&std_lp, &pt).expect("res");
 
-    let mut step = super::hsd_step::StepState::new(&std_lp);
+    let mut step = super::hsd::step::StepState::new(&std_lp);
     let ok = step
         .compute_and_apply(
-            &std_lp,
-            &symbolic,
-            &mut numeric,
-            &mut chol_work,
+            super::cholesky::FactorCtx {
+                std_lp: &std_lp,
+                symbolic: &symbolic,
+            },
+            &mut solver,
             &mut pt,
             &res,
             &mut ctrl,
@@ -1282,7 +1343,7 @@ fn hsd_applies_split_step_lengths_preserving_positivity() {
         StandardResult::PrimalInfeasible { .. } => panic!("expected ready"),
     };
 
-    let mut pt = super::hsd_space::HsdPoint {
+    let mut pt = super::hsd::space::HsdPoint {
         x: vec![0.5],
         w: vec![1.5],
         y: vec![0.0],
@@ -1291,7 +1352,7 @@ fn hsd_applies_split_step_lengths_preserving_positivity() {
         tau: 1.0,
         kappa: 1.0,
     };
-    let dir = super::hsd_step_dir::StepDirection {
+    let dir = super::hsd::step_dir::StepDirection {
         dx: vec![-1.0], // ap_raw = 0.5
         dw: vec![0.0],
         dy: vec![0.0],
@@ -1300,10 +1361,10 @@ fn hsd_applies_split_step_lengths_preserving_positivity() {
         dtau: -0.5,
         dkappa: -0.5,
     };
-    let (ap, ad) = super::hsd_step_dir::max_step_lengths(&std_lp, &pt, &dir, 0.99);
+    let (ap, ad) = super::hsd::step_dir::max_step_lengths(&std_lp, &pt, &dir, 0.99);
     assert!((ap - 0.495).abs() < 1e-12);
     assert!((ad - 0.099).abs() < 1e-12);
-    super::hsd_step_dir::apply_step(&std_lp, &mut pt, &dir, ap, ad).expect("apply");
+    super::hsd::step_dir::apply_step(&std_lp, &mut pt, &dir, ap, ad).expect("apply");
     assert!((pt.x.first().copied().expect("x0") - (0.5 - ap)).abs() < 1e-12);
     assert!((pt.z.first().copied().expect("z0") - (1.0 - 10.0 * ad)).abs() < 1e-12);
     assert!(pt.tau > 0.0 && pt.kappa > 0.0);
@@ -1353,7 +1414,19 @@ fn cholesky_underflowing_da_kj_keeps_etree_next_ptr_aligned() {
     let diag_d = vec![0.0, 2.0, 3.0];
     let reg_d = 1e-4;
     let status = numeric
-        .factorize(&std_lp, &sym, &diag_d, reg_d, 1e-13, &mut work, &mut ctrl)
+        .factorize(
+            super::cholesky::FactorCtx {
+                std_lp: &std_lp,
+                symbolic: &sym,
+            },
+            super::cholesky::FactorParams {
+                diag_d: &diag_d,
+                reg_d,
+                pivot_floor: 1e-13,
+            },
+            &mut work,
+            &mut ctrl,
+        )
         .expect("factor");
     assert!(matches!(status, FactorStatus::Ok { .. }));
     for j in 0..sym.dim {

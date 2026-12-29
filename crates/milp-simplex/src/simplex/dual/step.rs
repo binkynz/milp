@@ -4,18 +4,18 @@
 use milp_core::domain::BoundSide;
 use milp_core::util::f64_max;
 
-use super::dual_bounds::{BoxBounds, DualPhase, LeavingRow, active_range, inspect_leaving_row};
-use super::dual_restore::enqueue_all_infeasible;
-use super::overlay::PerturbOverlay;
-use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
-use super::pricing::{
+use super::bounds::{BoxBounds, DualPhase, LeavingRow, active_range, inspect_leaving_row};
+use super::restore::enqueue_all_infeasible;
+use crate::basis::{Basis, RefactorReason, Status};
+use crate::simplex::overlay::PerturbOverlay;
+use crate::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
+use crate::simplex::pricing::{
     effective_dual_tol, is_genuine_row_entry, pivots_agree, range_width, should_full_rescan,
 };
-use super::ratio::DualCandidate;
-use super::schedule::{LoopSchedule, PricingRule};
-use super::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
-use super::{EngineState, SimplexWorkspace, SolveContext};
-use crate::basis::{Basis, RefactorReason, Status};
+use crate::simplex::ratio::DualCandidate;
+use crate::simplex::schedule::{LoopSchedule, PricingRule};
+use crate::simplex::weights::{EdgeWeightEngine, WeightOutcome, WeightPivot, WeightState};
+use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Error, Position, RunControl, Stage};
 
 /// Multiplier on `zero_tol` defining the minimum relaxed pivot floor during dual retry.
@@ -25,7 +25,7 @@ const RELAXED_PIVOT_FACTOR: f64 = 1e-3;
 
 /// Selects the leaving primal-infeasible row using steepest-edge/Devex/Dantzig scoring (or
 /// smallest basic column index under Bland's rule).
-pub(super) fn select_leaving_row(
+pub(in crate::simplex) fn select_leaving_row(
     ctx: SolveContext<'_>,
     state: &EngineState,
     weights: &EdgeWeightEngine<Position>,
@@ -70,17 +70,17 @@ pub(super) fn select_leaving_row(
 
 /// Dual ratio-test winner paired with the pivot magnitude floor that admitted it.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DualSelection {
+pub(in crate::simplex) struct DualSelection {
     /// Selected entering candidate column.
-    pub(super) entering: DualCandidate,
+    pub(in crate::simplex) entering: DualCandidate,
     /// Pivot floor used during candidate collection (`pivot_tol`, or relaxed retry floor).
-    pub(super) pivot_floor: f64,
+    pub(in crate::simplex) pivot_floor: f64,
 }
 
 /// Collects dual ratio-test candidates and selects the entering column, retrying once with a
 /// relaxed floor if an unbounded genuine sub-`pivot_tol` entry or overflowing finite-width slack
 /// caused `dual_margin` to diverge to `-inf`.
-pub(super) fn select_dual_with_retry(
+pub(in crate::simplex) fn select_dual_with_retry(
     ctx: SolveContext<'_>,
     state: &EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -126,7 +126,7 @@ pub(super) fn select_dual_with_retry(
 /// Collects blocking dual ratio-test candidates from `ws.work_row` admitting entries strictly above
 /// `pivot_floor`, applying the column-local cancellation speck filter and absorbing genuine
 /// sub-floor slope.
-pub(super) fn collect_dual_candidates_with_floor(
+pub(in crate::simplex) fn collect_dual_candidates_with_floor(
     ctx: SolveContext<'_>,
     state: &EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -214,33 +214,40 @@ pub(super) fn collect_dual_candidates_with_floor(
 /// Prepared dual pivot quantities computed before basis mutation so rejected pivots leave
 /// `overlay`, `schedule`, and `reduced_costs` untouched.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PreparedDualPivot {
+pub(in crate::simplex) struct PreparedDualPivot {
     /// Primal step applied to the entering column.
-    pub(super) primal_step: f64,
+    pub(in crate::simplex) primal_step: f64,
     /// Dual step applied along `rho` and `work_row`.
-    pub(super) dual_step: f64,
+    pub(in crate::simplex) dual_step: f64,
     /// Expected pivot element from `BTRAN` (`ws.work_row[entering]`).
-    pub(super) expected: f64,
+    pub(in crate::simplex) expected: f64,
     /// Optional entering cost shift to apply to the overlay once `apply_pivot_tx` succeeds.
-    pub(super) entering_rc_shift: Option<f64>,
+    pub(in crate::simplex) entering_rc_shift: Option<f64>,
+}
+
+/// Bundled inputs for [`prepare_dual_pivot`].
+#[derive(Clone, Copy, Debug)]
+pub(in crate::simplex) struct DualPrepReq {
+    pub(in crate::simplex) is_shifted: bool,
+    pub(in crate::simplex) leaving: LeavingRow,
+    pub(in crate::simplex) selection: DualSelection,
 }
 
 /// Solves `FTRAN` for the entering column, aggregated BFRT bound flips, and dual steepest-edge
 /// `tau`, returning `Some(PreparedDualPivot)` or `None` on pivot disagreement or floor rejection.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit dual pivot prep state keeps driver thin without extra wrapper types"
-)]
-pub(super) fn prepare_dual_pivot(
+pub(in crate::simplex) fn prepare_dual_pivot(
     ctx: SolveContext<'_>,
     state: &EngineState,
     weights: &EdgeWeightEngine<Position>,
-    is_shifted: bool,
-    leaving: LeavingRow,
-    selection: DualSelection,
+    req: DualPrepReq,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<Option<PreparedDualPivot>, Error> {
+    let DualPrepReq {
+        is_shifted,
+        leaving,
+        selection,
+    } = req;
     let entering = selection.entering;
     Basis::extract_col_scaled(ctx.lp, entering.col, &mut ws.work_col)?;
     state.basis.ftran_with(
@@ -320,29 +327,43 @@ pub(super) fn prepare_dual_pivot(
 }
 
 /// Outcome of a committed dual pivot transaction.
-pub(super) struct CommittedDualPivot {
-    pub(super) pivot: WeightPivot<Position>,
-    pub(super) refactor: Option<RefactorReason>,
+pub(in crate::simplex) struct CommittedDualPivot {
+    pub(in crate::simplex) pivot: WeightPivot<Position>,
+    pub(in crate::simplex) refactor: Option<RefactorReason>,
+}
+
+/// Bundled inputs for [`commit_dual_pivot`].
+#[derive(Clone, Copy, Debug)]
+pub(in crate::simplex) struct DualCommitReq {
+    pub(in crate::simplex) aux_bounds: Option<BoxBounds>,
+    pub(in crate::simplex) leaving: LeavingRow,
+    pub(in crate::simplex) sel: DualSelection,
+    pub(in crate::simplex) prep: PreparedDualPivot,
+}
+
+/// Bundled mutable dual control state passed to [`commit_dual_pivot`].
+pub(in crate::simplex) struct DualCtrlState<'a> {
+    pub(in crate::simplex) overlay: &'a mut PerturbOverlay,
+    pub(in crate::simplex) schedule: &'a mut LoopSchedule,
 }
 
 /// Executes the prepared dual pivot via [`apply_pivot_tx`] and applies any deferred entering
 /// cost shift only after the transaction succeeds. Returns `None` on `SingularSlot`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "disjoint borrows keep driver thin without adding a borrow-bag struct"
-)]
-pub(super) fn commit_dual_pivot(
+pub(in crate::simplex) fn commit_dual_pivot(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
-    overlay: &mut PerturbOverlay,
-    schedule: &mut LoopSchedule,
-    aux_bounds: Option<BoxBounds>,
-    leaving: LeavingRow,
-    sel: DualSelection,
-    prep: PreparedDualPivot,
+    ctrl_state: DualCtrlState<'_>,
+    req: DualCommitReq,
     ws: &mut SimplexWorkspace,
     control: &mut RunControl<'_>,
 ) -> Result<Option<CommittedDualPivot>, Error> {
+    let DualCtrlState { overlay, schedule } = ctrl_state;
+    let DualCommitReq {
+        aux_bounds,
+        leaving,
+        sel,
+        prep,
+    } = req;
     let leaving_range = active_range(ctx.lp, aux_bounds, leaving.col)?;
     let req = PivotRequest {
         leaving: leaving.position,
@@ -378,7 +399,7 @@ pub(super) fn commit_dual_pivot(
 
 /// Updates the infeasible-row queue (incremental vs full rescan) and dual edge weights after an
 /// accepted pivot.
-pub(super) fn finish_dual_pivot(
+pub(in crate::simplex) fn finish_dual_pivot(
     ctx: SolveContext<'_>,
     state: &EngineState,
     weights: &mut EdgeWeightEngine<crate::types::Position>,

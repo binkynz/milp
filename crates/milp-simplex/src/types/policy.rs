@@ -2,7 +2,7 @@
 
 use milp_core::units::{GeOneF64, OpenUnitF64, PositiveFiniteF64};
 
-use super::error::Error;
+use super::error::{Error, PolicyError};
 
 /// Maximum allowed dyadic power-of-two scaling exponent.
 #[expect(
@@ -89,7 +89,7 @@ pub struct Policy {
 }
 
 macro_rules! tol_accessor {
-    ($get:ident, $set:ident, $field:ident, $doc:literal, $msg:literal) => {
+    ($get:ident, $set:ident, $field:ident, $doc:literal, $err:expr) => {
         #[doc = $doc]
         #[must_use]
         pub const fn $get(&self) -> f64 {
@@ -102,7 +102,7 @@ macro_rules! tol_accessor {
         ///
         /// Returns [`Error::InvalidPolicy`] when `value` is out of range.
         pub fn $set(mut self, value: f64) -> Result<Self, Error> {
-            self.$field = OpenUnitF64::new(value).map_err(|_| Error::InvalidPolicy($msg))?;
+            self.$field = OpenUnitF64::new(value).map_err(|_| Error::InvalidPolicy($err))?;
             Ok(self)
         }
     };
@@ -120,35 +120,35 @@ impl Policy {
         with_primal_tol,
         primal_tol,
         "Primal feasibility tolerance in `(0, 1)`.",
-        "primal_tol must be finite and in (0, 1)"
+        PolicyError::InvalidPrimalTol
     );
     tol_accessor!(
         dual_tol,
         with_dual_tol,
         dual_tol,
         "Dual feasibility tolerance in `(0, 1)`.",
-        "dual_tol must be finite and in (0, 1)"
+        PolicyError::InvalidDualTol
     );
     tol_accessor!(
         pivot_tol,
         with_pivot_tol,
         pivot_tol,
         "Minimum acceptable pivot magnitude tolerance in `(0, 1)`.",
-        "pivot_tol must be finite and in (0, 1)"
+        PolicyError::InvalidPivotTol
     );
     tol_accessor!(
         zero_tol,
         with_zero_tol,
         zero_tol,
         "Absolute zero-snap threshold in `(0, 1)`.",
-        "zero_tol must be finite and in (0, 1)"
+        PolicyError::InvalidZeroTol
     );
     tol_accessor!(
         markowitz_tol,
         with_markowitz_tol,
         markowitz_tol,
         "Markowitz threshold factor in `(0, 1)`.",
-        "markowitz_tol must be finite and in (0, 1)"
+        PolicyError::InvalidMarkowitzTol
     );
 
     /// Maximum tolerated LU growth factor in `[1, +inf)`.
@@ -160,6 +160,11 @@ impl Policy {
     #[must_use]
     pub const fn min_edge_weight(&self) -> f64 {
         self.min_edge_weight.get()
+    }
+    /// Validated positive-finite minimum edge-weight floor.
+    #[must_use]
+    pub const fn min_edge_weight_checked(&self) -> PositiveFiniteF64 {
+        self.min_edge_weight
     }
     /// Maximum absolute power-of-two scaling exponent (`0..=MAX_SCALING_EXP`).
     #[must_use]
@@ -212,7 +217,7 @@ impl Policy {
     /// Returns [`Error::InvalidPolicy`] if `value` is outside `[1, +inf)`.
     pub fn with_growth_limit(mut self, value: f64) -> Result<Self, Error> {
         self.growth_limit = GeOneF64::new(value)
-            .map_err(|_| Error::InvalidPolicy("growth_limit must be finite and >= 1.0"))?;
+            .map_err(|_| Error::InvalidPolicy(PolicyError::InvalidGrowthLimit))?;
         Ok(self)
     }
 
@@ -221,7 +226,7 @@ impl Policy {
     /// Returns [`Error::InvalidPolicy`] if `value` is outside `(0, +inf)`.
     pub fn with_min_edge_weight(mut self, value: f64) -> Result<Self, Error> {
         self.min_edge_weight = PositiveFiniteF64::new(value)
-            .map_err(|_| Error::InvalidPolicy("min_edge_weight must be finite and > 0.0"))?;
+            .map_err(|_| Error::InvalidPolicy(PolicyError::InvalidMinEdgeWeight))?;
         Ok(self)
     }
 
@@ -230,7 +235,7 @@ impl Policy {
     /// Returns [`Error::InvalidPolicy`] if `value` is outside `0..=MAX_SCALING_EXP`.
     pub fn with_scale_max_exp(mut self, value: i8) -> Result<Self, Error> {
         if !(0..=MAX_SCALING_EXP).contains(&value) {
-            return Err(Error::InvalidPolicy("scale_max_exp must be in 0..=60"));
+            return Err(Error::InvalidPolicy(PolicyError::ScaleExpOutOfRange));
         }
         self.scale_max_exp = value;
         Ok(self)
@@ -248,9 +253,7 @@ impl Policy {
     /// Returns [`Error::InvalidPolicy`] if `value == 0`.
     pub fn with_refactor_max_updates(mut self, value: u32) -> Result<Self, Error> {
         if value == 0 {
-            return Err(Error::InvalidPolicy(
-                "refactor_max_updates must be positive",
-            ));
+            return Err(Error::InvalidPolicy(PolicyError::ZeroRefactorUpdates));
         }
         self.refactor_max_updates = value;
         Ok(self)
@@ -260,9 +263,8 @@ impl Policy {
     /// # Errors
     /// Returns [`Error::InvalidPolicy`] if `value` is outside `[1, +inf)`.
     pub fn with_refactor_growth_trigger(mut self, value: f64) -> Result<Self, Error> {
-        self.refactor_growth_trigger = GeOneF64::new(value).map_err(|_| {
-            Error::InvalidPolicy("refactor_growth_trigger must be finite and >= 1.0")
-        })?;
+        self.refactor_growth_trigger = GeOneF64::new(value)
+            .map_err(|_| Error::InvalidPolicy(PolicyError::InvalidRefactorGrowthTrigger))?;
         Ok(self)
     }
 
@@ -324,18 +326,26 @@ impl Default for Policy {
             Ok(x) => x,
             Err(_) => panic!("out of range"),
         };
+        const DEFAULT_GROWTH_LIMIT: GeOneF64 = match GeOneF64::new(1e6) {
+            Ok(x) => x,
+            Err(_) => panic!("out of range"),
+        };
+        const DEFAULT_REFACTOR_GROWTH: GeOneF64 = match GeOneF64::new(1e4) {
+            Ok(x) => x,
+            Err(_) => panic!("out of range"),
+        };
         Self {
             primal_tol: DEFAULT_PRIMAL_TOL,
             dual_tol: DEFAULT_DUAL_TOL,
             pivot_tol: DEFAULT_PIVOT_TOL,
             zero_tol: DEFAULT_ZERO_TOL,
             markowitz_tol: DEFAULT_MARKOWITZ_TOL,
-            growth_limit: GeOneF64::new(1e6).unwrap_or(GeOneF64::ONE),
+            growth_limit: DEFAULT_GROWTH_LIMIT,
             min_edge_weight: DEFAULT_MIN_EDGE,
             scale_max_exp: 30,
             scale_max_passes: 8,
             refactor_max_updates: 100,
-            refactor_growth_trigger: GeOneF64::new(1e4).unwrap_or(GeOneF64::ONE),
+            refactor_growth_trigger: DEFAULT_REFACTOR_GROWTH,
             engine: EngineKind::Auto,
             strategy: SolveStrategy::Simplex,
             presolve: PresolveMode::Standard,

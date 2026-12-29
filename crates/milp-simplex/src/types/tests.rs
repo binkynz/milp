@@ -141,7 +141,10 @@ fn run_control_iter_budget_stop_ceiling_cancel_and_cutoff() {
     let mut clock = make_clock();
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded().with_iter_limit(2));
     assert_eq!(ctrl.record_iteration(), Ok(()));
-    assert_eq!(ctrl.record_iteration(), Err(Error::LimitReached));
+    assert_eq!(
+        ctrl.record_iteration(),
+        Err(Error::LimitReached(StopKind::IterLimit))
+    );
     assert_eq!(ctrl.stop_reason(), Some(StopKind::IterLimit));
 
     // Planning budget deadline.
@@ -188,7 +191,10 @@ fn run_control_iter_budget_stop_ceiling_cancel_and_cutoff() {
     };
     let mut ctrl = RunControl::new(&mut clock, limits);
     assert_eq!(ctrl.check_min_cutoff(5.0), Ok(()));
-    assert_eq!(ctrl.check_min_cutoff(10.0), Err(Error::LimitReached));
+    assert_eq!(
+        ctrl.check_min_cutoff(10.0),
+        Err(Error::LimitReached(StopKind::Cutoff))
+    );
     assert_eq!(ctrl.stop_reason(), Some(StopKind::Cutoff));
     assert!(matches!(
         RunLimits::unbounded().with_cutoff(f64::INFINITY),
@@ -200,7 +206,10 @@ fn run_control_iter_budget_stop_ceiling_cancel_and_cutoff() {
         panic!("zero cutoff");
     };
     let mut ctrl = RunControl::new(&mut clock, z_limits);
-    assert_eq!(ctrl.check_min_cutoff(-0.0), Err(Error::LimitReached));
+    assert_eq!(
+        ctrl.check_min_cutoff(-0.0),
+        Err(Error::LimitReached(StopKind::Cutoff))
+    );
     assert_eq!(ctrl.stop_reason(), Some(StopKind::Cutoff));
 }
 

@@ -179,6 +179,72 @@ impl CertValue {
         )
     }
 
+    /// Attempts a fast 384-bit [`Value`] computation, escalating to [`Rational`] strictly on
+    /// `None` input or [`Error::ExactOverflow`] under `feature = "bigint"`.
+    pub(crate) fn escalate<T>(
+        small_attempt: impl FnOnce() -> Result<Option<Result<T, Error>>, Error>,
+        #[cfg(feature = "bigint")] big_attempt: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if let Some(res) = small_attempt()? {
+            match res {
+                Ok(val) => return Ok(val),
+                Err(Error::ExactOverflow) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        #[cfg(feature = "bigint")]
+        {
+            big_attempt()
+        }
+        #[cfg(not(feature = "bigint"))]
+        {
+            Err(Error::ExactOverflow)
+        }
+    }
+
+    pub(super) fn narrow_slice(values: &[Self]) -> Option<Vec<Value>> {
+        values.iter().map(Self::to_value).collect()
+    }
+
+    pub(crate) fn narrow_vec<K: Key>(
+        values: &IndexVec<K, Self>,
+    ) -> Result<Option<IndexVec<K, Value>>, Error> {
+        let mut out = IndexVec::with_capacity(values.len());
+        for (_, val) in values.iter() {
+            let Some(small) = val.to_value() else {
+                return Ok(None);
+            };
+            let _ = out.push(small)?;
+        }
+        Ok(Some(out))
+    }
+
+    pub(crate) fn narrow_pairs<K: Copy>(pairs: &[(K, Self)]) -> Option<Vec<(K, Value)>> {
+        pairs
+            .iter()
+            .map(|&(k, ref v)| v.to_value().map(|s| (k, s)))
+            .collect()
+    }
+
+    #[cfg(feature = "bigint")]
+    pub(crate) fn lift_vec<K: Key>(
+        values: &IndexVec<K, Self>,
+    ) -> Result<IndexVec<K, Rational>, Error> {
+        let mut out = IndexVec::with_capacity(values.len());
+        for (_, val) in values.iter() {
+            let _ = out.push(val.to_rational())?;
+        }
+        Ok(out)
+    }
+
+    #[cfg(feature = "bigint")]
+    pub(crate) fn lift_pairs<K: Copy>(pairs: &[(K, Self)]) -> Vec<(K, Rational)> {
+        pairs
+            .iter()
+            .map(|&(k, ref v)| (k, v.to_rational()))
+            .collect()
+    }
+
     fn binary_op(
         &self,
         other: &Self,
@@ -266,63 +332,4 @@ impl From<Rational> for CertValue {
     fn from(value: Rational) -> Self {
         Self::from_rational(value)
     }
-}
-
-pub(super) fn narrow_slice(values: &[CertValue]) -> Option<Vec<Value>> {
-    values.iter().map(CertValue::to_value).collect()
-}
-
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported as pub(crate) from crate::cert for session tier"
-)]
-pub(crate) fn narrow_vec<K: Key>(
-    values: &IndexVec<K, CertValue>,
-) -> Result<Option<IndexVec<K, Value>>, Error> {
-    let mut out = IndexVec::with_capacity(values.len());
-    for (_, val) in values.iter() {
-        let Some(small) = val.to_value() else {
-            return Ok(None);
-        };
-        let _ = out.push(small)?;
-    }
-    Ok(Some(out))
-}
-
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported as pub(crate) from crate::cert for session tier"
-)]
-pub(crate) fn narrow_pairs<K: Copy>(pairs: &[(K, CertValue)]) -> Option<Vec<(K, Value)>> {
-    pairs
-        .iter()
-        .map(|&(k, ref v)| v.to_value().map(|s| (k, s)))
-        .collect()
-}
-
-#[cfg(feature = "bigint")]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported as pub(crate) from crate::cert for session tier"
-)]
-pub(crate) fn lift_vec_big<K: Key>(
-    values: &IndexVec<K, CertValue>,
-) -> Result<IndexVec<K, Rational>, Error> {
-    let mut out = IndexVec::with_capacity(values.len());
-    for (_, val) in values.iter() {
-        let _ = out.push(val.to_rational())?;
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "bigint")]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported as pub(crate) from crate::cert for session tier"
-)]
-pub(crate) fn lift_pairs_big<K: Copy>(pairs: &[(K, CertValue)]) -> Vec<(K, Rational)> {
-    pairs
-        .iter()
-        .map(|&(k, ref v)| (k, v.to_rational()))
-        .collect()
 }

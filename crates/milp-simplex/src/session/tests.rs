@@ -353,7 +353,7 @@ fn concurrent_race_is_bitwise_deterministic_and_installs_winner_warm_state() {
         let outcome = super::concurrent::solve_concurrent(&mut session, &exec, &mut ctrl)
             .expect("concurrent");
         let tallies = ctrl.into_tallies();
-        let has_factor = usize::from(session.state.basis.has_factor());
+        let has_factor = usize::from(session.warm.basis().has_factor());
         (
             outcome,
             tallies.work,
@@ -517,7 +517,7 @@ fn try_exact_dual_bound_solves_transpose_on_nonsymmetric_basis() {
     let policy = Policy::new().with_scaling(ScalingMode::Off);
     let mut session = Session::new(model.clone(), policy).expect("session");
     // Swap logicals out for structural columns x0, x1 to form B = [[1, 3], [0, 1]].
-    let part = session.state.basis.partition_mut();
+    let mut part = session.warm.basis().partition().clone();
     let _ = part
         .swap(
             crate::types::Position::new(0),
@@ -532,23 +532,30 @@ fn try_exact_dual_bound_solves_transpose_on_nonsymmetric_basis() {
             crate::basis::Status::Fixed,
         )
         .expect("swap x1");
+    session
+        .warm
+        .reset_from_partition(part, model.var_count(), model.row_count(), &policy)
+        .expect("install partition");
     // Deliberately leave floating-point dual vector NaN so exact B^T y = c_B fallback must run.
     *session
-        .state
-        .iterate
+        .warm
+        .iterate_mut()
         .dual
         .get_mut(crate::types::LpRow::new(0))
         .expect("d0") = f64::NAN;
 
     let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded().with_iter_limit(0));
-    assert_eq!(ctrl.record_iteration(), Err(Error::LimitReached));
+    assert_eq!(
+        ctrl.record_iteration(),
+        Err(Error::LimitReached(StopKind::IterLimit))
+    );
     assert_eq!(ctrl.stop_reason(), Some(StopKind::IterLimit));
 
     let bound = super::certify_basis::try_exact_dual_bound(
         WorkingView::from_model(&model),
-        session.core.scaling(),
-        &session.state,
+        session.problem.active_core().scaling(),
+        session.warm.engine(),
         &mut ctrl,
     )
     .expect("try_exact_dual_bound");
@@ -562,7 +569,7 @@ fn probe_dual_restores_factor_and_state_on_stopped_infeasible_and_error() {
     let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ctrl = run_control_unbounded(&mut clock);
     let _ = session.solve(&Execution::Inline, &mut ctrl).expect("root");
-    assert!(session.state.basis.has_factor());
+    assert!(session.warm.basis().has_factor());
     let snap = session.basis_snapshot();
     let p0 = session
         .tableau_view()
@@ -578,7 +585,7 @@ fn probe_dual_restores_factor_and_state_on_stopped_infeasible_and_error() {
     let mut stop_ctrl = RunControl::new(&mut stop_clock, RunLimits::unbounded().with_iter_limit(0));
     let stopped = session.probe_dual(&mut stop_ctrl).expect("stopped probe");
     assert!(matches!(stopped, LpOutcome::Stopped { .. }));
-    assert!(session.state.basis.has_factor());
+    assert!(session.warm.basis().has_factor());
     assert_eq!(session.basis_snapshot(), snap);
     assert!(
         session
@@ -600,7 +607,7 @@ fn probe_dual_restores_factor_and_state_on_stopped_infeasible_and_error() {
         .expect("y>=2");
     let inf = session.probe_dual(&mut ctrl).expect("inf probe");
     assert!(matches!(inf, LpOutcome::Infeasible(_)));
-    assert!(session.state.basis.has_factor());
+    assert!(session.warm.basis().has_factor());
     assert_eq!(session.basis_snapshot(), snap);
     assert!(
         session
@@ -629,12 +636,12 @@ fn restore_basis_rejects_dimension_mismatch_atomically() {
         .solve(&Execution::Inline, &mut ctrl)
         .expect("cut solve");
     let active_snap = session.basis_snapshot();
-    assert!(session.state.basis.has_factor());
+    assert!(session.warm.basis().has_factor());
 
     let err = session.restore_basis(&stale_snap);
     assert_eq!(err, Err(Error::DimensionMismatch));
     assert_eq!(session.basis_snapshot(), active_snap);
-    assert!(session.state.basis.has_factor());
+    assert!(session.warm.basis().has_factor());
 }
 
 #[cfg(feature = "bigint")]
@@ -713,7 +720,7 @@ fn solve_with_barrier_invalidates_stale_edge_weights() {
     // Run barrier + crossover directly on the same session carrying stale initialized weights.
     let mut c2 = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ct2 = run_control_unbounded(&mut c2);
-    let second = super::barrier_run::solve_with_barrier(&mut session, &mut ct2).expect("barrier");
+    let second = session.solve_with_barrier(&mut ct2).expect("barrier");
     let expected = CertValue::from_value(
         milp_exact::value::Value::new(
             milp_exact::wide::Wide::from_i64(-8),
@@ -962,45 +969,23 @@ fn recovery_ladders_include_dd_and_preserve_policy() {
     let scaling = crate::lp::Scaling::identity(model.var_count(), model.row_count()).expect("sc");
     let lp = crate::lp::ScaledLp::materialize(view, &scaling).expect("lp");
     let policy = Policy::new();
-    let mut state = crate::simplex::EngineState::logical(view, &policy).expect("state");
-    let col_u32 = u32::try_from(model.col_count()).expect("col");
-    let mut dw = crate::simplex::EdgeWeightEngine::new(
-        policy.pricing(),
-        model.row_count(),
-        col_u32,
-        policy.min_edge_weight(),
-    )
-    .expect("dw");
-    let mut pw = crate::simplex::EdgeWeightEngine::new(
-        policy.pricing(),
-        model.col_count(),
-        col_u32,
-        policy.min_edge_weight(),
-    )
-    .expect("pw");
+    let mut warm = super::warm::WarmEngine::logical(view, &policy).expect("warm");
     let mut ws = crate::simplex::SimplexWorkspace::new();
     let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ctrl = run_control_unbounded(&mut clock);
     let ctx = crate::simplex::SolveContext::new(&lp, view, &policy);
-    let mut warm = super::recovery::WarmState {
-        state: &mut state,
-        dual_weights: &mut dw,
-        primal_weights: &mut pw,
-    };
-    let out = super::recovery::recover_warm(
+    let frame = super::recovery::ProblemFrame {
         ctx,
-        &scaling,
-        super::recovery::RecoveryStart {
+        scaling: &scaling,
+    };
+    let out = super::recovery::RecoveryRunner::new(frame, &mut warm, &mut ws, &mut ctrl)
+        .run(super::recovery::RecoveryStart {
             engine: SimplexEngine::Dual,
             trigger: RecoveryTrigger::OptimalCertFailed,
-        },
-        &mut warm,
-        &mut ws,
-        &mut ctrl,
-    )
-    .expect("recover");
+        })
+        .expect("recover");
     assert!(matches!(out, LpOutcome::Optimal(_)));
-    assert_eq!(state.basis.precision(), crate::basis::FactorPrecision::F64);
+    assert_eq!(warm.basis().precision(), crate::basis::FactorPrecision::F64);
 }
 
 #[test]
@@ -1010,122 +995,84 @@ fn recovery_dd_retention_across_rungs_and_cold_reset() {
     let model = small_lp();
     let view = WorkingView::from_model(&model);
     let policy = Policy::new();
-    let col_u32 = u32::try_from(model.col_count()).expect("col");
 
-    // Helper building fresh WarmState + Scaling for either identity (limit 0) or equilibrated.
+    // Helper building fresh WarmEngine + Scaling for either identity (limit 0) or equilibrated.
     let make_warm = |scaling: &crate::lp::Scaling, prec: FactorPrecision| {
-        let mut state = crate::simplex::EngineState::logical(view, &policy).expect("state");
-        state.basis.set_precision(prec);
-        let dw = crate::simplex::EdgeWeightEngine::new(
-            policy.pricing(),
-            model.row_count(),
-            col_u32,
-            policy.min_edge_weight(),
-        )
-        .expect("dw");
-        let pw = crate::simplex::EdgeWeightEngine::new(
-            policy.pricing(),
-            model.col_count(),
-            col_u32,
-            policy.min_edge_weight(),
-        )
-        .expect("pw");
+        let mut warm = super::warm::WarmEngine::logical(view, &policy).expect("warm");
+        warm.set_precision(prec);
         let lp = crate::lp::ScaledLp::materialize(view, scaling).expect("lp");
-        (lp, state, dw, pw)
+        (lp, warm)
     };
 
     // 1. EscalateMarkowitz propagates updated markowitz_tol and preserves FactorPrecision::Dd.
     let id_scaling =
         crate::lp::Scaling::identity(model.var_count(), model.row_count()).expect("id");
-    let (id_lp, mut state, mut dw, mut pw) = make_warm(&id_scaling, FactorPrecision::Dd);
+    let (id_lp, mut warm) = make_warm(&id_scaling, FactorPrecision::Dd);
     let escalated_pol = policy.with_markowitz_tol(0.5).expect("mtol");
     let mut ws = crate::simplex::SimplexWorkspace::new();
     let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ctrl = run_control_unbounded(&mut clock);
     {
-        let mut warm = super::recovery::WarmState {
-            state: &mut state,
-            dual_weights: &mut dw,
-            primal_weights: &mut pw,
+        let frame = super::recovery::ProblemFrame {
+            ctx: crate::simplex::SolveContext::new(&id_lp, view, &escalated_pol),
+            scaling: &id_scaling,
         };
-        let ctx = crate::simplex::SolveContext::new(&id_lp, view, &escalated_pol);
-        let res = super::recovery::run_escalated_markowitz(
-            ctx,
-            &id_scaling,
-            SimplexEngine::Dual,
-            &mut warm,
-            &mut ws,
-            &mut ctrl,
-        )
-        .expect("markowitz");
+        let res = super::recovery::RecoveryRunner::new(frame, &mut warm, &mut ws, &mut ctrl)
+            .run_escalated_markowitz(SimplexEngine::Dual, &escalated_pol)
+            .expect("markowitz");
         assert!(matches!(
             res,
             super::certify::CertResolution::Done(LpOutcome::Optimal(_))
         ));
     }
-    assert_eq!(state.basis.precision(), FactorPrecision::Dd);
+    assert_eq!(warm.basis().precision(), FactorPrecision::Dd);
     assert!(
-        state
-            .basis
+        warm.basis()
             .factor_markowitz_tol()
             .expect("mtol")
             .total_cmp(&0.5)
             .is_ge()
     );
 
-    // 2. snapshot / restore_snapshot retains FactorPrecision::Dd.
-    let snap = state.basis.snapshot();
-    state.basis.restore_snapshot(&snap).expect("restore");
-    assert_eq!(state.basis.precision(), FactorPrecision::Dd);
+    // 2. snapshot / restore_basis retains precision via basis restore_snapshot.
+    let snap = warm.basis_snapshot();
+    warm.reset_factor_with_policy(&escalated_pol)
+        .expect("reset factor");
+    assert_eq!(warm.basis().precision(), FactorPrecision::Dd);
+    assert_eq!(warm.basis_snapshot(), snap);
 
     // 3. UnscaledWarmPolish preserves FactorPrecision::Dd for both identity and scaled runs.
     let tight_pol = escalated_pol.with_dual_tol(1e-12).expect("dtol");
     {
-        let mut warm = super::recovery::WarmState {
-            state: &mut state,
-            dual_weights: &mut dw,
-            primal_weights: &mut pw,
+        let frame = super::recovery::ProblemFrame {
+            ctx: crate::simplex::SolveContext::new(&id_lp, view, &tight_pol),
+            scaling: &id_scaling,
         };
-        let ctx = crate::simplex::SolveContext::new(&id_lp, view, &tight_pol);
-        let res = super::recovery::run_unscaled_polish(
-            ctx,
-            &id_scaling,
-            SimplexEngine::Dual,
-            &mut warm,
-            &mut ws,
-            &mut ctrl,
-        )
-        .expect("polish id");
+        let res = super::recovery::RecoveryRunner::new(frame, &mut warm, &mut ws, &mut ctrl)
+            .run_unscaled_polish(SimplexEngine::Dual, &tight_pol)
+            .expect("polish id");
         assert!(matches!(
             res,
             super::certify::CertResolution::Done(LpOutcome::Optimal(_))
         ));
     }
-    assert_eq!(state.basis.precision(), FactorPrecision::Dd);
+    assert_eq!(warm.basis().precision(), FactorPrecision::Dd);
 
     // 4. ColdAlternateSimplex intentionally restarts from a fresh F64 logical basis.
     {
-        let mut warm = super::recovery::WarmState {
-            state: &mut state,
-            dual_weights: &mut dw,
-            primal_weights: &mut pw,
+        let frame = super::recovery::ProblemFrame {
+            ctx: crate::simplex::SolveContext::new(&id_lp, view, &policy),
+            scaling: &id_scaling,
         };
-        let ctx = crate::simplex::SolveContext::new(&id_lp, view, &policy);
-        let res = super::recovery::run_cold_alternate(
-            ctx,
-            &id_scaling,
-            SimplexEngine::Primal,
-            &mut warm,
-            &mut ws,
-            &mut ctrl,
-        )
-        .expect("cold");
+        let res = super::recovery::RecoveryRunner::new(frame, &mut warm, &mut ws, &mut ctrl)
+            .run_cold_alternate(SimplexEngine::Primal)
+            .expect("cold");
         assert!(matches!(
             res,
             super::certify::CertResolution::Done(LpOutcome::Optimal(_))
         ));
     }
-    assert_eq!(state.basis.precision(), FactorPrecision::F64);
+    assert_eq!(warm.basis().precision(), FactorPrecision::F64);
 }
 
 #[test]
@@ -1153,51 +1100,31 @@ fn recovery_scaled_unscaled_polish_retains_dd() {
     let eq_scaling = crate::lp::Scaling::equilibrate(view, 16, 4).expect("eq");
     assert!(eq_scaling.limit() > 0);
     let lp = crate::lp::ScaledLp::materialize(view, &eq_scaling).expect("lp");
-    let mut state = crate::simplex::EngineState::logical(view, &policy).expect("state");
-    state.basis.set_precision(FactorPrecision::Dd);
+    let mut warm = super::warm::WarmEngine::logical(view, &policy).expect("warm");
+    warm.set_precision(FactorPrecision::Dd);
     let col_u32 = u32::try_from(model.col_count()).expect("col");
-    let mut dw = crate::simplex::EdgeWeightEngine::new(
-        policy.pricing(),
-        model.row_count(),
-        col_u32,
-        policy.min_edge_weight(),
-    )
-    .expect("dw");
-    let mut pw = crate::simplex::EdgeWeightEngine::new(
-        policy.pricing(),
-        model.col_count(),
-        col_u32,
-        policy.min_edge_weight(),
-    )
-    .expect("pw");
     let mut ws = crate::simplex::SimplexWorkspace::new();
     let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
     let mut ctrl = run_control_unbounded(&mut clock);
     {
-        let mut warm = super::recovery::WarmState {
-            state: &mut state,
-            dual_weights: &mut dw,
-            primal_weights: &mut pw,
+        let frame = super::recovery::ProblemFrame {
+            ctx: crate::simplex::SolveContext::new(&lp, view, &tight_pol),
+            scaling: &eq_scaling,
         };
-        let ctx = crate::simplex::SolveContext::new(&lp, view, &tight_pol);
-        let res = super::recovery::run_unscaled_polish(
-            ctx,
-            &eq_scaling,
-            SimplexEngine::Primal,
-            &mut warm,
-            &mut ws,
-            &mut ctrl,
-        )
-        .expect("polish scaled");
+        let res = super::recovery::RecoveryRunner::new(frame, &mut warm, &mut ws, &mut ctrl)
+            .run_unscaled_polish(SimplexEngine::Primal, &tight_pol)
+            .expect("polish scaled");
         assert!(matches!(
             res,
             super::certify::CertResolution::Done(LpOutcome::Optimal(_))
         ));
     }
-    assert_eq!(state.basis.precision(), FactorPrecision::Dd);
-    assert!(state.basis.has_factor());
-    assert!(dw.needs_init(model.row_count(), col_u32));
-    assert!(pw.needs_init(model.col_count(), col_u32));
+    assert_eq!(warm.basis().precision(), FactorPrecision::Dd);
+    assert!(warm.basis().has_factor());
+    assert!(
+        warm.clone_dual_weights()
+            .needs_init(model.row_count(), col_u32)
+    );
 }
 
 #[test]
@@ -1346,14 +1273,14 @@ fn free_variable_unbounded_lp_certifies_all_modes() {
         policy.pricing(),
         row_count,
         col_u32,
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("dw");
     let mut primal_w = crate::simplex::EdgeWeightEngine::new(
         policy.pricing(),
         col_count,
         col_u32,
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("pw");
     let mut ws = crate::simplex::SimplexWorkspace::new();
@@ -1408,17 +1335,25 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
             .tighten_col(x, BoundSide::Upper, Endpoint::Finite(3))
             .expect("x <= 3")
     );
-    session.ensure_materialized().expect("mat1");
-    session
-        .state
-        .basis
-        .set_nonbasic_status(structural_col(x), Status::AtUpper)
-        .expect("set x AtUpper");
+    let set_status = |sess: &mut Session, col: crate::types::Col, st: Status| {
+        sess.problem
+            .ensure_materialized(&mut sess.warm, &sess.policy)
+            .expect("mat");
+        let mut part = sess.warm.basis().partition().clone();
+        part.set_nonbasic_status(col, st).expect("set status");
+        sess.warm
+            .restore_basis(sess.problem.active_lp(), &part.snapshot(), &sess.policy)
+            .expect("install");
+    };
+    set_status(&mut session, structural_col(x), Status::AtUpper);
     let child_upper_snap = session.basis_snapshot();
     session.undo(m1);
-    session.ensure_materialized().expect("mat undo1");
+    session
+        .problem
+        .ensure_materialized(&mut session.warm, &session.policy)
+        .expect("mat undo1");
     assert_eq!(
-        session.state.basis.partition().status(structural_col(x)),
+        session.warm.basis().partition().status(structural_col(x)),
         Some(Status::AtLower)
     );
 
@@ -1434,17 +1369,15 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
             .tighten_col(y, BoundSide::Upper, Endpoint::Finite(2))
             .expect("y <= 2")
     );
-    session.ensure_materialized().expect("mat2");
-    session
-        .state
-        .basis
-        .set_nonbasic_status(structural_col(y), Status::Fixed)
-        .expect("set y Fixed");
+    set_status(&mut session, structural_col(y), Status::Fixed);
     let child_fixed_snap = session.basis_snapshot();
     session.undo(m2);
-    session.ensure_materialized().expect("mat undo2");
+    session
+        .problem
+        .ensure_materialized(&mut session.warm, &session.policy)
+        .expect("mat undo2");
     assert_eq!(
-        session.state.basis.partition().status(structural_col(y)),
+        session.warm.basis().partition().status(structural_col(y)),
         Some(Status::AtLower)
     );
 
@@ -1460,11 +1393,7 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
     )
     .expect("sf");
     let mf = sf.mark();
-    sf.ensure_materialized().expect("mat f0");
-    sf.state
-        .basis
-        .set_nonbasic_status(structural_col(fx), Status::Free)
-        .expect("set free");
+    set_status(&mut sf, structural_col(fx), Status::Free);
     assert!(
         sf.tighten_col(fx, BoundSide::Lower, Endpoint::Finite(1))
             .expect("fx >= 1")
@@ -1473,9 +1402,11 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
         sf.tighten_col(fx, BoundSide::Upper, Endpoint::Finite(4))
             .expect("fx <= 4")
     );
-    sf.ensure_materialized().expect("mat f1");
+    sf.problem
+        .ensure_materialized(&mut sf.warm, &sf.policy)
+        .expect("mat f1");
     assert_eq!(
-        sf.state.basis.partition().status(structural_col(fx)),
+        sf.warm.basis().partition().status(structural_col(fx)),
         Some(Status::AtLower)
     );
     // Warm-start both Dual and Primal after sanitization.
@@ -1492,7 +1423,9 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
             .is_certified_terminal()
     );
     sf.undo(mf);
-    sf.ensure_materialized().expect("mat f undo");
+    sf.problem
+        .ensure_materialized(&mut sf.warm, &sf.policy)
+        .expect("mat f undo");
 
     // (d) restore_basis(&child_snap) on parent bounds sanitizes both AtUpper and Fixed,
     // and both Dual/Primal warm starts succeed afterward.
@@ -1500,14 +1433,14 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
         .restore_basis(&child_upper_snap)
         .expect("restore upper snap");
     assert_eq!(
-        session.state.basis.partition().status(structural_col(x)),
+        session.warm.basis().partition().status(structural_col(x)),
         Some(Status::AtLower)
     );
     session
         .restore_basis(&child_fixed_snap)
         .expect("restore fixed snap");
     assert_eq!(
-        session.state.basis.partition().status(structural_col(y)),
+        session.warm.basis().partition().status(structural_col(y)),
         Some(Status::AtLower)
     );
     let mut cw = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
@@ -1529,14 +1462,17 @@ fn ensure_materialized_and_restore_basis_sanitize_nonbasic_statuses() {
     let _ = session
         .add_row(iv(None, Some(8)), &[(x, 1)])
         .expect("add cut");
-    session.ensure_materialized().expect("mat cut");
     session
-        .state
-        .basis
+        .problem
+        .ensure_materialized(&mut session.warm, &session.policy)
+        .expect("mat cut");
+    session
+        .warm
+        .basis()
         .partition()
         .validate()
         .expect("migrated partition valid");
-    let c_status = session.state.basis.partition().status(structural_col(x));
+    let c_status = session.warm.basis().partition().status(structural_col(x));
     assert!(matches!(
         c_status,
         Some(Status::Basic(_) | Status::AtLower | Status::AtUpper)
@@ -1744,13 +1680,16 @@ fn reduce_reports_ceiling_invariance_and_invariant_ordering() {
     });
     let (r_early, w_early) = run_reduce(80, ceiling_stop.clone());
     let (r_late, w_late) = run_reduce(120, ceiling_stop);
-    let (r_lim, w_lim) = run_reduce(105, Err(Error::LimitReached));
+    let (r_lim, w_lim) = run_reduce(105, Err(Error::LimitReached(StopKind::RaceCeiling)));
+    let (r_other_lim, w_other_lim) = run_reduce(80, Err(Error::LimitReached(StopKind::WorkStop)));
     assert!(matches!(r_early, Ok(LpOutcome::Optimal(_))));
     assert!(matches!(r_late, Ok(LpOutcome::Optimal(_))));
     assert!(matches!(r_lim, Ok(LpOutcome::Optimal(_))));
+    assert!(matches!(r_other_lim, Ok(LpOutcome::Optimal(_))));
     assert_eq!(w_early, Work::new(200));
     assert_eq!(w_late, Work::new(200));
     assert_eq!(w_lim, Work::new(200));
+    assert_eq!(w_other_lim, Work::new(180));
 
     let inv_err = |msg: &'static str| {
         Err(Error::Invariant(Box::new(

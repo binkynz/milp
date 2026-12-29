@@ -1,19 +1,23 @@
 //! Homogeneous self-dual (HSD) Mehrotra predictor-corrector interior-point driver loop.
 
+pub(super) mod space;
+pub(super) mod step;
+pub(super) mod step_dir;
+mod terminate;
+
 use milp_core::index::IndexVec;
 use milp_core::units::Peak;
 use milp_core::util::f64_max;
 
-use super::cholesky::{CholeskyWork, NumericFactor};
-use super::hsd_space::{HsdPoint, HsdResiduals};
-use super::hsd_step::StepState;
-use super::hsd_terminate::check_termination;
+use self::space::{HsdPoint, HsdResiduals};
+use self::step::StepState;
+use self::terminate::check_termination;
+use super::cholesky::{CholeskySolver, FactorCtx};
+use super::point::{BarrierOutcome, BarrierPoint};
 use super::standard::{StandardForm, StandardResult};
 use super::symbolic::SymbolicFactor;
 use crate::lp::ScaledLp;
-use crate::types::{
-    BarrierOutcome, BarrierPoint, Col, Error, LpCol, Policy, RunControl, Stage, StopKind,
-};
+use crate::types::{Col, Error, LpCol, Policy, RayHint, RunControl, Stage};
 
 const MAX_IPM_ITERS: usize = 150;
 
@@ -35,7 +39,7 @@ pub(super) fn solve_hsd(
     let std_lp = match StandardForm::from_scaled(lp, f64_max(policy.primal_tol(), 1e-9))? {
         StandardResult::PrimalInfeasible { ray_hint } => {
             return Ok(BarrierOutcome::PrimalInfeasible {
-                ray_hint: Some(ray_hint),
+                ray_hint: Some(RayHint::new(ray_hint)),
             });
         }
         StandardResult::Ready(s) => s,
@@ -48,16 +52,15 @@ pub(super) fn solve_hsd(
 
     let symbolic = match SymbolicFactor::build(&std_lp, control) {
         Ok(s) => s,
-        Err(Error::LimitReached) => {
-            return Ok(BarrierOutcome::Stopped(
-                control.stop_reason().unwrap_or(StopKind::WorkBudget),
-            ));
-        }
+        Err(Error::LimitReached(kind)) => return Ok(BarrierOutcome::Stopped(kind)),
         Err(err) => return Err(err),
     };
 
-    let mut numeric = NumericFactor::new(&symbolic);
-    let mut chol_work = CholeskyWork::new(&symbolic);
+    let mut solver = CholeskySolver::new(&symbolic);
+    let factor_ctx = FactorCtx {
+        std_lp: &std_lp,
+        symbolic: &symbolic,
+    };
     let mut pt = HsdPoint::initial(&std_lp)?;
     let mut res = HsdResiduals::new(&std_lp);
     let mut step = StepState::new(&std_lp);
@@ -79,40 +82,29 @@ pub(super) fn solve_hsd(
             Err(err) => return Err(err),
         }
 
-        let step_res = step.compute_and_apply(
-            &std_lp,
-            &symbolic,
-            &mut numeric,
-            &mut chol_work,
-            &mut pt,
-            &res,
-            control,
-        );
+        let step_res = step.compute_and_apply(factor_ctx, &mut solver, &mut pt, &res, control);
         match step_res {
             Ok(true) => {}
             Ok(false) | Err(Error::NumericalFailure { .. }) => {
                 return Ok(BarrierOutcome::Breakdown(Stage::Barrier));
             }
-            Err(Error::LimitReached) => {
-                return Ok(BarrierOutcome::Stopped(
-                    control.stop_reason().unwrap_or(StopKind::WorkBudget),
-                ));
-            }
+            Err(Error::LimitReached(kind)) => return Ok(BarrierOutcome::Stopped(kind)),
             Err(err) => return Err(err),
         }
 
-        if control.record_iteration().is_err() {
+        if let Err(err) = control.record_iteration() {
             // Allow converging right on the final iteration budget check.
             if res.evaluate(&std_lp, &pt).is_ok() {
                 match check_termination(lp, &std_lp, &pt, &res, policy, init_tau_kappa) {
                     Ok(Some(outcome)) => return Ok(outcome),
                     Ok(None) | Err(Error::NumericalFailure { .. }) => {}
-                    Err(err) => return Err(err),
+                    Err(e) => return Err(e),
                 }
             }
-            return Ok(BarrierOutcome::Stopped(
-                control.stop_reason().unwrap_or(StopKind::IterLimit),
-            ));
+            if let Error::LimitReached(kind) = err {
+                return Ok(BarrierOutcome::Stopped(kind));
+            }
+            return Err(err);
         }
     }
 
@@ -128,7 +120,10 @@ fn solve_empty_rows(lp: &ScaledLp, policy: &Policy) -> Result<BarrierOutcome, Er
     let mut c_peak = Peak::ZERO;
 
     for idx in 0..var_count {
-        let lp_col = LpCol::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+        let lp_col = LpCol::new(crate::types::checked_u32(
+            idx,
+            milp_core::index::TableKind::Columns,
+        )?);
         let col = Col::new(lp_col.get());
         let range = lp.col_bounds(col).ok_or(Error::DimensionMismatch)?;
         let cost = lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
@@ -137,7 +132,7 @@ fn solve_empty_rows(lp: &ScaledLp, policy: &Policy) -> Result<BarrierOutcome, Er
             (true, true) if cost.total_cmp(&0.0).is_lt() => range.upper(),
             (true, false) if cost.total_cmp(&(-tol)).is_lt() => {
                 return Ok(BarrierOutcome::DualInfeasible {
-                    ray_hint: Some(vec![(lp_col, 1.0)]),
+                    ray_hint: Some(RayHint::new(vec![(lp_col, 1.0)])),
                 });
             }
             (true, false) => {
@@ -147,7 +142,7 @@ fn solve_empty_rows(lp: &ScaledLp, policy: &Policy) -> Result<BarrierOutcome, Er
             (true, true) => range.lower(),
             (false, true) if cost.total_cmp(&tol).is_gt() => {
                 return Ok(BarrierOutcome::DualInfeasible {
-                    ray_hint: Some(vec![(lp_col, -1.0)]),
+                    ray_hint: Some(RayHint::new(vec![(lp_col, -1.0)])),
                 });
             }
             (false, true) => {
@@ -161,7 +156,7 @@ fn solve_empty_rows(lp: &ScaledLp, policy: &Policy) -> Result<BarrierOutcome, Er
                     -1.0
                 };
                 return Ok(BarrierOutcome::DualInfeasible {
-                    ray_hint: Some(vec![(lp_col, sign)]),
+                    ray_hint: Some(RayHint::new(vec![(lp_col, sign)])),
                 });
             }
             (false, false) => {

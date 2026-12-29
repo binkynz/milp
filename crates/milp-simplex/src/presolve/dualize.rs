@@ -16,14 +16,14 @@ use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::{BitSet, IndexVec};
 
 use super::{
-    Postsolve, PostsolveScalar, PresolveResult, PresolveStats, PrimalDualPair, RawFarkas, RawRay,
-    RawSolution,
+    Orientation, PresolveResult, PresolvedLp, PrimalDualPair, RawFarkas, RawRay, RawSolution,
 };
+use crate::cert::{CertScalar, CertValue};
 use crate::lp::Model;
 use crate::types::{Coeff, Error, LpCol, LpRow, RunControl, StopKind};
 
 /// Exact dual formulation paired with its implied original primal dimensions for uncrushing.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DualizedModel {
     model: Model,
 }
@@ -53,9 +53,7 @@ impl DualizedModel {
 
     /// Maps an exact `(primal, min-oriented dual)` solution of `self.model` back to the original
     /// primal model's `(primal, min-oriented dual)` vectors.
-    /// # Errors
-    /// Returns [`Error::DimensionMismatch`] or [`Error::ExactOverflow`].
-    pub fn uncrush_primal_dual<S: PostsolveScalar>(
+    pub(crate) fn uncrush_primal_dual<S: CertScalar>(
         &self,
         dual_primal: &IndexVec<LpCol, S>,
         dual_dual: &IndexVec<LpRow, S>,
@@ -71,9 +69,7 @@ impl DualizedModel {
 
     /// Maps a sparse unbounded recession ray of `self.model` (`Maximize` sense) to a sparse
     /// Farkas dual ray for the original primal model.
-    /// # Errors
-    /// Returns [`Error::DimensionMismatch`] or [`Error::InvalidCertificate`] on duplicates.
-    pub fn uncrush_farkas<S: PostsolveScalar>(
+    pub(crate) fn uncrush_farkas<S: CertScalar>(
         &self,
         dual_ray: &[(LpCol, S)],
     ) -> Result<Vec<(LpRow, S)>, Error> {
@@ -86,58 +82,14 @@ impl DualizedModel {
             self.orig_row_count(),
             &raw.primal,
             &raw.dual,
-            super::ExactVal::negate,
+            |z| z.checked_neg().ok_or(Error::ExactOverflow),
         )?;
         Ok(RawSolution { primal, dual })
     }
 
     pub(super) fn uncrush_raw_farkas(&self, raw: &RawRay) -> Result<RawFarkas, Error> {
-        let dual_ray =
-            uncrush_farkas_pairs(self.orig_row_count(), &raw.ray, super::ExactVal::is_zero)?;
+        let dual_ray = uncrush_farkas_pairs(self.orig_row_count(), &raw.ray, CertValue::is_zero)?;
         Ok(RawFarkas { dual_ray })
-    }
-}
-
-/// Reduced dual LP model bundled with its dual-space postsolve stack and original-primal
-/// dualization transform so callers cannot apply dual coordinates directly to the primal model.
-#[derive(Clone, Debug)]
-pub struct PresolvedDualLp {
-    /// Compacted reduced dual LP model oriented with [`ObjSense::Maximize`].
-    pub model: Model,
-    /// Reversible exact undo stack mapping solutions of `model` back to `dualized.model()`.
-    pub postsolve: Postsolve,
-    /// Exact dualization transform mapping `dualized.model()` back to the original primal model.
-    pub dualized: DualizedModel,
-    /// Aggregate reduction statistics with `orig_vars`/`orig_rows` in original primal coordinates.
-    pub stats: PresolveStats,
-}
-
-impl PresolvedDualLp {
-    /// Postsolves a reduced dual `(primal, min-oriented dual)` solution and uncrushes it back to
-    /// the original primal model's coordinates.
-    /// # Errors
-    /// Returns [`Error::DimensionMismatch`] or [`Error::ExactOverflow`].
-    pub fn uncrush_primal_dual<S: PostsolveScalar>(
-        &self,
-        red_primal: &IndexVec<LpCol, S>,
-        red_dual: &IndexVec<LpRow, S>,
-    ) -> Result<PrimalDualPair<S>, Error> {
-        let (dual_p, dual_d) = self.postsolve.postsolve_primal_dual(red_primal, red_dual)?;
-        self.dualized.uncrush_primal_dual(&dual_p, &dual_d)
-    }
-
-    /// Postsolves a reduced dual unboundedness proof and uncrushes the recession ray into a sparse
-    /// Farkas dual ray for the original primal model.
-    /// # Errors
-    /// Returns [`Error::DimensionMismatch`], [`Error::ExactOverflow`], or
-    /// [`Error::InvalidCertificate`] on duplicates.
-    pub fn uncrush_unbounded_to_farkas<S: PostsolveScalar>(
-        &self,
-        red_base: &IndexVec<LpCol, S>,
-        red_ray: &[(LpCol, S)],
-    ) -> Result<Vec<(LpRow, S)>, Error> {
-        let (_dual_base, dual_ray) = self.postsolve.postsolve_unbounded_ray(red_base, red_ray)?;
-        self.dualized.uncrush_farkas(&dual_ray)
     }
 }
 
@@ -173,7 +125,7 @@ fn uncrush_farkas_pairs<T: Clone>(
     dual_ray: &[(LpCol, T)],
     is_zero: impl Fn(&T) -> bool,
 ) -> Result<Vec<(LpRow, T)>, Error> {
-    let row_u32 = u32::try_from(orig_row_count).map_err(|_| Error::DimensionMismatch)?;
+    let row_u32 = crate::types::checked_u32(orig_row_count, milp_core::index::TableKind::Rows)?;
     let mut seen = BitSet::new(row_u32);
     let mut out = Vec::with_capacity(dual_ray.len());
     for (dual_col, val) in dual_ray {
@@ -182,7 +134,9 @@ fn uncrush_farkas_pairs<T: Clone>(
         }
         let orig_row = LpRow::new(dual_col.get());
         if !seen.insert(orig_row) {
-            return Err(Error::InvalidCertificate("duplicate row in Farkas ray"));
+            return Err(Error::InvalidCertificate(
+                crate::types::CertError::DuplicateRow,
+            ));
         }
         if !is_zero(val) {
             out.push((orig_row, val.clone()));
@@ -210,7 +164,9 @@ pub fn try_dualize_model(model: &Model) -> Result<Option<DualizedModel>, Error> 
     match build_dual_model_inner(model, None)? {
         DualBuild::Built(dualized) => Ok(Some(*dualized)),
         DualBuild::Unsupported => Ok(None),
-        DualBuild::Stopped(_) => Err(Error::InvalidModel("dualization stopped without control")),
+        DualBuild::Stopped(_) => Err(Error::InvalidModel(
+            crate::types::ModelError::DualizationStopped,
+        )),
     }
 }
 
@@ -227,7 +183,7 @@ fn build_dual_model_inner(
 ) -> Result<DualBuild, Error> {
     let orig_row_count = model.row_count();
     let mut builder = Model::builder().with_sense(ObjSense::Maximize);
-    builder.set_obj_offset(model.min_obj_offset().get())?;
+    builder.set_obj_offset_coeff(model.min_obj_offset());
 
     // Original rows become dual variables.
     let mut dual_cols = Vec::with_capacity(orig_row_count);
@@ -239,7 +195,7 @@ fn build_dual_model_inner(
         let Some((dual_bounds, dual_obj)) = dual_var_spec(iv)? else {
             return Ok(DualBuild::Unsupported);
         };
-        dual_cols.push(builder.add_var(coeff_iv_to_i64(dual_bounds)?, dual_obj.get())?);
+        dual_cols.push(builder.add_var_coeff(dual_bounds, dual_obj)?);
     }
 
     // Original columns become dual constraints with exact transposed entries.
@@ -266,10 +222,10 @@ fn build_dual_model_inner(
                 let dual_col = *dual_cols
                     .get(orig_row.index())
                     .ok_or(Error::DimensionMismatch)?;
-                entries.push((dual_col, coeff.get()));
+                entries.push((dual_col, coeff));
             }
         }
-        let _ = builder.add_row_with_entries(coeff_iv_to_i64(dual_row_bounds)?, &entries)?;
+        let _ = builder.add_row_entries_coeff(dual_row_bounds, &entries)?;
     }
 
     Ok(DualBuild::Built(Box::new(DualizedModel {
@@ -277,17 +233,9 @@ fn build_dual_model_inner(
     })))
 }
 
-fn coeff_iv_to_i64(iv: Interval<Coeff>) -> Result<Interval<i64>, Error> {
-    let map_ep = |ep: Endpoint<Coeff>| match ep {
-        Endpoint::Finite(c) => Endpoint::Finite(c.get()),
-        Endpoint::Unbounded => Endpoint::Unbounded,
-    };
-    Interval::new(map_ep(*iv.lower()), map_ep(*iv.upper()))
-        .map_err(|_| Error::InvalidBound("inverted dual bounds"))
-}
-
 fn half_bounded(lower: Endpoint<Coeff>, upper: Endpoint<Coeff>) -> Result<Interval<Coeff>, Error> {
-    Interval::new(lower, upper).map_err(|_| Error::InvalidBound("invalid half-bounded dual domain"))
+    Interval::new(lower, upper)
+        .map_err(|_| Error::InvalidBound(crate::types::BoundError::InvalidHalfBounded))
 }
 
 fn dual_var_spec(row_iv: Interval<Coeff>) -> Result<Option<(Interval<Coeff>, Coeff)>, Error> {
@@ -339,14 +287,13 @@ pub(super) fn presolve_dualized(
             let mut stats = lp.stats;
             stats.orig_vars = model.var_count();
             stats.orig_rows = model.row_count();
-            Ok(PresolveResult::ReducedDualized(Box::new(PresolvedDualLp {
+            Ok(PresolveResult::Reduced(Box::new(PresolvedLp {
                 model: lp.model,
-                postsolve: lp.postsolve,
-                dualized,
+                postsolve: lp.postsolve.with_dualized(dualized),
                 stats,
+                orientation: Orientation::Dualized,
             })))
         }
-        PresolveResult::ReducedDualized(dp) => Ok(PresolveResult::ReducedDualized(dp)),
         PresolveResult::Solved(raw) => {
             Ok(PresolveResult::Solved(dualized.uncrush_raw_solution(&raw)?))
         }

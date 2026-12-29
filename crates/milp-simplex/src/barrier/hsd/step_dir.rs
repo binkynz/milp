@@ -1,14 +1,13 @@
 //! Direction storage, step-length ratio tests, complementarity projection, and single-layer
-//! outer KKT iterative refinement helpers for [`super::hsd_step::StepState`].
+//! outer KKT iterative refinement helpers for [`super::step::StepState`].
 
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::units::Peak;
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-use super::cholesky::{CholeskyWork, NumericFactor};
-use super::hsd_space::{HsdPoint, apply_normal_op};
-use super::standard::{StandardForm, VarKind};
-use super::symbolic::SymbolicFactor;
+use super::space::{HsdPoint, apply_normal_op};
+use crate::barrier::cholesky::{CholeskySolver, FactorCtx};
+use crate::barrier::standard::{StandardForm, VarKind};
 use crate::types::{Error, RunControl, Stage};
 
 const MAX_REFINE_ITERS: usize = 3;
@@ -16,20 +15,20 @@ const REFINE_REL_TOL: f64 = 1e-12;
 
 /// Primal/dual Newton direction in full HSD variable space.
 #[derive(Clone, Debug)]
-pub(super) struct StepDirection {
-    pub(super) dx: Vec<f64>,
-    pub(super) dw: Vec<f64>,
-    pub(super) dy: Vec<f64>,
-    pub(super) dz: Vec<f64>,
-    pub(super) dv: Vec<f64>,
-    pub(super) dtau: f64,
-    pub(super) dkappa: f64,
+pub(in crate::barrier) struct StepDirection {
+    pub(in crate::barrier) dx: Vec<f64>,
+    pub(in crate::barrier) dw: Vec<f64>,
+    pub(in crate::barrier) dy: Vec<f64>,
+    pub(in crate::barrier) dz: Vec<f64>,
+    pub(in crate::barrier) dv: Vec<f64>,
+    pub(in crate::barrier) dtau: f64,
+    pub(in crate::barrier) dkappa: f64,
 }
 
 impl StepDirection {
     /// Allocates reusable direction buffers sized for `std_lp`.
     #[must_use]
-    pub(super) fn new(std_lp: &StandardForm) -> Self {
+    pub(in crate::barrier) fn new(std_lp: &StandardForm) -> Self {
         Self {
             dx: vec![0.0; std_lp.col_count()],
             dw: vec![0.0; std_lp.boxed_count()],
@@ -44,15 +43,21 @@ impl StepDirection {
 
 /// Reusable iterative-refinement scratch arrays.
 #[derive(Clone, Debug)]
-pub(super) struct RefineBuffers {
+pub(in crate::barrier) struct RefineBuffers {
     op: Vec<f64>,
     res: Vec<f64>,
     ds: Vec<f64>,
 }
 
+/// Borrowed right-hand side and solution buffers for [`RefineBuffers::solve_refined`].
+pub(in crate::barrier) struct RefineIo<'a> {
+    pub(in crate::barrier) rhs: &'a [f64],
+    pub(in crate::barrier) sol: &'a mut [f64],
+}
+
 impl RefineBuffers {
     #[must_use]
-    pub(super) fn new(dim: usize) -> Self {
+    pub(in crate::barrier) fn new(dim: usize) -> Self {
         Self {
             op: vec![0.0; dim],
             res: vec![0.0; dim],
@@ -61,27 +66,21 @@ impl RefineBuffers {
     }
 
     /// Single-layer outer KKT iterative refinement directly against unfactored `A, D, reg_d`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "disjoint borrows avoid packing scratch buffers into factor state"
-    )]
-    pub(super) fn solve_refined(
+    pub(in crate::barrier) fn solve_refined(
         &mut self,
-        std_lp: &StandardForm,
-        symbolic: &SymbolicFactor,
-        numeric: &NumericFactor,
-        chol_work: &mut CholeskyWork,
-        diag_d: &[f64],
-        reg_d: f64,
-        rhs: &[f64],
-        sol: &mut [f64],
+        ctx: FactorCtx<'_>,
+        solver: &mut CholeskySolver,
+        sys: (&[f64], f64),
+        io: RefineIo<'_>,
         control: &mut RunControl<'_>,
     ) -> Result<(), Error> {
-        numeric.solve(std_lp, symbolic, rhs, sol, chol_work)?;
+        let (diag_d, reg_d) = sys;
+        let RefineIo { rhs, sol } = io;
+        let std_lp = ctx.std_lp;
+        let symbolic = ctx.symbolic;
+        solver.solve(ctx, rhs, sol)?;
         let solve_ops = usize_to_u64(symbolic.l_nnz().saturating_mul(2).max(symbolic.dim));
-        if !control.charge_ops(CounterFamily::Factorisation, Ops::new(solve_ops)) {
-            return Err(Error::LimitReached);
-        }
+        control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(solve_ops))?;
 
         let mut rhs_peak = Peak::ZERO;
         for &r in rhs {
@@ -106,10 +105,8 @@ impl RefineBuffers {
                 break;
             }
             prev_res = norm;
-            numeric.solve(std_lp, symbolic, &self.res, &mut self.ds, chol_work)?;
-            if !control.charge_ops(CounterFamily::Factorisation, Ops::new(solve_ops)) {
-                return Err(Error::LimitReached);
-            }
+            solver.solve(ctx, &self.res, &mut self.ds)?;
+            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(solve_ops))?;
             if self.ds.iter().any(|v| !v.is_finite()) {
                 break;
             }
@@ -121,12 +118,12 @@ impl RefineBuffers {
     }
 }
 
-pub(super) fn build_scaling(
+pub(in crate::barrier) fn build_scaling(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     reg_p: f64,
     diag_d: &mut [f64],
-    c_hat_out: &mut [f64],
+    c_dual_hat_out: &mut [f64],
 ) -> Result<(), Error> {
     for (j, ((&kind, &cj), (&xj, &zj))) in std_lp
         .kinds
@@ -135,7 +132,7 @@ pub(super) fn build_scaling(
         .zip(pt.x.iter().zip(&pt.z))
         .enumerate()
     {
-        let (theta, c_hat) = match kind {
+        let (theta, c_dual_hat) = match kind {
             VarKind::Lower => {
                 if xj.total_cmp(&0.0).is_le() || zj.total_cmp(&0.0).is_le() {
                     return Err(Error::NumericalFailure {
@@ -168,12 +165,12 @@ pub(super) fn build_scaling(
             });
         }
         *diag_d.get_mut(j).ok_or(Error::DimensionMismatch)? = dj;
-        *c_hat_out.get_mut(j).ok_or(Error::DimensionMismatch)? = c_hat;
+        *c_dual_hat_out.get_mut(j).ok_or(Error::DimensionMismatch)? = c_dual_hat;
     }
     Ok(())
 }
 
-pub(super) fn compute_dx_component(
+pub(in crate::barrier) fn compute_dx_component(
     std_lp: &StandardForm,
     diag_d: &[f64],
     y_vec: &[f64],
@@ -194,7 +191,7 @@ pub(super) fn compute_dx_component(
 /// Computes the cancellation-free positive-definite homogenizing denominator
 /// `kappa/tau + reg_d * ||p||^2 + sum_{non-boxed} (A^T p - c_j) d_xp_j`
 /// plus `sum_{boxed} [(v/w) (u - d_xp_j)^2 + (z/x + reg_p) d_xp_j^2]`.
-pub(super) fn compute_homog_denom(
+pub(in crate::barrier) fn compute_homog_denom(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     p_vec: &[f64],
@@ -230,7 +227,7 @@ pub(super) fn compute_homog_denom(
     Ok(denom)
 }
 
-pub(super) fn max_step_lengths(
+pub(in crate::barrier) fn max_step_lengths(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     dir: &StepDirection,
@@ -274,7 +271,7 @@ pub(super) fn max_step_lengths(
     )
 }
 
-pub(super) fn projected_mu(
+pub(in crate::barrier) fn projected_mu(
     std_lp: &StandardForm,
     pt: &HsdPoint,
     dir: &StepDirection,
@@ -296,10 +293,14 @@ pub(super) fn projected_mu(
         sum += f64_max(wk + ap * dwk, 0.0) * f64_max(vk + ad * dvk, 0.0);
     }
     let count = HsdPoint::comp_count(std_lp);
-    Ok(sum / f64::from(u32::try_from(count).map_err(|_| Error::DimensionMismatch)?))
+    Ok(sum
+        / f64::from(crate::types::checked_u32(
+            count,
+            milp_core::index::TableKind::IndexTable,
+        )?))
 }
 
-pub(super) fn apply_step(
+pub(in crate::barrier) fn apply_step(
     std_lp: &StandardForm,
     pt: &mut HsdPoint,
     dir: &StepDirection,

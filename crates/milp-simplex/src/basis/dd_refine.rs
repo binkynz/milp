@@ -8,7 +8,7 @@ use milp_core::util::{f64_max, f64_min, u32_to_usize, usize_to_u64};
 
 use super::dd::Dd;
 use super::lu::Factorization;
-use super::lu_build::RawLines;
+use super::lu::build::RawLines;
 use super::solve::{SolveScratch, btran_core, ftran_sparse};
 use crate::types::{Error, LpRow, Position, RunControl, Stage};
 
@@ -326,9 +326,7 @@ where
     let len_u32 = dim_u32(dim)?;
     let ops = Ops::new(usize_to_u64(dd_basis.nnz().saturating_add(dim).max(1)));
     // Charge the initial double-double residual pass so early-exit Dd solves remain metered.
-    if !control.charge_ops(CounterFamily::Engine, ops) {
-        return Err(Error::LimitReached);
-    }
+    control.charge_ops_or_stop(CounterFamily::Engine, ops)?;
     bufs.vecs.cur.clear();
     bufs.vecs.cur.resize(dim, Dd::ZERO);
     bufs.vecs.res.clear();
@@ -357,9 +355,7 @@ where
     bufs.delta.ensure_len(len_u32);
     let mut improved = false;
     for _ in 0..MAX_REFINE_PASSES {
-        if !control.charge_ops(CounterFamily::Engine, ops) {
-            return Err(Error::LimitReached);
-        }
+        control.charge_ops_or_stop(CounterFamily::Engine, ops)?;
         bufs.res_rhs.clear();
         let mut finite_rhs = true;
         for (i, &v) in bufs.vecs.res.iter().enumerate() {

@@ -6,13 +6,15 @@ use milp_core::coord::WorkerId;
 use milp_core::domain::{Endpoint, Interval, ObjSense};
 use milp_core::index::IndexVec;
 
-use super::{
-    CrossoverCleanup, CrossoverOutcome, EdgeWeightEngine, EngineState, PhaseOutcome,
-    SimplexWorkspace, SolveContext, crossover_from_barrier, solve_dual, solve_primal,
-};
+use super::{CrossoverCleanup, CrossoverOutcome, crossover_from_barrier};
+use crate::barrier::BarrierPoint;
 use crate::basis::Status;
 use crate::lp::{Model, ScaledLp, Scaling, WorkingView};
-use crate::types::{BarrierPoint, Col, LpCol, LpRow, Policy, Position, RunControl, RunLimits};
+use crate::simplex::{
+    EdgeWeightEngine, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual,
+    solve_primal,
+};
+use crate::types::{Col, LpCol, LpRow, Policy, Position, RunControl, RunLimits};
 
 fn iv(lo: Option<i64>, hi: Option<i64>) -> Interval<i64> {
     let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
@@ -116,7 +118,7 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
                 policy.pricing(),
                 model.col_count(),
                 col_u32,
-                policy.min_edge_weight(),
+                policy.min_edge_weight_checked(),
             )
             .expect("weights");
             solve_primal(ctx, &mut state, &mut w, &mut ws, &mut ctrl).expect("primal")
@@ -126,7 +128,7 @@ fn run_crossover_cleanup(model: &Model, x_struct: &[f64], y_dual: &[f64]) -> (Ph
                 policy.pricing(),
                 model.row_count(),
                 col_u32,
-                policy.min_edge_weight(),
+                policy.min_edge_weight_checked(),
             )
             .expect("weights");
             solve_dual(ctx, &mut state, &mut w, &mut ws, &mut ctrl).expect("dual")
@@ -237,7 +239,7 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
     ws.ensure_dims(1, 2).expect("dims");
     let mut clock = DetClock::new(WorkerId::new(0), FamilyWeights::default());
     let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
-    super::crossover::refresh_state(
+    super::refresh_state(
         ctx,
         &mut state,
         &mut ws,
@@ -305,8 +307,7 @@ fn crossover_preserves_superbasic_primal_and_pivots_free_var_at_zero() {
         )
         .expect("duals");
     let stop =
-        super::crossover_push::primal_push(ctx_free, &mut free_state, &mut ws_free, &mut ctrl)
-            .expect("push");
+        super::push::primal_push(ctx_free, &mut free_state, &mut ws_free, &mut ctrl).expect("push");
     assert!(stop.is_none());
     assert!(
         free_state.basis.partition().is_basic(Col::new(xf.get())),

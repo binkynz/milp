@@ -1,32 +1,34 @@
-//! Reversible extended-column [`BoundOverlay`] and incremental integer [`CutRows`].
-
-use std::collections::BTreeMap;
+//! Reversible extended-column [`BoundOverlay`] and incremental integer [`CutRows`] with
+//! monotonic non-recycled [`CutId`]s.
 
 use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 
 use super::model::{Model, normalize_row_entries};
-use crate::types::{Coeff, Col, CutId, Error, LpCol};
+use crate::types::{BoundError, Coeff, Col, CutId, Error, LpCol};
 
 /// Opaque backtrack point returned by [`BoundOverlay::mark`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrailMark(usize);
 
-/// Reversible bound-tightening overlay keyed uniformly by extended [`Col`].
+/// Reversible bound-tightening overlay keyed uniformly by extended [`Col`] over dense storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundOverlay {
-    col_count: usize,
-    overrides: BTreeMap<Col, Interval<Coeff>>,
+    overrides: IndexVec<Col, Option<Interval<Coeff>>>,
+    override_count: usize,
     trail: Vec<(Col, Option<Interval<Coeff>>)>,
 }
 
 impl BoundOverlay {
-    /// Creates an empty overlay for `col_count` extended columns.
+    /// Creates an empty overlay for `col_count` extended columns (use [`Self::from_model`] for
+    /// fallible `u32::MAX` capacity validation).
     #[must_use]
-    pub const fn new(col_count: usize) -> Self {
+    pub fn new(col_count: usize) -> Self {
+        let mut overrides = IndexVec::with_capacity(col_count);
+        while overrides.len() < col_count && overrides.push(None).is_ok() {}
         Self {
-            col_count,
-            overrides: BTreeMap::new(),
+            overrides,
+            override_count: 0,
             trail: Vec::new(),
         }
     }
@@ -39,9 +41,11 @@ impl BoundOverlay {
             .var_count()
             .checked_add(model.row_count())
             .ok_or_else(|| CapacityError::u32_overflow(TableKind::Columns, usize::MAX))?;
-        let _ = u32::try_from(total)
-            .map_err(|_| CapacityError::u32_overflow(TableKind::Columns, total))?;
-        Ok(Self::new(total))
+        Ok(Self {
+            overrides: IndexVec::try_constant(total, None)?,
+            override_count: 0,
+            trail: Vec::new(),
+        })
     }
 
     /// Captures the current trail position for rollback via [`BoundOverlay::undo`].
@@ -57,13 +61,13 @@ impl BoundOverlay {
             let Some((col, prev)) = self.trail.pop() else {
                 break;
             };
-            match prev {
-                Some(iv) => {
-                    let _ = self.overrides.insert(col, iv);
+            if let Some(slot) = self.overrides.get_mut(col) {
+                match (slot.is_some(), prev.is_some()) {
+                    (true, false) => self.override_count = self.override_count.saturating_sub(1),
+                    (false, true) => self.override_count = self.override_count.saturating_add(1),
+                    (true, true) | (false, false) => {}
                 }
-                None => {
-                    let _ = self.overrides.remove(&col);
-                }
+                *slot = prev;
             }
         }
     }
@@ -71,26 +75,29 @@ impl BoundOverlay {
     /// Overridden interval for `col`, if any.
     #[must_use]
     pub fn get(&self, col: Col) -> Option<Interval<Coeff>> {
-        self.overrides.get(&col).copied()
+        self.overrides.get(col).copied().flatten()
     }
     /// Overridden interval for `col`, or `base` if untouched.
     #[must_use]
     pub fn effective(&self, col: Col, base: Interval<Coeff>) -> Interval<Coeff> {
-        self.overrides.get(&col).copied().unwrap_or(base)
+        self.get(col).unwrap_or(base)
     }
     /// Number of columns currently carrying an override.
     #[must_use]
-    pub fn override_count(&self) -> usize {
-        self.overrides.len()
+    pub const fn override_count(&self) -> usize {
+        self.override_count
     }
     /// Returns `true` when no column bounds are overridden.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.overrides.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.override_count == 0
     }
     /// Clears all overrides and trail entries.
     pub fn clear(&mut self) {
-        self.overrides.clear();
+        for slot in self.overrides.as_mut_slice() {
+            *slot = None;
+        }
+        self.override_count = 0;
         self.trail.clear();
     }
 
@@ -100,17 +107,21 @@ impl BoundOverlay {
         base: Interval<Coeff>,
         combine: impl FnOnce(Interval<Coeff>) -> Result<Interval<Coeff>, Error>,
     ) -> Result<bool, Error> {
-        if col.index() >= self.col_count {
-            return Err(Error::DimensionMismatch);
-        }
-        let prev = self.overrides.get(&col).copied();
+        let slot = self
+            .overrides
+            .get_mut(col)
+            .ok_or(Error::DimensionMismatch)?;
+        let prev = *slot;
         let current = prev.unwrap_or(base);
         let next = combine(current)?;
         if next == current {
             return Ok(false);
         }
         self.trail.push((col, prev));
-        let _ = self.overrides.insert(col, next);
+        if prev.is_none() {
+            self.override_count = self.override_count.saturating_add(1);
+        }
+        *slot = Some(next);
         Ok(true)
     }
 
@@ -127,7 +138,7 @@ impl BoundOverlay {
         let bound = Coeff::from_endpoint(bound)?;
         self.apply(col, base, |cur| {
             cur.tighten(side, bound)
-                .map_err(|_| Error::InvalidBound("bound tightening produced empty interval"))
+                .map_err(|_| Error::InvalidBound(BoundError::EmptyIntersection))
         })
     }
 
@@ -141,9 +152,20 @@ impl BoundOverlay {
         base: Interval<Coeff>,
     ) -> Result<bool, Error> {
         let interval = Coeff::from_interval(interval)?;
+        self.tighten_coeff_interval(col, interval, base)
+    }
+
+    /// Intersects `col`'s current interval with a pre-validated [`Coeff`] interval without
+    /// round-tripping through `i64`.
+    pub(crate) fn tighten_coeff_interval(
+        &mut self,
+        col: Col,
+        interval: Interval<Coeff>,
+        base: Interval<Coeff>,
+    ) -> Result<bool, Error> {
         self.apply(col, base, |cur| {
             cur.intersect(&interval)
-                .map_err(|_| Error::InvalidBound("bound intersection produced empty interval"))
+                .map_err(|_| Error::InvalidBound(BoundError::EmptyIntersection))
         })
     }
 }
@@ -159,7 +181,7 @@ pub struct CutRow {
 }
 
 impl CutRow {
-    /// Identifier of this cut row.
+    /// Identifier of this cut row (monotonic and never recycled across compactions).
     #[must_use]
     pub const fn id(&self) -> CutId {
         self.id
@@ -186,26 +208,28 @@ impl CutRow {
     }
 }
 
-/// Incremental container of appended integer cut rows supporting deactivation and compaction.
+/// Incremental container of appended integer cut rows with monotonic non-recycled [`CutId`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CutRows {
     var_count: usize,
-    rows: IndexVec<CutId, CutRow>,
+    next_id: u32,
+    rows: Vec<CutRow>,
     active_count: usize,
 }
 
 impl CutRows {
     /// Creates an empty cut-row table validating columns against `0..var_count`.
     #[must_use]
-    pub fn new(var_count: usize) -> Self {
+    pub const fn new(var_count: usize) -> Self {
         Self {
             var_count,
-            rows: IndexVec::new(),
+            next_id: 0,
+            rows: Vec::new(),
             active_count: 0,
         }
     }
 
-    /// Appends a validated integer cut row, dropping exact zeros and sorting by column.
+    /// Appends a validated integer cut row with a strictly increasing [`CutId`].
     /// # Errors
     /// Returns [`Error::InvalidBound`], [`Error::InvalidModel`], [`Error::DimensionMismatch`], or
     /// [`Error::Capacity`].
@@ -215,17 +239,21 @@ impl CutRows {
         entries: &[(LpCol, i64)],
     ) -> Result<CutId, Error> {
         let bounds = Coeff::from_interval(bounds)?;
-        let norm = normalize_row_entries(self.var_count, entries, "duplicate column in cut row")?;
+        let norm = normalize_row_entries(self.var_count, entries)?;
         let (cols, coeffs) = norm.into_iter().unzip();
-        let next_raw = u32::try_from(self.rows.len())
-            .map_err(|_| CapacityError::u32_overflow(TableKind::Rows, self.rows.len()))?;
-        let id = self.rows.push(CutRow {
-            id: CutId::new(next_raw),
+        let raw = self.next_id;
+        let next = raw
+            .checked_add(1)
+            .ok_or_else(|| CapacityError::u32_overflow(TableKind::Rows, usize::MAX))?;
+        let id = CutId::new(raw);
+        self.next_id = next;
+        self.rows.push(CutRow {
+            id,
             bounds,
             cols,
             coeffs,
             active: true,
-        })?;
+        });
         self.active_count = self.active_count.saturating_add(1);
         Ok(id)
     }
@@ -234,7 +262,11 @@ impl CutRows {
     /// # Errors
     /// Returns [`Error::DimensionMismatch`] if `id` does not exist.
     pub fn deactivate_row(&mut self, id: CutId) -> Result<bool, Error> {
-        let row = self.rows.get_mut(id).ok_or(Error::DimensionMismatch)?;
+        let idx = self
+            .rows
+            .binary_search_by_key(&id, |r| r.id)
+            .map_err(|_| Error::DimensionMismatch)?;
+        let row = self.rows.get_mut(idx).ok_or(Error::DimensionMismatch)?;
         if !row.active {
             return Ok(false);
         }
@@ -246,13 +278,12 @@ impl CutRows {
     /// Looks up a cut row by `id` (active or inactive).
     #[must_use]
     pub fn row(&self, id: CutId) -> Option<&CutRow> {
-        self.rows.get(id)
+        let idx = self.rows.binary_search_by_key(&id, |r| r.id).ok()?;
+        self.rows.get(idx)
     }
     /// Iterates over all currently active cut rows in insertion order.
     pub fn active_rows(&self) -> impl Iterator<Item = &CutRow> + '_ {
-        self.rows
-            .iter()
-            .filter_map(|(_, row)| row.active.then_some(row))
+        self.rows.iter().filter(|row| row.active)
     }
     /// Number of active cut rows.
     #[must_use]
@@ -265,26 +296,10 @@ impl CutRows {
         self.rows.len()
     }
 
-    /// Removes inactive rows, assigns dense [`CutId`]s to survivors, and returns `(old_id, new_id)`.
+    /// Removes inactive rows without recycling [`CutId`]s and returns surviving `(id, id)` pairs.
     pub fn compact(&mut self) -> Vec<(CutId, CutId)> {
-        let mut kept: IndexVec<CutId, CutRow> = IndexVec::with_capacity(self.active_count);
-        let mut remap = Vec::with_capacity(self.active_count);
-        for (old_id, row) in self.rows.iter() {
-            if !row.active {
-                continue;
-            }
-            let Ok(new_raw) = u32::try_from(kept.len()) else {
-                break;
-            };
-            let new_id = CutId::new(new_raw);
-            let mut cloned = row.clone();
-            cloned.id = new_id;
-            if kept.push(cloned).is_ok() {
-                remap.push((old_id, new_id));
-            }
-        }
-        self.active_count = kept.len();
-        self.rows = kept;
-        remap
+        self.rows.retain(|row| row.active);
+        self.active_count = self.rows.len();
+        self.rows.iter().map(|row| (row.id, row.id)).collect()
     }
 }

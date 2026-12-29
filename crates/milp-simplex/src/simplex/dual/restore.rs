@@ -3,22 +3,22 @@
 
 use milp_core::util::f64_max;
 
-use super::dual_bounds::{
+use super::bounds::{
     BoxBounds, DualPhase, LeavingRow, inspect_leaving_row, is_real_dual_feasible, place_nonbasics,
 };
-use super::overlay::PerturbOverlay;
-use super::pricing::{effective_dual_tol, price_row_transpose};
-use super::schedule::{LoopSchedule, ShiftState};
-use super::weights::EdgeWeightEngine;
-use super::{EngineState, SimplexWorkspace, SolveContext};
 use crate::basis::{Basis, RepairMode, Status};
+use crate::simplex::overlay::PerturbOverlay;
+use crate::simplex::pricing::{effective_dual_tol, price_row_transpose};
+use crate::simplex::schedule::{LoopSchedule, ShiftState};
+use crate::simplex::weights::EdgeWeightEngine;
+use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Col, Error, Position, RunControl};
 
 const ACTIVITY_ROUNDOFF: f64 = 1e-11;
 const PERTURB_GEOM_STEP: f64 = 10.0;
 
 /// Checks whether scaled row activities `A x - s` remain within tolerance of zero.
-pub(super) fn is_primal_consistent(ctx: SolveContext<'_>, state: &EngineState) -> bool {
+pub(in crate::simplex) fn is_primal_consistent(ctx: SolveContext<'_>, state: &EngineState) -> bool {
     let largest = state.iterate.primal.norm_inf();
     let limit = f64_max(1e-7, 100.0 * ctx.policy.zero_tol()) + ACTIVITY_ROUNDOFF * largest;
     let residual = state.iterate.max_primal_residual(ctx.lp);
@@ -26,7 +26,7 @@ pub(super) fn is_primal_consistent(ctx: SolveContext<'_>, state: &EngineState) -
 }
 
 /// Checks whether `ws.rho^T B = e_{leaving.position}^T` within relative tolerance `1e-7`.
-pub(super) fn is_pivot_row_consistent(
+pub(in crate::simplex) fn is_pivot_row_consistent(
     ctx: SolveContext<'_>,
     state: &EngineState,
     leaving: LeavingRow,
@@ -34,7 +34,10 @@ pub(super) fn is_pivot_row_consistent(
 ) -> Result<bool, Error> {
     let basic_count = state.basis.partition().row_count();
     for pos_idx in 0..basic_count {
-        let pos = Position::new(u32::try_from(pos_idx).map_err(|_| Error::DimensionMismatch)?);
+        let pos = Position::new(crate::types::checked_u32(
+            pos_idx,
+            milp_core::index::TableKind::IndexTable,
+        )?);
         let col = state
             .basis
             .partition()
@@ -58,7 +61,7 @@ pub(super) fn is_pivot_row_consistent(
 }
 
 /// Rebuilds the infeasible-row queue by scanning every basis slot.
-pub(super) fn enqueue_all_infeasible(
+pub(in crate::simplex) fn enqueue_all_infeasible(
     ctx: SolveContext<'_>,
     state: &EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -66,7 +69,10 @@ pub(super) fn enqueue_all_infeasible(
 ) -> Result<(), Error> {
     ws.row_queue.clear();
     for idx in 0..state.basis.partition().row_count() {
-        let pos = Position::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+        let pos = Position::new(crate::types::checked_u32(
+            idx,
+            milp_core::index::TableKind::IndexTable,
+        )?);
         if inspect_leaving_row(ctx.lp, state, aux_bounds, pos, ctx.policy.primal_tol())?.is_some() {
             let _ = ws.row_queue.push(pos);
         }
@@ -75,7 +81,7 @@ pub(super) fn enqueue_all_infeasible(
 }
 
 /// Recomputes basic primal values and refreshes the entire infeasible-row queue.
-pub(super) fn recompute_primals(
+pub(in crate::simplex) fn recompute_primals(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     aux_bounds: Option<BoxBounds>,
@@ -91,7 +97,7 @@ pub(super) fn recompute_primals(
 }
 
 /// Refactorizes the basis, repairing singular slots and preserving untouched dual weights.
-pub(super) fn rebuild_dual_factor(
+pub(in crate::simplex) fn rebuild_dual_factor(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     weights: &mut EdgeWeightEngine<Position>,
@@ -115,7 +121,7 @@ pub(super) fn rebuild_dual_factor(
 
 /// Clears cost shifts, recomputes exact duals, selects working vs box bounds, places nonbasics,
 /// and recomputes basic primals.
-pub(super) fn settle_dual(
+pub(in crate::simplex) fn settle_dual(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &mut PerturbOverlay,
@@ -128,24 +134,18 @@ pub(super) fn settle_dual(
     state
         .iterate
         .recompute_duals(ctx.lp, &state.basis, ws, ctx.policy, control)?;
-    let phase = if is_real_dual_feasible(ctx.lp, state, ctx.col_view, ctx.policy.dual_tol())? {
+    let phase = if is_real_dual_feasible(ctx.lp, state, ctx.policy.dual_tol())? {
         DualPhase::phase_two(ctx.lp)
     } else {
         DualPhase::PhaseOne(BoxBounds::RECESSION)
     };
-    let _ = place_nonbasics(
-        ctx.lp,
-        state,
-        phase.aux_bounds(),
-        ctx.col_view,
-        ctx.policy.dual_tol(),
-    )?;
+    let _ = place_nonbasics(ctx.lp, state, phase.aux_bounds(), ctx.policy.dual_tol())?;
     recompute_primals(ctx, state, phase.aux_bounds(), schedule, ws, control)?;
     Ok(phase)
 }
 
 /// Applies deterministic `dual_tol`-scaled geometric cost shifts to nonbasic columns.
-pub(super) fn apply_dual_perturbation(
+pub(in crate::simplex) fn apply_dual_perturbation(
     ctx: SolveContext<'_>,
     state: &EngineState,
     overlay: &mut PerturbOverlay,
@@ -156,7 +156,7 @@ pub(super) fn apply_dual_perturbation(
     let cap = PerturbOverlay::max_cost_shift_cap(cost_norm);
     let col_count = state.basis.partition().col_count();
     for (col, &status) in state.basis.partition().col_status().iter() {
-        if status.is_basic() || !ctx.col_view.admits(col) {
+        if status.is_basic() {
             continue;
         }
         let cost = ctx.lp.min_cost(col).ok_or(Error::DimensionMismatch)?;
@@ -182,7 +182,7 @@ pub(super) fn apply_dual_perturbation(
 /// Reapplies active cost shifts onto freshly recomputed duals and reduced costs by solving
 /// `B^T delta_y = shift_B`, updating `y += delta_y`, and setting
 /// `rc_N += shift_N - delta_y^T [A_N, -I_N]` so `rc_B` remains exactly `0.0`.
-pub(super) fn reapply_cost_shifts(
+pub(in crate::simplex) fn reapply_cost_shifts(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &PerturbOverlay,
@@ -203,7 +203,7 @@ pub(super) fn reapply_cost_shifts(
         state
             .basis
             .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
-        price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, ctx.col_view, control)?;
+        price_row_transpose(ctx.lp, &ws.rho, &mut ws.work_row, control)?;
         for &row in ws.rho.touched() {
             let delta = ws.rho.get(row).ok_or(Error::DimensionMismatch)?;
             *state
@@ -216,7 +216,7 @@ pub(super) fn reapply_cost_shifts(
             let Some(status) = state.basis.partition().status(col) else {
                 continue;
             };
-            if status.is_basic() || !ctx.col_view.admits(col) {
+            if status.is_basic() {
                 continue;
             }
             let priced = ws.work_row.get(col).ok_or(Error::DimensionMismatch)?;
@@ -231,7 +231,7 @@ pub(super) fn reapply_cost_shifts(
         let Some(status) = state.basis.partition().status(col) else {
             continue;
         };
-        if status.is_basic() || !ctx.col_view.admits(col) {
+        if status.is_basic() {
             continue;
         }
         *state
@@ -245,7 +245,7 @@ pub(super) fn reapply_cost_shifts(
 
 /// Absorbs small residual dual violations into the lazy shift overlay when within `cap`,
 /// returning `false` if any violation exceeds its cap.
-pub(super) fn shift_dual_violations(
+pub(in crate::simplex) fn shift_dual_violations(
     ctx: SolveContext<'_>,
     state: &mut EngineState,
     overlay: &mut PerturbOverlay,
@@ -256,13 +256,16 @@ pub(super) fn shift_dual_violations(
     let base_cap = PerturbOverlay::max_cost_shift_cap(cost_norm);
     let col_count = state.basis.partition().col_count();
     for idx in 0..col_count {
-        let col = Col::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+        let col = Col::new(crate::types::checked_u32(
+            idx,
+            milp_core::index::TableKind::IndexTable,
+        )?);
         let status = state
             .basis
             .partition()
             .status(col)
             .ok_or(Error::DimensionMismatch)?;
-        if status.is_basic() || !ctx.col_view.admits(col) {
+        if status.is_basic() {
             continue;
         }
         let rc = state

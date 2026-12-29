@@ -7,30 +7,41 @@ use milp_core::domain::{Interval, ObjSense};
 use milp_core::index::{CapacityError, IndexVec, TableKind};
 use milp_core::sparse::Lines;
 
-use crate::types::{Coeff, Error, LpCol, LpRow};
+use crate::types::{Coeff, Error, LpCol, LpRow, ModelError};
 
 /// Validates, sorts by column, rejects duplicates (including zero-coeff duplicates), and drops zeros.
-pub(super) fn normalize_row_entries(
+pub(super) fn normalize_coeff_row_entries(
     var_count: usize,
-    entries: &[(LpCol, i64)],
-    dup_msg: &'static str,
+    entries: &[(LpCol, Coeff)],
 ) -> Result<Vec<(LpCol, Coeff)>, Error> {
     let mut sorted = Vec::with_capacity(entries.len());
     for &(col, coeff) in entries {
         if col.index() >= var_count {
             return Err(Error::DimensionMismatch);
         }
-        sorted.push((col, Coeff::new(coeff)?));
+        sorted.push((col, coeff));
     }
     sorted.sort_unstable_by_key(|&(col, _)| col);
     if sorted
         .windows(2)
         .any(|p| p.first().map(|e| e.0) == p.get(1).map(|e| e.0))
     {
-        return Err(Error::InvalidModel(dup_msg));
+        return Err(Error::InvalidModel(ModelError::DuplicateRowEntry));
     }
     sorted.retain(|&(_, coeff)| !coeff.is_zero());
     Ok(sorted)
+}
+
+/// Validates, sorts by column, rejects duplicates (including zero-coeff duplicates), and drops zeros.
+pub(super) fn normalize_row_entries(
+    var_count: usize,
+    entries: &[(LpCol, i64)],
+) -> Result<Vec<(LpCol, Coeff)>, Error> {
+    let mut converted = Vec::with_capacity(entries.len());
+    for &(col, coeff) in entries {
+        converted.push((col, Coeff::new(coeff)?));
+    }
+    normalize_coeff_row_entries(var_count, &converted)
 }
 
 /// Strictly immutable exact [`Coeff`] LP model backed by synchronized CSC and CSR [`Lines`].
@@ -70,20 +81,18 @@ impl Model {
             .get(obj.index())
             .ok_or(Error::DimensionMismatch)?;
         if !objective.offset.is_integer() {
-            return Err(Error::InvalidModel("objective offset must be an integer"));
+            return Err(Error::InvalidModel(ModelError::NonIntegerObjOffset));
         }
         let offset = Wide::from_bigint(&objective.offset.numerator())
             .and_then(Wide::to_i64)
-            .ok_or(Error::InvalidModel(
-                "objective offset out of model i64 range",
-            ))?;
+            .ok_or(Error::InvalidModel(ModelError::ObjOffsetOutOfRange))?;
         let mut builder = ModelBuilder::new().with_sense(objective.sense);
         builder.set_obj_offset(offset)?;
         let mut costs = BTreeMap::new();
         for &(col, coeff) in &objective.terms {
             let _ = Coeff::new(coeff)?;
             if costs.insert(col, coeff).is_some() {
-                return Err(Error::InvalidModel("duplicate objective entry"));
+                return Err(Error::InvalidModel(ModelError::DuplicateObjEntry));
             }
         }
         let mut col_map = BTreeMap::new();
@@ -96,8 +105,8 @@ impl Model {
         }
         for (_, row) in problem.rows().iter() {
             let (lo, hi) = row.kind.sides();
-            let bounds =
-                Interval::new(lo, hi).map_err(|_| Error::InvalidBound("inverted row bounds"))?;
+            let bounds = Interval::new(lo, hi)
+                .map_err(|_| Error::InvalidBound(crate::types::BoundError::Inverted))?;
             let entries: Vec<_> = row
                 .terms
                 .iter()
@@ -243,8 +252,12 @@ impl ModelBuilder {
     /// # Errors
     /// Returns [`Error::InvalidModel`] when `offset` is rejected by [`Coeff::new`].
     pub fn set_obj_offset(&mut self, offset: i64) -> Result<(), Error> {
-        self.obj_offset = Coeff::new(offset)?;
+        self.set_obj_offset_coeff(Coeff::new(offset)?);
         Ok(())
+    }
+    /// Sets the validated constant objective offset directly without `i64` round-trip.
+    pub(crate) const fn set_obj_offset_coeff(&mut self, offset: Coeff) {
+        self.obj_offset = offset;
     }
     /// Number of variables added so far.
     #[must_use]
@@ -261,8 +274,15 @@ impl ModelBuilder {
     /// # Errors
     /// Returns [`Error::InvalidBound`], [`Error::InvalidModel`], or [`Error::Capacity`].
     pub fn add_var(&mut self, bounds: Interval<i64>, obj: i64) -> Result<LpCol, Error> {
-        let bounds = Coeff::from_interval(bounds)?;
-        let obj = Coeff::new(obj)?;
+        self.add_var_coeff(Coeff::from_interval(bounds)?, Coeff::new(obj)?)
+    }
+
+    /// Adds a structural variable using pre-validated [`Coeff`] bounds and objective.
+    pub(crate) fn add_var_coeff(
+        &mut self,
+        bounds: Interval<Coeff>,
+        obj: Coeff,
+    ) -> Result<LpCol, Error> {
         let col = self.var_bounds.push(bounds)?;
         if col != self.obj.push(obj)? {
             return Err(Error::DimensionMismatch);
@@ -274,7 +294,12 @@ impl ModelBuilder {
     /// # Errors
     /// Returns [`Error::InvalidBound`] or [`Error::Capacity`].
     pub fn add_row(&mut self, bounds: Interval<i64>) -> Result<LpRow, Error> {
-        Ok(self.row_bounds.push(Coeff::from_interval(bounds)?)?)
+        self.add_row_coeff(Coeff::from_interval(bounds)?)
+    }
+
+    /// Adds a constraint row using pre-validated [`Coeff`] bounds.
+    pub(crate) fn add_row_coeff(&mut self, bounds: Interval<Coeff>) -> Result<LpRow, Error> {
+        Ok(self.row_bounds.push(bounds)?)
     }
 
     /// Appends a sparse matrix entry `(row, col, coeff)`, ignoring exact zeros.
@@ -302,8 +327,21 @@ impl ModelBuilder {
         entries: &[(LpCol, i64)],
     ) -> Result<LpRow, Error> {
         let bounds = Coeff::from_interval(bounds)?;
-        let norm =
-            normalize_row_entries(self.var_bounds.len(), entries, "duplicate column in row")?;
+        let norm = normalize_row_entries(self.var_bounds.len(), entries)?;
+        let row = self.row_bounds.push(bounds)?;
+        for (col, coeff) in norm {
+            self.entries.push((row, col, coeff));
+        }
+        Ok(row)
+    }
+
+    /// Atomically adds a constraint row using pre-validated [`Coeff`] bounds and entries.
+    pub(crate) fn add_row_entries_coeff(
+        &mut self,
+        bounds: Interval<Coeff>,
+        entries: &[(LpCol, Coeff)],
+    ) -> Result<LpRow, Error> {
+        let norm = normalize_coeff_row_entries(self.var_bounds.len(), entries)?;
         let row = self.row_bounds.push(bounds)?;
         for (col, coeff) in norm {
             self.entries.push((row, col, coeff));
@@ -341,7 +379,7 @@ impl ModelBuilder {
                 .windows(2)
                 .any(|p| p.first().map(|e| e.0) == p.get(1).map(|e| e.0))
             {
-                return Err(Error::InvalidModel("duplicate (row, col) matrix entry"));
+                return Err(Error::InvalidModel(ModelError::DuplicateMatrixEntry));
             }
             let _ = by_col.push_line(bucket)?;
         }

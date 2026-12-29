@@ -422,13 +422,16 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
         RunLimits::unbounded().with_stop_deadline(Deadline::at(WorkMark::new(500))),
     );
     let rem = ctrl.remaining_factor_ops().expect("rem");
-    let err = super::solve::charge_bigint_result::<()>(
-        Err(milp_exact::linear::Error::LimitReached),
-        3,
-        Some(rem),
-        &mut ctrl,
+    let err = ctrl.with_exact_ops::<(), _>(
+        milp_core::clock::CounterFamily::Factorisation,
+        |e| matches!(e, milp_exact::linear::Error::LimitReached),
+        |_rem, counter| {
+            counter(3);
+            Err(milp_exact::linear::Error::LimitReached)
+        },
+        |_e, stop| Error::LimitReached(stop),
     );
-    assert_eq!(err, Err(Error::LimitReached));
+    assert_eq!(err, Err(Error::LimitReached(StopKind::WorkStop)));
     assert!(ctrl.tallies().ops >= rem);
     assert_eq!(ctrl.stop_reason(), Some(StopKind::WorkStop));
 
@@ -438,14 +441,14 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
         &mut clock_b,
         RunLimits::unbounded().with_budget_deadline(Deadline::at(WorkMark::new(500))),
     );
-    let rem_b = ctrl_b.remaining_factor_ops().expect("rem_b");
-    let err_b = super::solve::charge_bigint_result::<()>(
-        Err(milp_exact::linear::Error::LimitReached),
-        0,
-        Some(rem_b),
-        &mut ctrl_b,
+    let _rem_b = ctrl_b.remaining_factor_ops().expect("rem_b");
+    let err_b = ctrl_b.with_exact_ops::<(), _>(
+        milp_core::clock::CounterFamily::Factorisation,
+        |e| matches!(e, milp_exact::linear::Error::LimitReached),
+        |_rem, _counter| Err(milp_exact::linear::Error::LimitReached),
+        |_e, stop| Error::LimitReached(stop),
     );
-    assert_eq!(err_b, Err(Error::LimitReached));
+    assert_eq!(err_b, Err(Error::LimitReached(StopKind::WorkBudget)));
     assert_eq!(ctrl_b.stop_reason(), Some(StopKind::WorkBudget));
     assert!(ctrl_b.clock().now() >= WorkMark::new(500));
 
@@ -478,11 +481,14 @@ fn bigint_error_charges_work_and_latches_true_stop_kind() {
     // Non-limit error still records actual ops performed before propagating Err.
     let mut clock_s = make_clock();
     let mut ctrl_s = RunControl::new(&mut clock_s, RunLimits::unbounded());
-    let err_s = super::solve::charge_bigint_result::<()>(
-        Err(milp_exact::linear::Error::Singular),
-        17,
-        None,
-        &mut ctrl_s,
+    let err_s = ctrl_s.with_exact_ops::<(), _>(
+        milp_core::clock::CounterFamily::Factorisation,
+        |e| matches!(e, milp_exact::linear::Error::LimitReached),
+        |_rem, counter| {
+            counter(17);
+            Err(milp_exact::linear::Error::Singular)
+        },
+        |_e, _stop| Error::SingularBasis,
     );
     assert_eq!(err_s, Err(Error::SingularBasis));
     assert_eq!(ctrl_s.tallies().ops, 17);

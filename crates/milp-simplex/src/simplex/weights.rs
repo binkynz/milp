@@ -3,7 +3,7 @@
 
 use milp_core::index::{BitSet, IndexVec, Key};
 use milp_core::sparse::Scattered;
-use milp_core::units::Peak;
+use milp_core::units::{Peak, PositiveFiniteF64};
 use milp_core::util::f64_max;
 
 use crate::types::{Col, Error, LpRow, Position, PricingMode, Stage};
@@ -76,12 +76,12 @@ impl<K: Key> EdgeWeightEngine<K> {
     /// Creates unit-initialized weights for `mode`, vector length `len`, and `col_count`.
     /// # Errors
     /// Returns [`Error::Capacity`] if `len` exceeds `u32::MAX`.
-    pub fn new(mode: PricingMode, len: usize, col_count: u32, floor: f64) -> Result<Self, Error> {
-        let safe_floor = if floor.is_finite() && floor.total_cmp(&0.0).is_gt() {
-            floor
-        } else {
-            1e-6
-        };
+    pub fn new(
+        mode: PricingMode,
+        len: usize,
+        col_count: u32,
+        floor: PositiveFiniteF64,
+    ) -> Result<Self, Error> {
         let state = match mode {
             PricingMode::Dantzig => WeightState::Dantzig,
             PricingMode::Devex => {
@@ -99,7 +99,7 @@ impl<K: Key> EdgeWeightEngine<K> {
         };
         Ok(Self {
             state,
-            floor: safe_floor,
+            floor: floor.get(),
             initialized: false,
             col_cap: col_count,
         })
@@ -144,25 +144,20 @@ impl<K: Key> EdgeWeightEngine<K> {
         self.floor
     }
 
-    /// Returns the stored weight for `key`, or `1.0` for Dantzig or missing keys.
+    /// Returns the stored weight for `key` (`Some(1.0)` for Dantzig, `None` if out of bounds).
     #[must_use]
-    pub fn weight(&self, key: K) -> f64 {
+    pub fn weight(&self, key: K) -> Option<f64> {
         match &self.state {
-            WeightState::Dantzig => 1.0,
+            WeightState::Dantzig => Some(1.0),
             WeightState::Devex { weights, .. } | WeightState::SteepestEdge { weights } => {
-                weights.get(key).copied().unwrap_or(1.0)
+                weights.get(key).copied()
             }
         }
     }
 
     /// Returns the stored weight for `key`, propagating dimension mismatches.
     pub(super) fn weight_checked(&self, key: K) -> Result<f64, Error> {
-        match &self.state {
-            WeightState::Dantzig => Ok(1.0),
-            WeightState::Devex { weights, .. } | WeightState::SteepestEdge { weights } => {
-                weights.get(key).copied().ok_or(Error::DimensionMismatch)
-            }
-        }
+        self.weight(key).ok_or(Error::DimensionMismatch)
     }
 
     /// Adds entering column `entering` to the Devex reference framework when active.

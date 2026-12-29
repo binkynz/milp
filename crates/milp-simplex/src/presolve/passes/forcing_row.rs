@@ -37,7 +37,10 @@ impl PresolvePass for ForcingRow {
             if let Some(stop) = control.check_stop() {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let row = LpRow::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+            let row = LpRow::new(crate::types::checked_u32(
+                idx,
+                milp_core::index::TableKind::Rows,
+            )?);
             if !state.is_row_active(row) {
                 continue;
             }
@@ -206,7 +209,7 @@ fn try_apply_forcing_row(
     for fv in &forced_vars {
         state.deactivate_col(fv.col)?;
         let fixed = Interval::new(Endpoint::Finite(fv.value), Endpoint::Finite(fv.value))
-            .map_err(|_| Error::InvalidBound("fixed forcing interval"))?;
+            .map_err(|_| Error::InvalidBound(crate::types::BoundError::Inverted))?;
         state.set_var_bounds(fv.col, fixed)?;
     }
     tallies.rows_removed = tallies.rows_removed.saturating_add(1);

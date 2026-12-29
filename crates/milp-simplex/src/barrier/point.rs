@@ -1,13 +1,8 @@
-//! Shared Tier-0 barrier solution handoff and outcome types consumed by both
-//! `barrier` and `simplex::crossover` without lateral Rank-3 coupling.
+//! Barrier solution handoff and outcome types consumed by `barrier`, `crossover`, and `session`.
 
 use milp_core::index::IndexVec;
 
-use super::{Col, Error, LpCol, LpRow, Stage, StopKind};
-
-fn canonical_zero(v: f64) -> f64 {
-    if v.total_cmp(&-0.0).is_eq() { 0.0 } else { v }
-}
+use crate::types::{Col, Error, LpCol, LpRow, RayHint, Stage, StopKind, canonical_zero};
 
 fn require_nonneg_finite(v: f64) -> Result<f64, Error> {
     let v = canonical_zero(v);
@@ -26,20 +21,6 @@ fn all_finite(vals: &[f64]) -> bool {
 
 fn eq_f64_slice(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.total_cmp(y).is_eq())
-}
-
-fn eq_ray_hint<K: PartialEq>(a: Option<&[(K, f64)]>, b: Option<&[(K, f64)]>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(va), Some(vb)) => {
-            va.len() == vb.len()
-                && va
-                    .iter()
-                    .zip(vb)
-                    .all(|((ka, xa), (kb, xb))| ka == kb && xa.total_cmp(xb).is_eq())
-        }
-        (Some(_), None) | (None, Some(_)) => false,
-    }
 }
 
 /// Converged interior-point iterate expressed directly in [`crate::lp::ScaledLp`] extended
@@ -162,47 +143,23 @@ impl PartialEq for BarrierPoint {
     }
 }
 
-/// Result returned by the Rank-3 interior-point barrier solver.
-#[derive(Clone, Debug)]
+/// Result returned by the Rank-2 interior-point barrier solver.
+#[derive(Clone, Debug, PartialEq)]
 pub enum BarrierOutcome {
     /// Converged interior-point primal/dual solution ready for crossover and exact verification.
     Converged(BarrierPoint),
     /// Problem appears primal-infeasible; optional sparse dual-ray hint in row space.
     PrimalInfeasible {
         /// Sparse `(row, multiplier)` hint oriented for Farkas verification, if available.
-        ray_hint: Option<Vec<(LpRow, f64)>>,
+        ray_hint: Option<RayHint<LpRow>>,
     },
     /// Problem appears dual-infeasible (primal-unbounded); optional sparse primal-ray hint.
     DualInfeasible {
         /// Sparse `(col, direction)` recession-ray hint in structural space, if available.
-        ray_hint: Option<Vec<(LpCol, f64)>>,
+        ray_hint: Option<RayHint<LpCol>>,
     },
     /// Execution halted early due to a cooperative limit, cutoff, or cancellation.
     Stopped(StopKind),
     /// Numerical breakdown or iteration limit prevented reliable convergence in `stage`.
     Breakdown(Stage),
-}
-
-impl PartialEq for BarrierOutcome {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Converged(a), Self::Converged(b)) => a == b,
-            (Self::PrimalInfeasible { ray_hint: a }, Self::PrimalInfeasible { ray_hint: b }) => {
-                eq_ray_hint(a.as_deref(), b.as_deref())
-            }
-            (Self::DualInfeasible { ray_hint: a }, Self::DualInfeasible { ray_hint: b }) => {
-                eq_ray_hint(a.as_deref(), b.as_deref())
-            }
-            (Self::Stopped(a), Self::Stopped(b)) => a == b,
-            (Self::Breakdown(a), Self::Breakdown(b)) => a == b,
-            (
-                Self::Converged(_)
-                | Self::PrimalInfeasible { .. }
-                | Self::DualInfeasible { .. }
-                | Self::Stopped(_)
-                | Self::Breakdown(_),
-                _,
-            ) => false,
-        }
-    }
 }

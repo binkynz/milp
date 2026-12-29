@@ -5,33 +5,33 @@ use milp_core::domain::BoundSide;
 use milp_core::index::{BitSet, IndexVec};
 use milp_core::util::{f64_max, f64_min};
 
-use super::overlay::PerturbOverlay;
-use super::pricing::effective_dual_tol;
-use super::primal_phase::PrimalPhase;
-use super::ratio::PrimalBreakpoint;
-use super::schedule::PricingRule;
-use super::weights::EdgeWeightEngine;
-use super::{ColumnView, EngineState, SimplexWorkspace};
+use super::phase::PrimalPhase;
 use crate::lp::ScaledLp;
+use crate::simplex::overlay::PerturbOverlay;
+use crate::simplex::pricing::effective_dual_tol;
+use crate::simplex::ratio::PrimalBreakpoint;
+use crate::simplex::schedule::PricingRule;
+use crate::simplex::weights::EdgeWeightEngine;
+use crate::simplex::{EngineState, SimplexWorkspace};
 use crate::types::{Col, ColumnKind, Error, LpCol, Policy, Position, Stage, classify_col};
 
 const HARRIS_SLACK_FRACTION: f64 = 0.5;
 
 /// Selected entering nonbasic column for primal simplex.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct EnteringCol {
+pub(in crate::simplex) struct EnteringCol {
     /// Entering extended column index.
-    pub(super) col: Col,
+    pub(in crate::simplex) col: Col,
     /// Step sign (`+1.0` increasing from lower/free, `-1.0` decreasing from upper/free).
-    pub(super) sign: f64,
+    pub(in crate::simplex) sign: f64,
     /// Active (Phase-I or Phase-II) reduced cost.
-    pub(super) rc: f64,
+    pub(in crate::simplex) rc: f64,
 }
 
 impl EnteringCol {
     /// Opposite bound side reached if the entering variable flips without changing basis.
     #[must_use]
-    pub(super) fn target_side(self) -> BoundSide {
+    pub(in crate::simplex) fn target_side(self) -> BoundSide {
         if self.sign.total_cmp(&0.0).is_gt() {
             BoundSide::Upper
         } else {
@@ -40,27 +40,35 @@ impl EnteringCol {
     }
 }
 
-/// Scans admitted nonbasic columns (skipping `rejected`) for the best entering column under
+/// Shared immutable inputs for [`select_entering`].
+#[derive(Clone, Copy)]
+pub(in crate::simplex) struct PrimalPricingCtx<'a> {
+    pub(in crate::simplex) lp: &'a ScaledLp,
+    pub(in crate::simplex) rejected: &'a BitSet<Col>,
+    pub(in crate::simplex) base_dual_tol: f64,
+    pub(in crate::simplex) phase: PrimalPhase,
+    pub(in crate::simplex) rule: PricingRule,
+}
+
+/// Scans nonbasic columns (skipping `rejected`) for the best entering column under
 /// `weights` (or smallest-index Bland rule when `rule` is [`PricingRule::Bland`]).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit primal pricing state avoids bundling transient borrows"
-)]
-pub(super) fn select_entering(
-    lp: &ScaledLp,
+pub(in crate::simplex) fn select_entering(
+    ctx: PrimalPricingCtx<'_>,
     state: &EngineState,
     weights: &EdgeWeightEngine<Col>,
-    rejected: &BitSet<Col>,
-    col_view: ColumnView<'_>,
-    base_dual_tol: f64,
-    phase: PrimalPhase,
-    rule: PricingRule,
 ) -> Result<Option<EnteringCol>, Error> {
+    let PrimalPricingCtx {
+        lp,
+        rejected,
+        base_dual_tol,
+        phase,
+        rule,
+    } = ctx;
     let is_phase1 = phase.is_phase_one();
     let is_bland = rule == PricingRule::Bland;
     let mut best: Option<(EnteringCol, f64)> = None;
     for (col, &status) in state.basis.partition().col_status().iter() {
-        if status.is_basic() || !col_view.admits(col) || rejected.contains(col) {
+        if status.is_basic() || rejected.contains(col) {
             continue;
         }
         let rc = state
@@ -107,7 +115,7 @@ pub(super) fn select_entering(
 
 /// Recomputes `entering.col`'s reduced cost directly against the transformed column `ws.alpha`
 /// to eliminate accumulated cancellation drift.
-pub(super) fn refine_reduced_cost(
+pub(in crate::simplex) fn refine_reduced_cost(
     lp: &ScaledLp,
     state: &mut EngineState,
     phase_costs: &IndexVec<Position, f64>,
@@ -165,7 +173,7 @@ pub(super) fn refine_reduced_cost(
 }
 
 /// Computes the distance `entering.col` can travel before hitting its own opposite bound.
-pub(super) fn entering_travel(
+pub(in crate::simplex) fn entering_travel(
     lp: &ScaledLp,
     overlay: &PerturbOverlay,
     state: &EngineState,
@@ -191,20 +199,21 @@ pub(super) fn entering_travel(
 ///
 /// Returns `true` when at least one sub-`pivot_tol` entry above `zero_tol` blocks the entering
 /// direction before `travel` (meaning omitting it could hide a finite blocking bound).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit inputs keep primal ratio collection allocation-free"
-)]
-pub(super) fn collect_primal_breakpoints(
-    lp: &ScaledLp,
-    overlay: &PerturbOverlay,
+pub(in crate::simplex) fn collect_primal_breakpoints(
+    ctx: &PrimalStepCtx<'_>,
     state: &EngineState,
-    phase_costs: &IndexVec<Position, f64>,
-    step_info: (f64, f64),
-    policy: &Policy,
     ws: &mut SimplexWorkspace,
 ) -> Result<(bool, f64), Error> {
-    let (sign, travel) = step_info;
+    let PrimalStepCtx {
+        lp,
+        overlay,
+        phase_costs,
+        entering,
+        travel,
+        policy,
+        ..
+    } = *ctx;
+    let sign = entering.sign;
     let primal_tol = policy.primal_tol();
     let pivot_tol = policy.pivot_tol();
     let zero_tol = policy.zero_tol();
@@ -290,7 +299,7 @@ pub(super) fn collect_primal_breakpoints(
 }
 
 /// Result of primal ratio-test selection over `ws.alpha`.
-pub(super) enum PrimalStepChoice {
+pub(in crate::simplex) enum PrimalStepChoice {
     /// Blocking basic variable and relaxed ratio limit.
     Pivot(PrimalBreakpoint),
     /// Entering variable hits its own opposite bound first.
@@ -301,32 +310,33 @@ pub(super) enum PrimalStepChoice {
     SmallBlock,
 }
 
-/// Runs breakpoint collection and ratio-test selection for `entering`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "keeps primal driver concise and allocation-free"
-)]
-pub(super) fn choose_primal_step(
-    lp: &ScaledLp,
-    overlay: &PerturbOverlay,
+/// Shared immutable inputs for [`collect_primal_breakpoints`] and [`choose_primal_step`].
+#[derive(Clone, Copy)]
+pub(in crate::simplex) struct PrimalStepCtx<'a> {
+    pub(in crate::simplex) lp: &'a ScaledLp,
+    pub(in crate::simplex) overlay: &'a PerturbOverlay,
+    pub(in crate::simplex) phase_costs: &'a IndexVec<Position, f64>,
+    pub(in crate::simplex) entering: EnteringCol,
+    pub(in crate::simplex) travel: f64,
+    pub(in crate::simplex) rule: PricingRule,
+    pub(in crate::simplex) phase: PrimalPhase,
+    pub(in crate::simplex) policy: &'a Policy,
+}
+
+/// Runs breakpoint collection and ratio-test selection for `ctx.entering`.
+pub(in crate::simplex) fn choose_primal_step(
+    ctx: PrimalStepCtx<'_>,
     state: &EngineState,
-    phase_costs: &IndexVec<Position, f64>,
-    entering: EnteringCol,
-    travel: f64,
-    rule: PricingRule,
-    phase: PrimalPhase,
-    policy: &Policy,
     ws: &mut SimplexWorkspace,
 ) -> Result<PrimalStepChoice, Error> {
-    let (blocked, min_small_ratio) = collect_primal_breakpoints(
-        lp,
-        overlay,
-        state,
-        phase_costs,
-        (entering.sign, travel),
-        policy,
-        ws,
-    )?;
+    let (blocked, min_small_ratio) = collect_primal_breakpoints(&ctx, state, ws)?;
+    let PrimalStepCtx {
+        entering,
+        travel,
+        rule,
+        phase,
+        ..
+    } = ctx;
     let Some((blocking, max_ratio)) = ws.ratio.select_primal(rule, phase, entering.rc.abs()) else {
         return Ok(if blocked {
             PrimalStepChoice::SmallBlock
@@ -352,7 +362,7 @@ pub(super) fn choose_primal_step(
 
 /// Constructs a sparse normalized recession-ray hint in structural space when primal simplex
 /// detects an unbounded improving direction along `entering` and `ws.alpha`.
-pub(super) fn build_unbounded_ray_hint(
+pub(in crate::simplex) fn build_unbounded_ray_hint(
     lp: &ScaledLp,
     state: &EngineState,
     entering: EnteringCol,

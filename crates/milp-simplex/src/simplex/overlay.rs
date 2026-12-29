@@ -12,7 +12,7 @@ use milp_core::util::f64_max;
 use super::pricing::{effective_primal_tol, endpoint_value};
 use super::schedule::ShiftState;
 use crate::lp::{ScaledLp, ScaledRange};
-use crate::types::{Col, Error};
+use crate::types::{Col, Error, ModelError};
 
 /// Base multiplier applied to tolerance when sampling perturbations.
 const DEFAULT_BASE_MULT: f64 = 10.0;
@@ -105,9 +105,7 @@ impl PerturbOverlay {
             }
             PerturbShifts::Costs(vec) => vec,
             PerturbShifts::Bounds(_) => {
-                return Err(Error::InvalidModel(
-                    "cannot mix cost shifts with active bound shifts",
-                ));
+                return Err(Error::InvalidModel(ModelError::MixedPerturbationKinds));
             }
         };
         let slot = shifts.get_mut(col).ok_or(Error::DimensionMismatch)?;
@@ -199,9 +197,7 @@ impl PerturbOverlay {
             }
             PerturbShifts::Bounds(vec) => vec,
             PerturbShifts::Costs(_) => {
-                return Err(Error::InvalidModel(
-                    "cannot mix bound shifts with active cost shifts",
-                ));
+                return Err(Error::InvalidModel(ModelError::MixedPerturbationKinds));
             }
         };
         let slot = ranges.get_mut(col).ok_or(Error::DimensionMismatch)?;

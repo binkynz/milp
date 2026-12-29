@@ -1,16 +1,15 @@
-//! Exact reversible postsolve stack replaying [`RecoveryOp`] records generically over
-//! [`PostsolveScalar`] (`Value` first, widening to `Rational` under `feature = "bigint"`).
+//! Exact reversible postsolve stack replaying [`RecoveryOp`] records over [`CertScalar`]
+//! (`Value` first, widening to `Rational` under `feature = "bigint"`), with optional outermost
+//! [`DualizedModel`] uncrushing.
 
-use milp_core::index::{BitSet, IndexVec, Key};
+use milp_core::index::{BitSet, IndexVec};
 use milp_core::util::i64_to_f64;
-#[cfg(feature = "bigint")]
-use milp_exact::Rational;
-use milp_exact::value::Value;
 
 use super::basis_map::BasisMap;
+use super::dualize::DualizedModel;
 use super::ops::RecoveryOp;
 use super::replay::{apply_farkas_op, apply_primal_dual_op, recover_substituted_primal};
-use super::{PostsolveScalar, RawFarkas, RawRay, RawSolution};
+use crate::cert::{CertScalar, CertValue};
 use crate::types::{Error, LpCol, LpRow, Stage};
 
 /// Postsolved exact `(primal, dual)` vector pair.
@@ -23,29 +22,185 @@ pub type UnboundedPair<S> = (IndexVec<LpCol, S>, Vec<(LpCol, S)>);
 pub struct Postsolve {
     map: BasisMap,
     ops: Vec<RecoveryOp>,
+    dualized: Option<DualizedModel>,
 }
 
 impl Postsolve {
     /// Creates a postsolve bundle from `map` and recorded LIFO `ops`.
     #[must_use]
     pub const fn new(map: BasisMap, ops: Vec<RecoveryOp>) -> Self {
-        Self { map, ops }
+        Self {
+            map,
+            ops,
+            dualized: None,
+        }
     }
-    /// Original-to-reduced basis mapping.
+
+    /// Attaches an outermost [`DualizedModel`] uncrush stage for dual-oriented reductions.
+    #[must_use]
+    pub fn with_dualized(mut self, dualized: DualizedModel) -> Self {
+        self.dualized = Some(dualized);
+        self
+    }
+
+    /// Optional outermost dualization transform attached to this postsolve stack.
+    #[must_use]
+    pub const fn dualized(&self) -> Option<&DualizedModel> {
+        self.dualized.as_ref()
+    }
+
+    /// Original-to-reduced basis mapping (in dual space when [`Self::dualized`] is `Some`).
     #[must_use]
     pub const fn basis_map(&self) -> &BasisMap {
         &self.map
     }
+
+    pub(super) const fn orig_row_count(&self) -> usize {
+        self.map.orig_row_count
+    }
+
+    pub(super) const fn orig_var_count(&self) -> usize {
+        self.map.orig_var_count
+    }
+
     /// Recorded reversible undo operations in application order (replayed in reverse).
     #[must_use]
     pub fn ops(&self) -> &[RecoveryOp] {
         &self.ops
     }
 
-    /// Postsolves exact primal and minimization-oriented dual vectors generically over `S`.
+    /// Postsolves exact [`CertValue`] primal and minimization-oriented dual vectors (automatically
+    /// applying any attached [`DualizedModel`] uncrush stage).
     /// # Errors
     /// Returns [`Error::DimensionMismatch`] or [`Error::ExactOverflow`].
-    pub fn postsolve_primal_dual<S: PostsolveScalar>(
+    pub fn postsolve_cert_primal_dual(
+        &self,
+        red_primal: &IndexVec<LpCol, CertValue>,
+        red_dual: &IndexVec<LpRow, CertValue>,
+    ) -> Result<PrimalDualPair<CertValue>, Error> {
+        CertValue::escalate(
+            || {
+                Ok(
+                    match (
+                        CertValue::narrow_vec(red_primal)?,
+                        CertValue::narrow_vec(red_dual)?,
+                    ) {
+                        (Some(p), Some(d)) => {
+                            Some(self.postsolve_primal_dual(&p, &d).and_then(|(op, od)| {
+                                Ok((
+                                    super::replay::map_cert_vec(&op)?,
+                                    super::replay::map_cert_vec(&od)?,
+                                ))
+                            }))
+                        }
+                        _ => None,
+                    },
+                )
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let (op, od) = self.postsolve_primal_dual(
+                    &CertValue::lift_vec(red_primal)?,
+                    &CertValue::lift_vec(red_dual)?,
+                )?;
+                Ok((
+                    super::replay::map_cert_vec(&op)?,
+                    super::replay::map_cert_vec(&od)?,
+                ))
+            },
+        )
+    }
+
+    /// Postsolves a sparse [`CertValue`] Farkas dual ray.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
+    pub fn postsolve_cert_farkas(
+        &self,
+        red_ray: &[(LpRow, CertValue)],
+    ) -> Result<Vec<(LpRow, CertValue)>, Error> {
+        CertValue::escalate(
+            || {
+                Ok(CertValue::narrow_pairs(red_ray).map(|ray| {
+                    self.postsolve_farkas(&ray).map(|out| {
+                        out.into_iter()
+                            .map(|(r, v)| (r, v.to_cert_value()))
+                            .collect()
+                    })
+                }))
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let out = self.postsolve_farkas(&CertValue::lift_pairs(red_ray))?;
+                Ok(out
+                    .into_iter()
+                    .map(|(r, v)| (r, v.to_cert_value()))
+                    .collect())
+            },
+        )
+    }
+
+    /// Postsolves an unbounded [`CertValue`] ray `(base_point, ray)`.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
+    pub fn postsolve_cert_unbounded_ray(
+        &self,
+        red_base: &IndexVec<LpCol, CertValue>,
+        red_ray: &[(LpCol, CertValue)],
+    ) -> Result<UnboundedPair<CertValue>, Error> {
+        CertValue::escalate(
+            || {
+                Ok(
+                    match (
+                        CertValue::narrow_vec(red_base)?,
+                        CertValue::narrow_pairs(red_ray),
+                    ) {
+                        (Some(b), Some(r)) => {
+                            Some(self.postsolve_unbounded_ray(&b, &r).and_then(|(ob, oray)| {
+                                Ok((
+                                    super::replay::map_cert_vec(&ob)?,
+                                    oray.into_iter()
+                                        .map(|(c, v)| (c, v.to_cert_value()))
+                                        .collect(),
+                                ))
+                            }))
+                        }
+                        _ => None,
+                    },
+                )
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let (ob, oray) = self.postsolve_unbounded_ray(
+                    &CertValue::lift_vec(red_base)?,
+                    &CertValue::lift_pairs(red_ray),
+                )?;
+                Ok((
+                    super::replay::map_cert_vec(&ob)?,
+                    oray.into_iter()
+                        .map(|(c, v)| (c, v.to_cert_value()))
+                        .collect(),
+                ))
+            },
+        )
+    }
+
+    /// Postsolves exact primal and minimization-oriented dual vectors generically over `S`
+    /// (applying any attached [`DualizedModel`] uncrush stage).
+    pub(crate) fn postsolve_primal_dual<S: CertScalar>(
+        &self,
+        red_primal: &IndexVec<LpCol, S>,
+        red_dual: &IndexVec<LpRow, S>,
+    ) -> Result<PrimalDualPair<S>, Error> {
+        let (primal, dual) = self.postsolve_inner_primal_dual(red_primal, red_dual)?;
+        match &self.dualized {
+            Some(d) => d.uncrush_primal_dual(&primal, &dual),
+            None => Ok((primal, dual)),
+        }
+    }
+
+    fn postsolve_inner_primal_dual<S: CertScalar>(
         &self,
         red_primal: &IndexVec<LpCol, S>,
         red_dual: &IndexVec<LpRow, S>,
@@ -72,21 +227,20 @@ impl Postsolve {
     }
 
     /// Postsolves a sparse Farkas dual ray generically over `S`.
-    /// # Errors
-    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
-    /// [`Error::ExactOverflow`].
-    pub fn postsolve_farkas<S: PostsolveScalar>(
+    pub(crate) fn postsolve_farkas<S: CertScalar>(
         &self,
         red_ray: &[(LpRow, S)],
     ) -> Result<Vec<(LpRow, S)>, Error> {
         let row_u32 =
-            u32::try_from(self.map.orig_row_count).map_err(|_| Error::DimensionMismatch)?;
+            crate::types::checked_u32(self.map.orig_row_count, milp_core::index::TableKind::Rows)?;
         let mut seen = BitSet::new(row_u32);
         let mut dual = IndexVec::try_constant(self.map.orig_row_count, S::zero())?;
         for (red_r, val) in red_ray {
             let orig_r = self.map.orig_row(*red_r).ok_or(Error::DimensionMismatch)?;
             if !seen.insert(orig_r) {
-                return Err(Error::InvalidCertificate("duplicate row in Farkas ray"));
+                return Err(Error::InvalidCertificate(
+                    crate::types::CertError::DuplicateRow,
+                ));
             }
             *dual.get_mut(orig_r).ok_or(Error::DimensionMismatch)? = val.clone();
         }
@@ -98,10 +252,7 @@ impl Postsolve {
     }
 
     /// Postsolves an unbounded ray `(base_point, ray)` generically over `S`.
-    /// # Errors
-    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
-    /// [`Error::ExactOverflow`].
-    pub fn postsolve_unbounded_ray<S: PostsolveScalar>(
+    pub(crate) fn postsolve_unbounded_ray<S: CertScalar>(
         &self,
         red_base: &IndexVec<LpCol, S>,
         red_ray: &[(LpCol, S)],
@@ -114,14 +265,18 @@ impl Postsolve {
             let orig_c = self.map.orig_col(red_c).ok_or(Error::DimensionMismatch)?;
             *base.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val.clone();
         }
-        let var_u32 =
-            u32::try_from(self.map.orig_var_count).map_err(|_| Error::DimensionMismatch)?;
+        let var_u32 = crate::types::checked_u32(
+            self.map.orig_var_count,
+            milp_core::index::TableKind::Columns,
+        )?;
         let mut seen = BitSet::new(var_u32);
         let mut ray = IndexVec::try_constant(self.map.orig_var_count, S::zero())?;
         for (red_c, val) in red_ray {
             let orig_c = self.map.orig_col(*red_c).ok_or(Error::DimensionMismatch)?;
             if !seen.insert(orig_c) {
-                return Err(Error::InvalidCertificate("duplicate column in ray"));
+                return Err(Error::InvalidCertificate(
+                    crate::types::CertError::DuplicateCol,
+                ));
             }
             *ray.get_mut(orig_c).ok_or(Error::DimensionMismatch)? = val.clone();
         }
@@ -132,6 +287,58 @@ impl Postsolve {
                 .filter_map(|(c, v)| (!v.is_zero()).then_some((c, v.clone())))
                 .collect(),
         ))
+    }
+
+    /// Postsolves a reduced dual unboundedness proof and uncrushes it into a sparse Farkas dual
+    /// ray for the original primal model (requires [`Self::dualized`] to be `Some`).
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::InvalidCertificate`], or
+    /// [`Error::ExactOverflow`].
+    pub fn postsolve_cert_unbounded_to_farkas(
+        &self,
+        red_base: &IndexVec<LpCol, CertValue>,
+        red_ray: &[(LpCol, CertValue)],
+    ) -> Result<Vec<(LpRow, CertValue)>, Error> {
+        CertValue::escalate(
+            || {
+                Ok(
+                    match (
+                        CertValue::narrow_vec(red_base)?,
+                        CertValue::narrow_pairs(red_ray),
+                    ) {
+                        (Some(b), Some(r)) => {
+                            Some(self.uncrush_unbounded_to_farkas(&b, &r).map(|out| {
+                                out.into_iter()
+                                    .map(|(row, v)| (row, v.to_cert_value()))
+                                    .collect()
+                            }))
+                        }
+                        _ => None,
+                    },
+                )
+            },
+            #[cfg(feature = "bigint")]
+            || {
+                let out = self.uncrush_unbounded_to_farkas(
+                    &CertValue::lift_vec(red_base)?,
+                    &CertValue::lift_pairs(red_ray),
+                )?;
+                Ok(out
+                    .into_iter()
+                    .map(|(row, v)| (row, v.to_cert_value()))
+                    .collect())
+            },
+        )
+    }
+
+    pub(crate) fn uncrush_unbounded_to_farkas<S: CertScalar>(
+        &self,
+        red_base: &IndexVec<LpCol, S>,
+        red_ray: &[(LpCol, S)],
+    ) -> Result<Vec<(LpRow, S)>, Error> {
+        let dualized = self.dualized.as_ref().ok_or(Error::DimensionMismatch)?;
+        let (_dual_base, dual_ray) = self.postsolve_unbounded_ray(red_base, red_ray)?;
+        dualized.uncrush_farkas(&dual_ray)
     }
 
     /// Fast floating-point primal postsolve (used for stopped hints).
@@ -190,7 +397,7 @@ impl Postsolve {
         Ok(primal)
     }
 
-    fn apply_farkas_ops<S: PostsolveScalar>(
+    pub(super) fn apply_farkas_ops<S: CertScalar>(
         &self,
         dual: &mut IndexVec<LpRow, S>,
     ) -> Result<(), Error> {
@@ -200,7 +407,7 @@ impl Postsolve {
         Ok(())
     }
 
-    fn apply_unbounded_ops<S: PostsolveScalar>(
+    pub(super) fn apply_unbounded_ops<S: CertScalar>(
         &self,
         base: &mut IndexVec<LpCol, S>,
         ray: &mut IndexVec<LpCol, S>,
@@ -250,100 +457,4 @@ impl Postsolve {
         }
         Ok(())
     }
-
-    pub(super) fn postsolve_terminal_solution(&self) -> Result<RawSolution, Error> {
-        match self.terminal_solution_with::<Value>() {
-            Ok(sol) => Ok(sol),
-            #[cfg(feature = "bigint")]
-            Err(Error::ExactOverflow) => self.terminal_solution_with::<Rational>(),
-            Err(err) => Err(err),
-        }
-    }
-
-    fn terminal_solution_with<S: PostsolveScalar>(&self) -> Result<RawSolution, Error> {
-        let (p, d) = self.postsolve_primal_dual::<S>(&IndexVec::new(), &IndexVec::new())?;
-        Ok(RawSolution {
-            primal: map_exact_vec(&p)?,
-            dual: map_exact_vec(&d)?,
-        })
-    }
-
-    pub(super) fn postsolve_terminal_farkas(
-        &self,
-        orig_ray: &[(LpRow, i64)],
-    ) -> Result<RawFarkas, Error> {
-        match self.terminal_farkas_with::<Value>(orig_ray) {
-            Ok(ray) => Ok(ray),
-            #[cfg(feature = "bigint")]
-            Err(Error::ExactOverflow) => self.terminal_farkas_with::<Rational>(orig_ray),
-            Err(err) => Err(err),
-        }
-    }
-
-    fn terminal_farkas_with<S: PostsolveScalar>(
-        &self,
-        orig_ray: &[(LpRow, i64)],
-    ) -> Result<RawFarkas, Error> {
-        let mut dual = IndexVec::try_constant(self.map.orig_row_count, S::zero())?;
-        for &(r, v) in orig_ray {
-            *dual.get_mut(r).ok_or(Error::DimensionMismatch)? = S::from_i64(v);
-        }
-        self.apply_farkas_ops(&mut dual)?;
-        Ok(RawFarkas {
-            dual_ray: dual
-                .iter()
-                .filter(|(_, v)| !v.is_zero())
-                .map(|(r, v)| (r, v.clone().into_exact_val()))
-                .collect(),
-        })
-    }
-
-    pub(super) fn postsolve_terminal_unbounded(
-        &self,
-        orig_base: &IndexVec<LpCol, i64>,
-        col: LpCol,
-        dir: i64,
-    ) -> Result<RawRay, Error> {
-        match self.terminal_unbounded_with::<Value>(orig_base, col, dir) {
-            Ok(ray) => Ok(ray),
-            #[cfg(feature = "bigint")]
-            Err(Error::ExactOverflow) => {
-                self.terminal_unbounded_with::<Rational>(orig_base, col, dir)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    fn terminal_unbounded_with<S: PostsolveScalar>(
-        &self,
-        orig_base: &IndexVec<LpCol, i64>,
-        col: LpCol,
-        dir: i64,
-    ) -> Result<RawRay, Error> {
-        let mut base = IndexVec::with_capacity(orig_base.len());
-        for (_, &v) in orig_base.iter() {
-            let _ = base.push(S::from_i64(v))?;
-        }
-        let mut ray = IndexVec::try_constant(self.map.orig_var_count, S::zero())?;
-        *ray.get_mut(col).ok_or(Error::DimensionMismatch)? = S::from_i64(dir);
-        self.apply_unbounded_ops(&mut base, &mut ray)?;
-        Ok(RawRay {
-            base_point: map_exact_vec(&base)?,
-            ray: ray
-                .iter()
-                .filter(|(_, v)| !v.is_zero())
-                .map(|(c, v)| (c, v.clone().into_exact_val()))
-                .collect(),
-        })
-    }
-}
-
-fn map_exact_vec<K: Key, S: PostsolveScalar>(
-    src: &IndexVec<K, S>,
-) -> Result<IndexVec<K, super::ExactVal>, Error> {
-    let mut out = IndexVec::with_capacity(src.len());
-    for (_, v) in src.iter() {
-        let _ = out.push(v.clone().into_exact_val())?;
-    }
-    Ok(out)
 }

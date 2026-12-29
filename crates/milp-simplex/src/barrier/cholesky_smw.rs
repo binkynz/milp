@@ -4,7 +4,7 @@
 use milp_core::clock::{CounterFamily, Ops};
 use milp_core::util::{f64_max, f64_min, usize_to_u64};
 
-use super::cholesky::{CholeskyWork, FactorStatus};
+use super::cholesky::{CholeskyWork, FactorCtx, FactorParams, FactorStatus};
 use super::ordering::charge_if_large;
 use super::standard::StandardForm;
 use super::symbolic::SymbolicFactor;
@@ -36,20 +36,21 @@ impl DenseSmw {
     }
 
     /// Assembles `W = M_s^{-1} A_d` and factors `C = D_d^{-1} + A_d^T W = L_c D_c L_c^T`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "disjoint borrows avoid packing scratch buffers into factor state"
-    )]
     pub(super) fn build(
         &mut self,
-        std_lp: &StandardForm,
-        symbolic: &SymbolicFactor,
-        diag_d: &[f64],
-        pivot_floor: f64,
+        ctx: FactorCtx<'_>,
+        params: FactorParams<'_>,
         work: &mut CholeskyWork,
         solve_sparse: impl Fn(&[f64], &mut [f64], &mut [f64]) -> Result<(), Error>,
         control: &mut RunControl<'_>,
     ) -> Result<FactorStatus, Error> {
+        let FactorParams {
+            diag_d,
+            pivot_floor,
+            ..
+        } = params;
+        let std_lp = ctx.std_lp;
+        let symbolic = ctx.symbolic;
         let kd = self.kd;
         let dim = self.dim;
         for (a, &col_idx) in symbolic.dense.cols().iter().enumerate() {
@@ -71,12 +72,10 @@ impl DenseSmw {
                 .get_mut(start..start.saturating_add(dim))
                 .ok_or(Error::DimensionMismatch)?;
             solve_sparse(&work.smw_rhs, w_col, &mut work.tmp)?;
-            if !control.charge_ops(
+            control.charge_ops_or_stop(
                 CounterFamily::Factorisation,
                 Ops::new(usize_to_u64(symbolic.l_nnz().saturating_mul(2).max(dim))),
-            ) {
-                return Err(Error::LimitReached);
-            }
+            )?;
         }
 
         // Assemble symmetric complement C = D_d^{-1} + A_d^T W in lower triangle of l_dense.
@@ -178,8 +177,8 @@ impl DenseSmw {
                 charge_if_large(&mut ops_acc, 2048, CounterFamily::Factorisation, control)?;
             }
         }
-        if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
-            return Err(Error::LimitReached);
+        if ops_acc > 0 {
+            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
         }
         Ok(FactorStatus::Ok {
             num_shifts,

@@ -1,68 +1,54 @@
 //! Rank-3 primal and dual simplex engines over pre-scaled LP storage and mutable basis factors.
 //!
-//! This module depends strictly on [`crate::types`], [`crate::lp`], and [`crate::basis`]; exact
-//! certificate verification lives at rank 4 in [`crate::cert`]. Engines return uncertified
-//! [`PhaseOutcome`] results with optional sparse ray hints so callers can verify and reconstruct
-//! exact proofs without coupling the hot pivot loops to exact arithmetic.
+//! This module depends strictly on [`crate::types`], [`crate::lp`], and [`crate::basis`];
+//! barrier-to-simplex crossover lives at rank 4 in [`crate::crossover`], and exact certificate
+//! verification lives at rank 2 in [`crate::cert`]. Engines return uncertified [`PhaseOutcome`]
+//! results with optional sparse ray hints so callers can verify and reconstruct exact proofs
+//! without coupling the hot pivot loops to exact arithmetic.
 
-mod crossover;
-mod crossover_dual;
-mod crossover_push;
-#[cfg(test)]
-mod crossover_tests;
 mod dual;
-mod dual_bounds;
-mod dual_restore;
-mod dual_step;
 mod iterate;
 mod overlay;
-mod pivot;
-mod pricing;
+pub(crate) mod pivot;
+pub(crate) mod pricing;
 mod primal;
-mod primal_phase;
-mod primal_pricing;
 mod ratio;
 mod schedule;
-mod sifting;
-#[cfg(test)]
-mod sifting_tests;
 #[cfg(test)]
 mod tests;
 mod weights;
 mod weights_init;
 
-use milp_core::index::{BitSet, Worklist};
+use milp_core::index::Worklist;
 use milp_core::sparse::Scattered;
 use milp_core::util::f64_max;
 
-pub use self::crossover::{CrossoverCleanup, CrossoverOutcome, crossover, crossover_from_barrier};
 pub use self::dual::solve_dual;
 pub use self::iterate::Iterate;
 pub use self::primal::solve_primal;
 pub use self::ratio::RatioScratch;
-pub use self::sifting::solve_sifting;
 pub use self::weights::{EdgeWeightEngine, WeightState};
 use crate::basis::{Basis, LuWork, SolveScratch};
 use crate::lp::{ScaledLp, WorkingView};
 use crate::types::{
-    Col, ColumnKind, Error, LpCol, LpRow, Policy, Position, RunControl, Stage, StopKind,
+    Col, ColumnKind, Error, LpCol, LpRow, Policy, Position, RayHint, RunControl, Stage, StopKind,
     classify_col,
 };
 
 /// Result returned by a single primal or dual simplex solve call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PhaseOutcome {
     /// Both primal and dual feasibility hold within working tolerances on a clean iterate.
     Optimal,
     /// Problem appears primal-infeasible; optional sparse dual-ray hint in row space.
     PrimalInfeasible {
         /// Sparse `(row, multiplier)` hint oriented for Farkas verification, if available.
-        ray_hint: Option<Vec<(LpRow, f64)>>,
+        ray_hint: Option<RayHint<LpRow>>,
     },
     /// Problem appears dual-infeasible (primal-unbounded); optional sparse primal-ray hint.
     DualInfeasible {
         /// Sparse `(col, direction)` recession-ray hint in structural space, if available.
-        ray_hint: Option<Vec<(LpCol, f64)>>,
+        ray_hint: Option<RayHint<LpCol>>,
     },
     /// Execution stopped early due to a cooperative limit, cutoff, or cancellation.
     Stopped(StopKind),
@@ -70,74 +56,13 @@ pub enum PhaseOutcome {
     Breakdown(Stage),
 }
 
-fn eq_ray_hint<K: PartialEq>(a: Option<&[(K, f64)]>, b: Option<&[(K, f64)]>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(va), Some(vb)) => {
-            va.len() == vb.len()
-                && va
-                    .iter()
-                    .zip(vb)
-                    .all(|((ka, xa), (kb, xb))| ka == kb && xa.total_cmp(xb).is_eq())
-        }
-        (Some(_), None) | (None, Some(_)) => false,
-    }
-}
-
-impl PartialEq for PhaseOutcome {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Optimal, Self::Optimal) => true,
-            (Self::PrimalInfeasible { ray_hint: a }, Self::PrimalInfeasible { ray_hint: b }) => {
-                eq_ray_hint(a.as_deref(), b.as_deref())
-            }
-            (Self::DualInfeasible { ray_hint: a }, Self::DualInfeasible { ray_hint: b }) => {
-                eq_ray_hint(a.as_deref(), b.as_deref())
-            }
-            (Self::Stopped(a), Self::Stopped(b)) => a == b,
-            (Self::Breakdown(a), Self::Breakdown(b)) => a == b,
-            (
-                Self::Optimal
-                | Self::PrimalInfeasible { .. }
-                | Self::DualInfeasible { .. }
-                | Self::Stopped(_)
-                | Self::Breakdown(_),
-                _,
-            ) => false,
-        }
-    }
-}
-
-/// Optional column filter allowing subproblem engines (such as sifting) to restrict pricing
-/// to a deterministic subset of extended columns.
-#[derive(Clone, Copy, Debug)]
-pub enum ColumnView<'a> {
-    /// Admit every extended column.
-    All,
-    /// Admit only extended columns whose bit is set in the mask.
-    Mask(&'a BitSet<Col>),
-}
-
-impl ColumnView<'_> {
-    /// Returns `true` when `col` is visible to pricing and ratio tests.
-    #[must_use]
-    pub fn admits(self, col: Col) -> bool {
-        match self {
-            Self::All => true,
-            Self::Mask(bits) => bits.contains(col),
-        }
-    }
-}
-
-/// Immutable borrowed problem context shared by primal and dual simplex entrypoints.
+/// Immutable borrowed problem context shared by primal, dual, and crossover entrypoints.
 #[derive(Clone, Copy, Debug)]
 pub struct SolveContext<'a> {
     /// Pre-scaled materialized LP arrays.
     pub lp: &'a ScaledLp,
     /// Exact working view (used during singular-slot repair and bound inspection).
     pub view: WorkingView<'a>,
-    /// Optional column visibility mask.
-    pub col_view: ColumnView<'a>,
     /// Validated solver tuning parameters.
     pub policy: &'a Policy,
     /// Global dyadic objective scaling exponent from [`crate::lp::Scaling::cost_exp`].
@@ -145,23 +70,15 @@ pub struct SolveContext<'a> {
 }
 
 impl<'a> SolveContext<'a> {
-    /// Bundles problem arrays, exact view, policy, and full column visibility (`cost_exp = 0`).
+    /// Bundles problem arrays, exact view, and policy (`cost_exp = 0`).
     #[must_use]
     pub const fn new(lp: &'a ScaledLp, view: WorkingView<'a>, policy: &'a Policy) -> Self {
         Self {
             lp,
             view,
-            col_view: ColumnView::All,
             policy,
             cost_exp: 0,
         }
-    }
-
-    /// Returns a copy restricting pricing and ratio tests to `col_view`.
-    #[must_use]
-    pub const fn with_col_view(mut self, col_view: ColumnView<'a>) -> Self {
-        self.col_view = col_view;
-        self
     }
 
     /// Returns a copy recording the dyadic cost scaling exponent for unscaled objective cutoffs.
@@ -205,7 +122,7 @@ impl EngineState {
 #[derive(Clone, Debug)]
 #[expect(
     clippy::module_name_repetitions,
-    reason = "canonical public workspace name re-exported at crate root"
+    reason = "canonical public workspace name re-exported at module root"
 )]
 pub struct SimplexWorkspace {
     /// Sparse Markowitz LU refactorization workspace owned for [`Basis`] calls.
@@ -271,7 +188,12 @@ impl SimplexWorkspace {
     /// # Errors
     /// Returns [`Error::Capacity`] if `col_count` overflows `u32`.
     pub fn ensure_dims(&mut self, row_count: u32, col_count: usize) -> Result<(), Error> {
-        let col_u32 = u32::try_from(col_count).map_err(|_| Error::DimensionMismatch)?;
+        let col_u32 = u32::try_from(col_count).map_err(|_| {
+            milp_core::index::CapacityError::u32_overflow(
+                milp_core::index::TableKind::Columns,
+                col_count,
+            )
+        })?;
         self.work_col.ensure_len(row_count);
         self.rho.ensure_len(row_count);
         self.flip_rhs.ensure_len(row_count);
@@ -290,34 +212,11 @@ impl SimplexWorkspace {
 }
 
 /// Maps recoverable solver errors to terminal [`PhaseOutcome`] variants.
-fn classify_error(err: Error, control: &RunControl<'_>) -> Result<PhaseOutcome, Error> {
+fn classify_error(err: Error) -> Result<PhaseOutcome, Error> {
     match err {
-        Error::LimitReached => Ok(PhaseOutcome::Stopped(
-            control.stop_reason().unwrap_or(StopKind::IterLimit),
-        )),
+        Error::LimitReached(kind) => Ok(PhaseOutcome::Stopped(kind)),
         Error::SingularBasis | Error::NumericalFailure { .. } => {
             Ok(PhaseOutcome::Breakdown(Stage::Solve))
-        }
-        Error::Invariant(_)
-        | Error::Sparse(_)
-        | Error::Capacity(_)
-        | Error::DimensionMismatch
-        | Error::InvalidPolicy(_)
-        | Error::InvalidModel(_)
-        | Error::InvalidBound(_)
-        | Error::ExactOverflow
-        | Error::InvalidCertificate(_) => Err(err),
-    }
-}
-
-/// Maps recoverable crossover errors to terminal [`CrossoverOutcome`] variants.
-fn classify_error_stop(err: Error, control: &RunControl<'_>) -> Result<CrossoverOutcome, Error> {
-    match err {
-        Error::LimitReached => Ok(CrossoverOutcome::Stopped(
-            control.stop_reason().unwrap_or(StopKind::IterLimit),
-        )),
-        Error::SingularBasis | Error::NumericalFailure { .. } => {
-            Ok(CrossoverOutcome::Breakdown(Stage::Barrier))
         }
         Error::Invariant(_)
         | Error::Sparse(_)
@@ -346,19 +245,6 @@ fn handle_empty_rows(
             .partition()
             .status(col)
             .ok_or(Error::DimensionMismatch)?;
-        if !ctx.col_view.admits(col) {
-            *state
-                .iterate
-                .primal
-                .get_mut(col)
-                .ok_or(Error::DimensionMismatch)? = pricing::resting_value(range, cur)?;
-            *state
-                .iterate
-                .reduced_costs
-                .get_mut(col)
-                .ok_or(Error::DimensionMismatch)? = cost;
-            continue;
-        }
         let tol = pricing::effective_dual_tol(ctx.policy.dual_tol(), cost);
         let status = pricing::place_nonbasic_status(range, cur, cost, tol);
         if let Some(sign) = status.entering_sign(cost, tol) {
@@ -366,7 +252,9 @@ fn handle_empty_rows(
                 Some(ColumnKind::Structural(lp_col)) => Some(vec![(lp_col, sign)]),
                 Some(ColumnKind::Logical(_)) | None => None,
             };
-            return Ok(PhaseOutcome::DualInfeasible { ray_hint: hint });
+            return Ok(PhaseOutcome::DualInfeasible {
+                ray_hint: hint.map(Into::into),
+            });
         }
         state.basis.set_nonbasic_status(col, status)?;
         *state
@@ -380,8 +268,7 @@ fn handle_empty_rows(
             .get_mut(col)
             .ok_or(Error::DimensionMismatch)? = cost;
     }
-    if matches!(ctx.col_view, ColumnView::All)
-        && control.limits().cutoff().is_some()
+    if control.limits().cutoff().is_some()
         && let Some(lb) = state.iterate.safe_dual_lower_bound(
             ctx.lp,
             state.basis.partition(),
@@ -389,11 +276,9 @@ fn handle_empty_rows(
         )
         && let Some(unscaled) =
             pricing::unscale_safe_min_lower_bound(lb, ctx.cost_exp, ctx.view.min_obj_offset().get())
-        && control.check_min_cutoff(unscaled).is_err()
+        && let Err(Error::LimitReached(kind)) = control.check_min_cutoff(unscaled)
     {
-        return Ok(PhaseOutcome::Stopped(
-            control.stop_reason().unwrap_or(StopKind::Cutoff),
-        ));
+        return Ok(PhaseOutcome::Stopped(kind));
     }
     Ok(PhaseOutcome::Optimal)
 }

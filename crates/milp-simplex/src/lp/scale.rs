@@ -9,7 +9,10 @@ use milp_core::util::i64_to_f64;
 use milp_exact::dyadic::{floor_log2_i64, mul_pow2};
 
 use super::WorkingView;
-use crate::types::{Coeff, Error, LpCol, LpRow, MAX_SCALING_EXP, ScalingMode};
+use crate::types::{
+    Coeff, Col, ColumnKind, Error, LpCol, LpRow, MAX_SCALING_EXP, ScalingMode, classify_col,
+    structural_col,
+};
 
 const CONVERGENCE_PATIENCE: u32 = 3;
 
@@ -179,6 +182,57 @@ impl Scaling {
             value,
             i32::from(self.row_exp(row)?) - i32::from(self.cost_exp),
         ))
+    }
+
+    /// Primal dyadic exponent for extended column `col` (`col_exp` for structural, `-row_exp`
+    /// for logical), used when unscaling tableau rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `col` is out of bounds.
+    pub fn primal_scale_exp(&self, col: Col) -> Result<i32, Error> {
+        match classify_col(self.col_exps.len(), self.row_exps.len(), col)
+            .ok_or(Error::DimensionMismatch)?
+        {
+            ColumnKind::Structural(lp_col) => self
+                .col_exp(lp_col)
+                .map(i32::from)
+                .ok_or(Error::DimensionMismatch),
+            ColumnKind::Logical(lp_row) => self
+                .row_exp(lp_row)
+                .map(|e| -i32::from(e))
+                .ok_or(Error::DimensionMismatch),
+        }
+    }
+
+    /// Unscales all structural primal entries from extended space when every entry is finite.
+    #[must_use]
+    pub fn unscale_primal_vec(&self, primal: &IndexVec<Col, f64>) -> Option<IndexVec<LpCol, f64>> {
+        let mut out = IndexVec::with_capacity(self.col_exps.len());
+        for lp_col in self.col_exps.keys() {
+            let scaled = *primal.get(structural_col(lp_col))?;
+            let val = self.unscale_primal(lp_col, scaled)?;
+            if !val.is_finite() {
+                return None;
+            }
+            out.push(val).ok()?;
+        }
+        Some(out)
+    }
+
+    /// Unscales all dual row multipliers when every entry is finite.
+    #[must_use]
+    pub fn unscale_dual_vec(&self, dual: &IndexVec<LpRow, f64>) -> Option<IndexVec<LpRow, f64>> {
+        let mut out = IndexVec::with_capacity(self.row_exps.len());
+        for lp_row in self.row_exps.keys() {
+            let scaled = *dual.get(lp_row)?;
+            let val = self.unscale_dual(lp_row, scaled)?;
+            if !val.is_finite() {
+                return None;
+            }
+            out.push(val).ok()?;
+        }
+        Some(out)
     }
 
     fn log2_spread(&self, view: WorkingView<'_>) -> i32 {

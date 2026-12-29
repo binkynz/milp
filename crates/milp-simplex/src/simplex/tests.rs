@@ -3,21 +3,17 @@
 use milp_core::clock::{DetClock, FamilyWeights};
 use milp_core::coord::WorkerId;
 use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
-use milp_core::index::{BitSet, IndexVec};
+use milp_core::index::IndexVec;
 use milp_core::sparse::Scattered;
 use proptest::prelude::*;
 
 use super::overlay::PerturbOverlay;
-use super::pricing::{
-    effective_dual_tol, effective_primal_tol, is_genuine_row_entry, pivots_agree,
-};
-use super::primal_phase::PrimalPhase;
+use super::pricing::{is_genuine_row_entry, pivots_agree};
+use super::primal::phase::PrimalPhase;
 use super::ratio::{DualCandidate, PrimalBreakpoint, RatioScratch};
 use super::schedule::{LoopAction, LoopSchedule, PivotObs, PricingRule, ShiftState};
 use super::weights::{DEFAULT_DEVEX_RESET_PERIOD, EdgeWeightEngine, WeightOutcome, WeightPivot};
-use super::{
-    ColumnView, EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual, solve_primal,
-};
+use super::{EngineState, PhaseOutcome, SimplexWorkspace, SolveContext, solve_dual, solve_primal};
 use crate::basis::{Basis, Partition, Status};
 use crate::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, ReconMode, UnboundedRayCertificate,
@@ -31,67 +27,6 @@ use crate::types::{
 
 fn make_clock() -> DetClock {
     DetClock::new(WorkerId::new(0), FamilyWeights::default())
-}
-
-fn max_primal_bound_violation(
-    iterate: &super::iterate::Iterate,
-    lp: &ScaledLp,
-    base_tol: f64,
-) -> f64 {
-    let mut peak = milp_core::units::Peak::ZERO;
-    for (col, &range) in lp.bounds().iter() {
-        let Some(&x) = iterate.primal.get(col) else {
-            return f64::INFINITY;
-        };
-        if !x.is_finite() {
-            return f64::INFINITY;
-        }
-        if range.is_lower_finite() {
-            let viol = range.lower() - x;
-            let tol = effective_primal_tol(base_tol, range.lower());
-            if viol.total_cmp(&tol).is_gt() {
-                peak.raise(viol);
-            }
-        }
-        if range.is_upper_finite() {
-            let viol = x - range.upper();
-            let tol = effective_primal_tol(base_tol, range.upper());
-            if viol.total_cmp(&tol).is_gt() {
-                peak.raise(viol);
-            }
-        }
-    }
-    peak.get()
-}
-
-fn max_dual_violation(
-    iterate: &super::iterate::Iterate,
-    lp: &ScaledLp,
-    partition: &Partition,
-    col_view: ColumnView<'_>,
-    base_tol: f64,
-) -> f64 {
-    let mut peak = milp_core::units::Peak::ZERO;
-    for (col, &status) in partition.col_status().iter() {
-        if status.is_basic() || !col_view.admits(col) {
-            continue;
-        }
-        let Some(&rc) = iterate.reduced_costs.get(col) else {
-            return f64::INFINITY;
-        };
-        if !rc.is_finite() {
-            return f64::INFINITY;
-        }
-        let Some(cost) = lp.min_cost(col) else {
-            return f64::INFINITY;
-        };
-        let tol = effective_dual_tol(base_tol, cost);
-        peak.raise(milp_core::util::f64_max(
-            status.dual_violation(rc, tol),
-            0.0,
-        ));
-    }
-    peak.get()
 }
 
 fn scaled_lp(view: WorkingView<'_>, policy: &Policy) -> ScaledLp {
@@ -109,7 +44,6 @@ fn run_dual(
     view: WorkingView<'_>,
     policy: &Policy,
     limits: RunLimits,
-    col_view: ColumnView<'_>,
 ) -> (PhaseOutcome, EngineState, Scaling, u64) {
     let scaling = Scaling::compute(
         view,
@@ -126,15 +60,13 @@ fn run_dual(
         policy.pricing(),
         row_count,
         col_u32,
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("weights");
     let mut ws = SimplexWorkspace::new();
     let mut clock = make_clock();
     let mut control = RunControl::new(&mut clock, limits);
-    let ctx = SolveContext::new(&lp, view, policy)
-        .with_col_view(col_view)
-        .with_cost_exp(scaling.cost_exp());
+    let ctx = SolveContext::new(&lp, view, policy).with_cost_exp(scaling.cost_exp());
     let outcome = solve_dual(ctx, &mut state, &mut weights, &mut ws, &mut control).expect("dual");
     let iters = control.tallies().iterations;
     (outcome, state, scaling, iters)
@@ -144,7 +76,6 @@ fn run_primal(
     view: WorkingView<'_>,
     policy: &Policy,
     limits: RunLimits,
-    col_view: ColumnView<'_>,
 ) -> (PhaseOutcome, EngineState, Scaling, u64) {
     let scaling = Scaling::compute(
         view,
@@ -161,15 +92,13 @@ fn run_primal(
         policy.pricing(),
         col_count,
         col_u32,
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("weights");
     let mut ws = SimplexWorkspace::new();
     let mut clock = make_clock();
     let mut control = RunControl::new(&mut clock, limits);
-    let ctx = SolveContext::new(&lp, view, policy)
-        .with_col_view(col_view)
-        .with_cost_exp(scaling.cost_exp());
+    let ctx = SolveContext::new(&lp, view, policy).with_cost_exp(scaling.cost_exp());
     let outcome =
         solve_primal(ctx, &mut state, &mut weights, &mut ws, &mut control).expect("primal");
     let iters = control.tallies().iterations;
@@ -467,10 +396,11 @@ fn edge_weight_engine_init_overflow_devex_and_partial_repair() {
 
     // Dual all-logical init == 1.0, primal all-logical init == 1 + ||a_j||^2.
     let part = Partition::logical(2, 2).expect("part");
+    let floor = milp_core::units::PositiveFiniteF64::new(1e-6).expect("floor");
     let mut dw: EdgeWeightEngine<Position> =
-        EdgeWeightEngine::new(PricingMode::SteepestEdge, 2, 4, 1e-6).expect("dw");
+        EdgeWeightEngine::new(PricingMode::SteepestEdge, 2, 4, floor).expect("dw");
     dw.reset_dual(&lp, &part).expect("reset dual");
-    assert!((dw.weight(Position::new(0)) - 1.0).abs() < 1e-12);
+    assert!((dw.weight(Position::new(0)).expect("w0") - 1.0).abs() < 1e-12);
 
     let mut basis = Basis::from_partition(part.clone(), &policy);
     let mut ws = SimplexWorkspace::new();
@@ -480,11 +410,11 @@ fn edge_weight_engine_init_overflow_devex_and_partial_repair() {
         .refactorize_with(&lp, &policy, &mut ws.lu, &mut control)
         .expect("lu");
     let mut pw: EdgeWeightEngine<Col> =
-        EdgeWeightEngine::new(PricingMode::SteepestEdge, 4, 4, 1e-6).expect("pw");
+        EdgeWeightEngine::new(PricingMode::SteepestEdge, 4, 4, floor).expect("pw");
     pw.reset_primal(&lp, &basis, &mut ws, &policy, &mut control)
         .expect("reset primal");
-    assert!((pw.weight(structural_col(x0)) - 11.0).abs() < 1e-12);
-    assert!((pw.weight(structural_col(x1)) - 17.0).abs() < 1e-12);
+    assert!((pw.weight(structural_col(x0)).expect("wx0") - 11.0).abs() < 1e-12);
+    assert!((pw.weight(structural_col(x1)).expect("wx1") - 17.0).abs() < 1e-12);
 
     // Overflow-only steepest-edge reset.
     let mut alpha = Scattered::new(2);
@@ -521,7 +451,7 @@ fn edge_weight_engine_init_overflow_devex_and_partial_repair() {
     let mut tau_z = Scattered::new(2);
     tau_z.set(Position::new(1), 0.0).expect("s");
     let _ = dw.update_dual(piv0, &alpha_p, &rho, &tau_z).expect("upd");
-    let untouched_before = dw.weight(Position::new(1));
+    let untouched_before = dw.weight(Position::new(1)).expect("w1");
     assert!(untouched_before > 1.5);
     dw.repair_dual(
         &lp,
@@ -529,11 +459,11 @@ fn edge_weight_engine_init_overflow_devex_and_partial_repair() {
         &[(Position::new(0), structural_col(x0), Status::AtLower)],
     )
     .expect("repair");
-    assert!((dw.weight(Position::new(1)) - untouched_before).abs() < 1e-12);
+    assert!((dw.weight(Position::new(1)).expect("w1") - untouched_before).abs() < 1e-12);
 
     // Devex growth limit and period reset.
     let mut dx: EdgeWeightEngine<Position> =
-        EdgeWeightEngine::new(PricingMode::Devex, 2, 4, 1e-6).expect("dx");
+        EdgeWeightEngine::new(PricingMode::Devex, 2, 4, floor).expect("dx");
     dx.reset_dual(&lp, &part).expect("dx reset");
     let mut big_alpha = Scattered::new(2);
     big_alpha.set(Position::new(0), 1.0).expect("s");
@@ -544,7 +474,7 @@ fn edge_weight_engine_init_overflow_devex_and_partial_repair() {
         WeightOutcome::ResetRequired
     );
     let mut dx_period: EdgeWeightEngine<Position> =
-        EdgeWeightEngine::new(PricingMode::Devex, 2, 4, 1e-6).expect("dxp");
+        EdgeWeightEngine::new(PricingMode::Devex, 2, 4, floor).expect("dxp");
     dx_period.reset_dual(&lp, &part).expect("dxp reset");
     let mut unit_a = Scattered::new(2);
     unit_a.set(Position::new(0), 1.0).expect("s");
@@ -703,11 +633,11 @@ fn beale_cycling_lp_certified_optimal_both_engines() {
         PricingMode::Dantzig,
     ] {
         let p = policy.with_pricing(pricing);
-        let (d_out, d_state, _, _) = run_dual(view, &p, RunLimits::unbounded(), ColumnView::All);
+        let (d_out, d_state, _, _) = run_dual(view, &p, RunLimits::unbounded());
         assert_eq!(d_out, PhaseOutcome::Optimal);
         let d_cert = certify_optimal(view, &d_state);
 
-        let (p_out, p_state, _, _) = run_primal(view, &p, RunLimits::unbounded(), ColumnView::All);
+        let (p_out, p_state, _, _) = run_primal(view, &p, RunLimits::unbounded());
         assert_eq!(p_out, PhaseOutcome::Optimal);
         let p_cert = certify_optimal(view, &p_state);
 
@@ -724,7 +654,6 @@ fn sense_offset_empty_ranged_eq_free_fixed_infeasible_unbounded() {
         WorkingView::from_model(&empty),
         &Policy::new(),
         RunLimits::unbounded(),
-        ColumnView::All,
     );
     assert_eq!(ed, PhaseOutcome::Optimal);
 
@@ -744,10 +673,8 @@ fn sense_offset_empty_ranged_eq_free_fixed_infeasible_unbounded() {
         .expect("v1");
     let m0 = b0.build().expect("m0");
     let v0 = WorkingView::from_model(&m0);
-    let (dual_out0, dual_state0, _, _) =
-        run_dual(v0, &Policy::new(), RunLimits::unbounded(), ColumnView::All);
-    let (primal_out0, primal_state0, _, _) =
-        run_primal(v0, &Policy::new(), RunLimits::unbounded(), ColumnView::All);
+    let (dual_out0, dual_state0, _, _) = run_dual(v0, &Policy::new(), RunLimits::unbounded());
+    let (primal_out0, primal_state0, _, _) = run_primal(v0, &Policy::new(), RunLimits::unbounded());
     assert_eq!(dual_out0, PhaseOutcome::Optimal);
     assert_eq!(primal_out0, PhaseOutcome::Optimal);
     assert_eq!(
@@ -789,8 +716,8 @@ fn sense_offset_empty_ranged_eq_free_fixed_infeasible_unbounded() {
         .expect("ranged");
     let mr = b.build().expect("mr");
     let vr = WorkingView::from_model(&mr);
-    let (od, sd, _, _) = run_dual(vr, &Policy::new(), RunLimits::unbounded(), ColumnView::All);
-    let (op, sp, _, _) = run_primal(vr, &Policy::new(), RunLimits::unbounded(), ColumnView::All);
+    let (od, sd, _, _) = run_dual(vr, &Policy::new(), RunLimits::unbounded());
+    let (op, sp, _, _) = run_primal(vr, &Policy::new(), RunLimits::unbounded());
     assert_eq!(od, PhaseOutcome::Optimal);
     assert_eq!(op, PhaseOutcome::Optimal);
     assert_eq!(
@@ -818,9 +745,9 @@ fn sense_offset_empty_ranged_eq_free_fixed_infeasible_unbounded() {
     let mi = bi.build().expect("mi");
     let vi = WorkingView::from_model(&mi);
     let (inf_dual_out, inf_dual_state, inf_dual_scaling, _) =
-        run_dual(vi, &Policy::new(), RunLimits::unbounded(), ColumnView::All);
+        run_dual(vi, &Policy::new(), RunLimits::unbounded());
     let (inf_primal_out, inf_primal_state, inf_primal_scaling, _) =
-        run_primal(vi, &Policy::new(), RunLimits::unbounded(), ColumnView::All);
+        run_primal(vi, &Policy::new(), RunLimits::unbounded());
     let PhaseOutcome::PrimalInfeasible { ray_hint: d_hint } = inf_dual_out else {
         panic!("expected dual PrimalInfeasible, got {inf_dual_out:?}");
     };
@@ -847,13 +774,12 @@ fn sense_offset_empty_ranged_eq_free_fixed_infeasible_unbounded() {
         .expect("r0");
     let mu = bu.build().expect("mu");
     let vu = WorkingView::from_model(&mu);
-    let (up, sp_u, sc_pu, _) =
-        run_primal(vu, &Policy::new(), RunLimits::unbounded(), ColumnView::All);
+    let (up, sp_u, sc_pu, _) = run_primal(vu, &Policy::new(), RunLimits::unbounded());
     let PhaseOutcome::DualInfeasible { ray_hint: u_hint } = up else {
         panic!("expected primal DualInfeasible, got {up:?}");
     };
     let _ = certify_unbounded_hint(vu, &sc_pu, &sp_u, u_hint.as_deref());
-    let (ud, _, _, _) = run_dual(vu, &Policy::new(), RunLimits::unbounded(), ColumnView::All);
+    let (ud, _, _, _) = run_dual(vu, &Policy::new(), RunLimits::unbounded());
     let PhaseOutcome::DualInfeasible { ray_hint: dual_ray } = ud else {
         panic!("expected dual DualInfeasible, got {ud:?}");
     };
@@ -888,7 +814,7 @@ fn warm_start_bound_tightening_masked_view_and_limits() {
         PricingMode::SteepestEdge,
         model.row_count(),
         u32::try_from(lp.bounds().len()).expect("cols"),
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("w");
     let mut ws = SimplexWorkspace::new();
@@ -940,62 +866,26 @@ fn warm_start_bound_tightening_masked_view_and_limits() {
     assert!(
         weights
             .weight(Position::new(0))
+            .expect("w0")
             .total_cmp(&sentinel)
             .is_eq()
             || ctrl2.tallies().iterations > 0
     );
 
-    // Masked ColumnView hides x2 so objective reflects only x0, x1, and row logicals.
-    let mut mask = BitSet::new(u32::try_from(lp.bounds().len()).expect("cols"));
-    let _ = mask.insert(structural_col(x0));
-    let _ = mask.insert(structural_col(x1));
-    let _ = mask.insert(Col::new(3));
-    let _ = mask.insert(Col::new(4));
-    let (m_out, m_state, _, _) = run_dual(
-        view,
-        &policy,
-        RunLimits::unbounded(),
-        ColumnView::Mask(&mask),
-    );
-    assert_eq!(m_out, PhaseOutcome::Optimal);
-    let x2_val = m_state
-        .iterate
-        .primal
-        .get(structural_col(x2))
-        .copied()
-        .unwrap_or(0.0);
-    assert!(x2_val.abs() < 1e-12);
-    assert!(max_primal_bound_violation(&m_state.iterate, &lp, 1e-7) < 1e-12);
-    assert!(
-        max_dual_violation(
-            &m_state.iterate,
-            &lp,
-            m_state.basis.partition(),
-            ColumnView::Mask(&mask),
-            1e-7
-        ) < 1e-12
-    );
-
     // Iteration limit & objective cutoff stop cleanly.
-    let (stop_iter, _, _, _) = run_dual(
-        view,
-        &policy,
-        RunLimits::unbounded().with_iter_limit(0),
-        ColumnView::All,
-    );
+    let (stop_iter, _, _, _) = run_dual(view, &policy, RunLimits::unbounded().with_iter_limit(0));
     assert_eq!(stop_iter, PhaseOutcome::Stopped(StopKind::IterLimit));
 
     let (stop_cut, _, _, _) = run_dual(
         view,
         &policy,
         RunLimits::unbounded().with_cutoff(-1e9).expect("cut"),
-        ColumnView::All,
     );
     assert_eq!(stop_cut, PhaseOutcome::Stopped(StopKind::Cutoff));
 }
 
 #[test]
-fn primal_warm_start_preserves_weights_and_honors_mask() {
+fn primal_warm_start_preserves_weights() {
     let mut b = Model::builder();
     let iv = Interval::new(Endpoint::Finite(0), Endpoint::Finite(10)).expect("iv");
     let x0 = b.add_var(iv, -3).expect("x0");
@@ -1024,7 +914,7 @@ fn primal_warm_start_preserves_weights_and_honors_mask() {
         PricingMode::SteepestEdge,
         lp.bounds().len(),
         u32::try_from(lp.bounds().len()).expect("cols"),
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("pw");
     let mut ctrl1 = RunControl::new(&mut clock, RunLimits::unbounded());
@@ -1058,31 +948,9 @@ fn primal_warm_start_preserves_weights_and_honors_mask() {
     assert!(
         weights
             .weight(structural_col(x0))
+            .expect("wx0")
             .total_cmp(&sentinel)
             .is_eq()
-    );
-
-    let mut mask = BitSet::new(u32::try_from(lp.bounds().len()).expect("cols"));
-    let _ = mask.insert(structural_col(x0));
-    let _ = mask.insert(structural_col(x1));
-    let _ = mask.insert(Col::new(3));
-    let _ = mask.insert(Col::new(4));
-    let (masked_out, masked_state, _, _) = run_primal(
-        view,
-        &policy,
-        RunLimits::unbounded(),
-        ColumnView::Mask(&mask),
-    );
-    assert_eq!(masked_out, PhaseOutcome::Optimal);
-    assert!(
-        masked_state
-            .iterate
-            .primal
-            .get(structural_col(x2))
-            .copied()
-            .unwrap_or(0.0)
-            .abs()
-            < 1e-12
     );
 }
 
@@ -1113,7 +981,7 @@ fn dual_warm_start_weights_and_perturbed_shift_reapply() {
             mode,
             m1.row_count(),
             u32::try_from(lp1.bounds().len()).expect("cols"),
-            policy.min_edge_weight(),
+            policy.min_edge_weight_checked(),
         )
         .expect("w");
         let mut c1 = RunControl::new(&mut clock, RunLimits::unbounded());
@@ -1148,7 +1016,12 @@ fn dual_warm_start_weights_and_perturbed_shift_reapply() {
             .expect("s2"),
             PhaseOutcome::Optimal
         );
-        assert!(w.weight(Position::new(0)).total_cmp(&sentinel).is_eq());
+        assert!(
+            w.weight(Position::new(0))
+                .expect("w0")
+                .total_cmp(&sentinel)
+                .is_eq()
+        );
     }
 
     // Perturbed reapply_cost_shifts after a shifted column enters the basis keeps rc_B == 0.
@@ -1200,7 +1073,7 @@ fn dual_warm_start_weights_and_perturbed_shift_reapply() {
         .expect("shift0");
     ovp.add_cost_shift(lpp.bounds().len(), structural_col(px1), -0.5)
         .expect("shift1");
-    super::dual_restore::reapply_cost_shifts(
+    super::dual::restore::reapply_cost_shifts(
         SolveContext::new(&lpp, vp, &unscaled_policy),
         &mut stp,
         &ovp,
@@ -1264,14 +1137,12 @@ fn cutoff_scaling_free_dual_obj_and_workspace_reuse() {
         vm,
         &eq_pol,
         RunLimits::unbounded().with_cutoff(-6000.0).expect("c"),
-        ColumnView::All,
     );
     assert_eq!(cut_hit, PhaseOutcome::Stopped(StopKind::Cutoff));
     let (cut_miss, _, _, _) = run_dual(
         vm,
         &eq_pol,
         RunLimits::unbounded().with_cutoff(0.0).expect("c"),
-        ColumnView::All,
     );
     assert_eq!(cut_miss, PhaseOutcome::Optimal);
 
@@ -1421,11 +1292,11 @@ fn masked_pivot_rc_and_nan_guard() {
     // Non-finite work_row entry in collect_dual_candidates_with_floor returns NumericalFailure.
     ws.work_row.clear();
     ws.work_row.set(structural_col(mk1), f64::NAN).expect("nan");
-    let err = super::dual_step::collect_dual_candidates_with_floor(
+    let err = super::dual::step::collect_dual_candidates_with_floor(
         SolveContext::new(&lpmk, vmk, &policy),
         &stmk,
         None,
-        super::dual_bounds::LeavingRow {
+        super::dual::bounds::LeavingRow {
             position: Position::new(0),
             col: structural_col(mk0),
             bound: 0.0,
@@ -1462,9 +1333,8 @@ fn bfrt_multi_flip_and_fixed_restore() {
         .expect("bfrt_r");
     let mb = bf_b.build().expect("mb");
     let vb = WorkingView::from_model(&mb);
-    let (dual_out, dual_st, _, _) = run_dual(vb, &policy, RunLimits::unbounded(), ColumnView::All);
-    let (primal_out, primal_st, _, _) =
-        run_primal(vb, &policy, RunLimits::unbounded(), ColumnView::All);
+    let (dual_out, dual_st, _, _) = run_dual(vb, &policy, RunLimits::unbounded());
+    let (primal_out, primal_st, _, _) = run_primal(vb, &policy, RunLimits::unbounded());
     assert_eq!(dual_out, PhaseOutcome::Optimal);
     assert_eq!(primal_out, PhaseOutcome::Optimal);
     assert_eq!(
@@ -1498,12 +1368,7 @@ fn bfrt_multi_flip_and_fixed_restore() {
             .expect("eb")
             .is_fixed()
     );
-    let (fx_out, fx_st, _, _) = run_primal(
-        vfx,
-        &unscaled_policy,
-        RunLimits::unbounded(),
-        ColumnView::All,
-    );
+    let (fx_out, fx_st, _, _) = run_primal(vfx, &unscaled_policy, RunLimits::unbounded());
     assert_eq!(fx_out, PhaseOutcome::Optimal);
     let _ = certify_optimal(vfx, &fx_st);
     assert_eq!(
@@ -1548,7 +1413,7 @@ fn dual_tiny_pivot_retry_selects_unbounded_blocking_col() {
     let tiny = 5e-10_f64;
     ws.work_row.clear();
     ws.work_row.set(structural_col(x0), -tiny).expect("wr");
-    let leaving = super::dual_bounds::LeavingRow {
+    let leaving = super::dual::bounds::LeavingRow {
         position: Position::new(0),
         col: Col::new(2),
         bound: 1.0,
@@ -1558,7 +1423,7 @@ fn dual_tiny_pivot_retry_selects_unbounded_blocking_col() {
     let ctx = SolveContext::new(&lp, view, &policy);
 
     // Normal strict pass absorbs infinite slack and returns None with margin == -inf.
-    super::dual_step::collect_dual_candidates_with_floor(
+    super::dual::step::collect_dual_candidates_with_floor(
         ctx,
         &state,
         None,
@@ -1581,7 +1446,7 @@ fn dual_tiny_pivot_retry_selects_unbounded_blocking_col() {
     );
 
     // Relaxed retry selects the genuine unbounded tiny-pivot column.
-    let sel = super::dual_step::select_dual_with_retry(
+    let sel = super::dual::step::select_dual_with_retry(
         ctx,
         &state,
         None,
@@ -1596,7 +1461,7 @@ fn dual_tiny_pivot_retry_selects_unbounded_blocking_col() {
 
     // Bland selects smallest column index among tied tiny candidates on retry.
     ws.work_row.set(structural_col(x1), -tiny).expect("wr1");
-    let bland = super::dual_step::select_dual_with_retry(
+    let bland = super::dual::step::select_dual_with_retry(
         ctx,
         &state,
         None,
@@ -1635,7 +1500,7 @@ fn dual_tiny_pivot_retry_negative_guards() {
     ws.rho.clear();
     ws.rho.set(LpRow::new(0), -1.0).expect("rho");
     let tiny = 5e-10_f64;
-    let leaving = super::dual_bounds::LeavingRow {
+    let leaving = super::dual::bounds::LeavingRow {
         position: Position::new(0),
         col: Col::new(1),
         bound: 1.0,
@@ -1648,7 +1513,7 @@ fn dual_tiny_pivot_retry_negative_guards() {
     ws.work_row.clear();
     ws.work_row.set(structural_col(x0), -1e-12).expect("noise");
     assert!(
-        super::dual_step::select_dual_with_retry(
+        super::dual::step::select_dual_with_retry(
             ctx,
             &state,
             None,
@@ -1664,10 +1529,10 @@ fn dual_tiny_pivot_retry_negative_guards() {
     ws.work_row.clear();
     ws.work_row.set(structural_col(x0), -tiny).expect("box");
     assert!(
-        super::dual_step::select_dual_with_retry(
+        super::dual::step::select_dual_with_retry(
             ctx,
             &state,
-            Some(super::dual_bounds::BoxBounds::RECESSION),
+            Some(super::dual::bounds::BoxBounds::RECESSION),
             leaving,
             PricingRule::Weighted,
             &mut ws,
@@ -1680,7 +1545,7 @@ fn dual_tiny_pivot_retry_negative_guards() {
     let mut inf_leaving = leaving;
     inf_leaving.excess = f64::NEG_INFINITY;
     assert!(
-        super::dual_step::select_dual_with_retry(
+        super::dual::step::select_dual_with_retry(
             ctx,
             &state,
             None,
@@ -1703,7 +1568,7 @@ fn dual_tiny_pivot_retry_negative_guards() {
     ws.work_row.clear();
     ws.work_row.set(structural_col(x0), -5e-3).expect("tight");
     assert!(
-        super::dual_step::select_dual_with_retry(
+        super::dual::step::select_dual_with_retry(
             tight_ctx,
             &state,
             None,
@@ -1727,7 +1592,7 @@ fn dual_tiny_pivot_retry_negative_guards() {
         .get_mut(structural_col(x0))
         .expect("op") = f64::NEG_INFINITY;
     assert!(matches!(
-        super::dual_bounds::inspect_leaving_row(
+        super::dual::bounds::inspect_leaving_row(
             &lp,
             &state,
             None,
@@ -1791,7 +1656,7 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
         policy.pricing(),
         state.basis.partition().row_count(),
         state.basis.partition().col_count_u32(),
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("w_new");
     weights.reset_dual(&lp, state.basis.partition()).expect("w");
@@ -1803,8 +1668,7 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
         .basis
         .btran_with(&ws.unit, &mut ws.rho, &policy, &mut ws.solve, &mut ctrl)
         .expect("btran");
-    super::pricing::price_row_transpose(&lp, &ws.rho, &mut ws.work_row, ColumnView::All, &mut ctrl)
-        .expect("price");
+    super::pricing::price_row_transpose(&lp, &ws.rho, &mut ws.work_row, &mut ctrl).expect("price");
     let raw_x2 = ws.work_row.get(structural_col(x2)).expect("rx2");
     assert!(raw_x2.abs().total_cmp(&policy.pivot_tol()).is_lt());
     assert!(raw_x2.abs().total_cmp(&1e-5).is_gt());
@@ -1820,14 +1684,14 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
     } else {
         -1.0
     };
-    let leaving = super::dual_bounds::LeavingRow {
+    let leaving = super::dual::bounds::LeavingRow {
         position: Position::new(1),
         col: structural_col(x1),
         bound: 0.0,
         excess: dir_excess,
         tol: 1e-7,
     };
-    let sel = super::dual_step::select_dual_with_retry(
+    let sel = super::dual::step::select_dual_with_retry(
         ctx,
         &state,
         None,
@@ -1851,11 +1715,15 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
     ));
 
     // prepare_dual_pivot computes the deferred rc shift without mutating reduced_costs.
-    let prep = super::dual_step::prepare_dual_pivot(
-        ctx, &state, &weights, false, leaving, sel, &mut ws, &mut ctrl,
-    )
-    .expect("prep_ok")
-    .expect("prep_some");
+    let prep_req = super::dual::step::DualPrepReq {
+        is_shifted: false,
+        leaving,
+        selection: sel,
+    };
+    let prep =
+        super::dual::step::prepare_dual_pivot(ctx, &state, &weights, prep_req, &mut ws, &mut ctrl)
+            .expect("prep_ok")
+            .expect("prep_some");
     assert!(prep.entering_rc_shift.is_some());
     assert!(
         state
@@ -1871,15 +1739,20 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
     // commit_dual_pivot executes the sub-pivot_tol eta update and applies the deferred rc shift.
     let mut overlay = PerturbOverlay::new(7);
     let mut schedule = super::schedule::LoopSchedule::dual();
-    let committed = super::dual_step::commit_dual_pivot(
-        ctx,
-        &mut state,
-        &mut overlay,
-        &mut schedule,
-        None,
+    let commit_req = super::dual::step::DualCommitReq {
+        aux_bounds: None,
         leaving,
         sel,
         prep,
+    };
+    let committed = super::dual::step::commit_dual_pivot(
+        ctx,
+        &mut state,
+        super::dual::step::DualCtrlState {
+            overlay: &mut overlay,
+            schedule: &mut schedule,
+        },
+        commit_req,
         &mut ws,
         &mut ctrl,
     )
@@ -1914,12 +1787,7 @@ fn dual_relaxed_floor_executes_full_pivot_tx_and_defers_rc_shift() {
     assert!((e_slot - 1.0).abs().total_cmp(&1e-9).is_lt());
 
     // End-to-end solve_dual certifies Optimal on the same model under default policy.
-    let (out, solved, _, _) = run_dual(
-        view,
-        &Policy::new(),
-        RunLimits::unbounded(),
-        ColumnView::All,
-    );
+    let (out, solved, _, _) = run_dual(view, &Policy::new(), RunLimits::unbounded());
     assert_eq!(out, PhaseOutcome::Optimal);
     let _ = certify_optimal(view, &solved);
 }
@@ -1990,7 +1858,7 @@ fn normalize_nonbasic_statuses_clamps_all_interval_shapes() {
         .basis
         .set_nonbasic_status(structural_col(v_fix), Status::Free)
         .expect("s4");
-    super::dual_bounds::normalize_nonbasic_statuses(&lp, &mut state).expect("norm");
+    super::dual::bounds::normalize_nonbasic_statuses(&lp, &mut state).expect("norm");
 
     assert_eq!(
         state.basis.partition().status(structural_col(v_free)),
@@ -2030,7 +1898,7 @@ fn normalize_nonbasic_statuses_clamps_all_interval_shapes() {
         .basis
         .set_nonbasic_status(structural_col(v_free), Status::SuperBasic)
         .expect("s0s");
-    super::dual_bounds::normalize_nonbasic_statuses(&lp, &mut state).expect("norm2");
+    super::dual::bounds::normalize_nonbasic_statuses(&lp, &mut state).expect("norm2");
 
     assert_eq!(
         state.basis.partition().status(structural_col(v_box)),
@@ -2139,8 +2007,8 @@ proptest! {
         let model = b.build().expect("model");
         let view = WorkingView::from_model(&model);
         let policy = Policy::new();
-        let (d_out, d_state, _, _) = run_dual(view, &policy, RunLimits::unbounded(), ColumnView::All);
-        let (p_out, p_state, _, _) = run_primal(view, &policy, RunLimits::unbounded(), ColumnView::All);
+        let (d_out, d_state, _, _) = run_dual(view, &policy, RunLimits::unbounded());
+        let (p_out, p_state, _, _) = run_primal(view, &policy, RunLimits::unbounded());
         prop_assert_eq!(d_out, PhaseOutcome::Optimal);
         prop_assert_eq!(p_out, PhaseOutcome::Optimal);
         let d_cert = certify_optimal(view, &d_state);
@@ -2150,68 +2018,10 @@ proptest! {
 }
 
 #[test]
-fn dual_cutoff_safety_masked_and_dual_tol_violations() {
+fn dual_cutoff_safety_rejects_dual_tol_violations() {
     let policy = Policy::new().with_scaling(crate::types::ScalingMode::Off);
 
-    // (a) Masked subproblem must NOT trigger Cutoff (both with rows and empty rows).
-    let mut bm = Model::builder();
-    let x0 = bm
-        .add_var(
-            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
-            10,
-        )
-        .expect("x0");
-    let x1 = bm
-        .add_var(
-            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
-            -100,
-        )
-        .expect("x1");
-    let _ = bm
-        .add_row_with_entries(
-            Interval::new(Endpoint::Finite(1), Endpoint::Finite(5)).expect("iv"),
-            &[(x0, 1), (x1, 1)],
-        )
-        .expect("r0");
-    let model = bm.build().expect("model");
-    let view = WorkingView::from_model(&model);
-    let mut mask = BitSet::new(3);
-    let _ = mask.insert(structural_col(x0));
-    let _ = mask.insert(Col::new(2)); // logical row 0
-    let (out, _, _, _) = run_dual(
-        view,
-        &policy,
-        RunLimits::unbounded().with_cutoff(0.0).expect("cut"),
-        ColumnView::Mask(&mask),
-    );
-    assert_eq!(out, PhaseOutcome::Optimal);
-
-    // Empty-row masked subproblem also skips cutoff.
-    let mut be = Model::builder();
-    let e0 = be
-        .add_var(
-            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
-            10,
-        )
-        .expect("e0");
-    let _ = be
-        .add_var(
-            Interval::new(Endpoint::Finite(0), Endpoint::Finite(5)).expect("iv"),
-            -100,
-        )
-        .expect("e1");
-    let em = be.build().expect("em");
-    let mut emask = BitSet::new(2);
-    let _ = emask.insert(structural_col(e0));
-    let (eout, _, _, _) = run_dual(
-        WorkingView::from_model(&em),
-        &policy,
-        RunLimits::unbounded().with_cutoff(-10.0).expect("cut"),
-        ColumnView::Mask(&emask),
-    );
-    assert_eq!(eout, PhaseOutcome::Optimal);
-
-    // (b) Slight dual_tol violation on unbounded column rejects safe_dual_lower_bound.
+    // Slight dual_tol violation on unbounded column rejects safe_dual_lower_bound.
     let mut bu = Model::builder();
     let ux = bu
         .add_var(
@@ -2286,7 +2096,7 @@ fn pivot_work_limit_keeps_basis_iterate_and_weights_consistent() {
         policy.pricing(),
         model.row_count(),
         col_u32,
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("weights");
     let mut ws = SimplexWorkspace::new();
@@ -2344,7 +2154,7 @@ fn pivot_work_limit_keeps_basis_iterate_and_weights_consistent() {
         )
         .expect("pivot completes transactionally");
     assert_eq!(out, crate::basis::PivotOutcome::Applied);
-    assert_eq!(ctrl2.stop_reason(), Some(StopKind::WorkBudget));
+    assert_eq!(ctrl2.check_stop(), Some(StopKind::WorkBudget));
     assert!(state.basis.partition().is_basic(structural_col(x0)));
 
     // Full solve_dual stopped by a tight work budget leaves basis/iterate consistent & warm-starts.
@@ -2353,7 +2163,7 @@ fn pivot_work_limit_keeps_basis_iterate_and_weights_consistent() {
         policy.pricing(),
         model.row_count(),
         col_u32,
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("w2");
     let mut ws2 = SimplexWorkspace::new();
@@ -2412,7 +2222,7 @@ fn primal_small_blocking_entry_reports_breakdown_not_dual_infeasible() {
         policy.pricing(),
         model.col_count(),
         col_u32,
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("weights");
     let mut ws = SimplexWorkspace::new();
@@ -2444,13 +2254,25 @@ fn primal_small_blocking_entry_reports_breakdown_not_dual_infeasible() {
     ws2.alpha.set(Position::new(0), -1e-10).expect("small");
     let phase_costs = IndexVec::try_constant(1, 0.0).expect("pc");
     let overlay = PerturbOverlay::new(0);
-    let (blocked, min_small_ratio) = super::primal_pricing::collect_primal_breakpoints(
-        &lp2,
-        &overlay,
+    let make_step_ctx =
+        |lp, overlay, phase_costs, entering, travel| super::primal::pricing::PrimalStepCtx {
+            lp,
+            overlay,
+            phase_costs,
+            entering,
+            travel,
+            rule: PricingRule::Weighted,
+            phase: super::primal::phase::PrimalPhase::PhaseTwo,
+            policy: &policy,
+        };
+    let e2 = super::primal::pricing::EnteringCol {
+        col: structural_col(LpCol::new(0)),
+        sign: 1.0,
+        rc: -1.0,
+    };
+    let (blocked, min_small_ratio) = super::primal::pricing::collect_primal_breakpoints(
+        &make_step_ctx(&lp2, &overlay, &phase_costs, e2, f64::INFINITY),
         &st2,
-        &phase_costs,
-        (1.0, f64::INFINITY),
-        &policy,
         &mut ws2,
     )
     .expect("collect");
@@ -2489,44 +2311,30 @@ fn primal_small_blocking_entry_reports_breakdown_not_dual_infeasible() {
     ws3.alpha.set(Position::new(1), -1.0).expect("large");
     let pc3 = IndexVec::try_constant(2, 0.0).expect("pc3");
     let ov3 = PerturbOverlay::new(0);
-    let entering = super::primal_pricing::EnteringCol {
+    let entering = super::primal::pricing::EnteringCol {
         col: structural_col(x3),
         sign: 1.0,
         rc: -1.0,
     };
-    let c_inf = super::primal_pricing::choose_primal_step(
-        &lp3,
-        &ov3,
+    let c_inf = super::primal::pricing::choose_primal_step(
+        make_step_ctx(&lp3, &ov3, &pc3, entering, f64::INFINITY),
         &st3,
-        &pc3,
-        entering,
-        f64::INFINITY,
-        PricingRule::Weighted,
-        super::primal_phase::PrimalPhase::PhaseTwo,
-        &policy,
         &mut ws3,
     )
     .expect("inf step");
     assert!(matches!(
         c_inf,
-        super::primal_pricing::PrimalStepChoice::SmallBlock
+        super::primal::pricing::PrimalStepChoice::SmallBlock
     ));
-    let c_fin = super::primal_pricing::choose_primal_step(
-        &lp3,
-        &ov3,
+    let c_fin = super::primal::pricing::choose_primal_step(
+        make_step_ctx(&lp3, &ov3, &pc3, entering, 1e11),
         &st3,
-        &pc3,
-        entering,
-        1e11,
-        PricingRule::Weighted,
-        super::primal_phase::PrimalPhase::PhaseTwo,
-        &policy,
         &mut ws3,
     )
     .expect("fin step");
     assert!(matches!(
         c_fin,
-        super::primal_pricing::PrimalStepChoice::SmallBlock
+        super::primal::pricing::PrimalStepChoice::SmallBlock
     ));
 }
 
@@ -2554,7 +2362,6 @@ fn empty_rows_cutoff_uses_safe_lower_bound_and_handles_cancellation() {
         WorkingView::from_model(&m_fin),
         &loose_tol_policy,
         RunLimits::unbounded().with_cutoff(0.0).expect("cut"),
-        ColumnView::All,
     );
     assert_eq!(out_fin, PhaseOutcome::Optimal);
 
@@ -2570,7 +2377,6 @@ fn empty_rows_cutoff_uses_safe_lower_bound_and_handles_cancellation() {
         WorkingView::from_model(&m_inf),
         &loose_tol_policy,
         RunLimits::unbounded().with_cutoff(0.0).expect("cut"),
-        ColumnView::All,
     );
     assert_eq!(out_inf, PhaseOutcome::Optimal);
 
@@ -2702,7 +2508,7 @@ fn primal_reset_after_stopped_pivot_invalidates_weights() {
         policy.pricing(),
         model.col_count(),
         col_u32,
-        policy.min_edge_weight(),
+        policy.min_edge_weight_checked(),
     )
     .expect("pw");
     let mut ws = SimplexWorkspace::new();
@@ -2731,7 +2537,7 @@ fn primal_reset_after_stopped_pivot_invalidates_weights() {
         pivot_alpha: 0.1,
         ref_norm_sq: 1e308,
     };
-    super::primal_phase::finish_primal_weights(ctx, &st, &mut pw, pivot, &mut ws, &mut ctrl_stop)
+    super::primal::phase::finish_primal_weights(ctx, &st, &mut pw, pivot, &mut ws, &mut ctrl_stop)
         .expect("invalidates cleanly without Err");
     assert!(
         pw.needs_init(model.col_count(), col_u32),
@@ -2755,6 +2561,11 @@ fn primal_reset_after_stopped_pivot_invalidates_weights() {
     );
     assert!(!pw.needs_init(model.col_count(), col_u32));
     let reset_err = pw.reset_primal(&lp, &st.basis, &mut ws, &policy, &mut ctrl_stop2);
-    assert_eq!(reset_err, Err(crate::types::Error::LimitReached));
+    assert_eq!(
+        reset_err,
+        Err(crate::types::Error::LimitReached(
+            crate::types::StopKind::WorkBudget
+        ))
+    );
     assert!(pw.needs_init(model.col_count(), col_u32));
 }

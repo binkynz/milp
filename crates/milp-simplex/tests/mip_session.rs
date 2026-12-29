@@ -13,7 +13,8 @@ use milp_simplex::basis::SolveScratch;
 use milp_simplex::cert::CertValue;
 use milp_simplex::lp::{Model, WorkingView};
 use milp_simplex::types::{
-    Col, EngineKind, Error, LpCol, LpRow, Policy, RunControl, RunLimits, ScalingMode, StopKind,
+    BoundError, Col, EngineKind, Error, LpCol, LpRow, Policy, RunControl, RunLimits, ScalingMode,
+    StopKind,
 };
 use milp_simplex::{LpOutcome, Session};
 
@@ -22,7 +23,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn iv(lo: Option<i64>, hi: Option<i64>) -> Result<Interval<i64>, Error> {
     let l = lo.map_or(Endpoint::Unbounded, Endpoint::Finite);
     let h = hi.map_or(Endpoint::Unbounded, Endpoint::Finite);
-    Interval::new(l, h).map_err(|_| Error::InvalidBound("invalid test interval"))
+    Interval::new(l, h).map_err(|_| Error::InvalidBound(BoundError::Inverted))
 }
 
 fn root_model() -> Result<(Model, LpCol, LpCol), Error> {
@@ -198,11 +199,11 @@ fn compact_rows_handles_reuse_without_intervening_solve() -> TestResult {
     let out0 = session.solve(&Execution::Inline, &mut ctrl)?;
     assert_eq!(out0.objective(), Some(&CertValue::from_i64(-2)));
 
-    // Deactivate c0 and compact WITHOUT an intervening solve, then add c1 reusing CutId(0).
+    // Deactivate c0 and compact WITHOUT an intervening solve, then add c1 with a fresh monotonic CutId.
     assert!(session.deactivate_row(c0)?);
     assert!(session.compact_rows().is_empty());
     let c1 = session.add_row(iv(None, Some(1))?, &[(x, 1), (y, 1)])?;
-    assert_eq!(c1, c0);
+    assert!(c1 > c0);
 
     // c1 (x + y <= 1) yields exact optimum -1, NOT stale c0 (-2).
     let out1 = session.solve(&Execution::Inline, &mut ctrl)?;
@@ -226,30 +227,31 @@ fn compact_rows_prevents_duplicate_cut_id_collision() -> TestResult {
     let out0 = session.solve(&Execution::Inline, &mut ctrl)?;
     assert_eq!(out0.objective(), Some(&CertValue::from_i64(-2)));
 
-    // Deactivate c0 and compact: c1 remaps from CutId(1) -> CutId(0); stale c0 becomes None.
+    // Deactivate c0 and compact: surviving c1 retains its monotonic CutId without recycling c0.
     assert!(session.deactivate_row(c0)?);
     let remap = session.compact_rows();
-    assert_eq!(remap.len(), 1);
-    assert_eq!(remap.first().copied(), Some((c1, c0)));
+    assert_eq!(remap, vec![(c1, c1)]);
 
     // Solve without adding more rows: surviving c1 must remain enforced (opt = -2).
     let out1 = session.solve(&Execution::Inline, &mut ctrl)?;
     assert_eq!(out1.objective(), Some(&CertValue::from_i64(-2)));
 
-    // Add c2 (x + y <= 1, opt = -1) at CutId(1) and ensure both rows stay aligned.
+    // Add c2 (x + y <= 1, opt = -1) with a strictly increasing CutId and verify alignment.
     let c2 = session.add_row(iv(None, Some(1))?, &[(x, 1), (y, 1)])?;
+    assert!(c2 > c1);
     let out2 = session.solve(&Execution::Inline, &mut ctrl)?;
     assert_eq!(out2.objective(), Some(&CertValue::from_i64(-1)));
 
     // Add c3 (x <= 10, inactive) then deactivate middle row (c2) and compact.
     let c3 = session.add_row(iv(None, Some(10))?, &[(x, 1)])?;
+    assert!(c3 > c2);
     let out_pre = session.solve(&Execution::Inline, &mut ctrl)?;
     assert_eq!(out_pre.objective(), Some(&CertValue::from_i64(-1)));
     assert!(session.deactivate_row(c2)?);
     let mid_remap = session.compact_rows();
-    assert_eq!(mid_remap, vec![(c0, c0), (c3, c2)]);
+    assert_eq!(mid_remap, vec![(c1, c1), (c3, c3)]);
 
-    // Surviving c1 (x + y <= 2) and remapped c3 (x <= 10) yield exact optimum -2.
+    // Surviving c1 (x + y <= 2) and c3 (x <= 10) yield exact optimum -2.
     let out_mid = session.solve(&Execution::Inline, &mut ctrl)?;
     assert_eq!(out_mid.objective(), Some(&CertValue::from_i64(-2)));
     Ok(())

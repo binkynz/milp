@@ -2,12 +2,18 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use milp_core::clock::{CancelToken, CounterFamily, Deadline, DetClock, Ops, Work};
+use milp_core::clock::{CancelToken, CounterFamily, Deadline, DetClock, Ops, Work, WorkMark};
 use milp_core::units::FiniteF64;
 
-use super::error::Error;
+use super::error::{Error, PolicyError};
 
-fn canonical_zero(v: f64) -> f64 {
+/// Normalizes `-0.0` to `+0.0`, leaving all other floating-point values unchanged.
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported as pub(crate) from crate::types"
+)]
+pub(crate) fn canonical_zero(v: f64) -> f64 {
     if v.total_cmp(&-0.0).is_eq() { 0.0 } else { v }
 }
 
@@ -96,13 +102,11 @@ impl RunLimits {
     }
 
     /// Returns a copy with validated finite `cutoff` set (`-0.0` normalized to `+0.0`).
-    ///
     /// # Errors
-    ///
     /// Returns [`Error::InvalidPolicy`] if `cutoff` is non-finite.
     pub fn with_cutoff(mut self, cutoff: f64) -> Result<Self, Error> {
         let valid = FiniteF64::new(canonical_zero(cutoff))
-            .map_err(|_| Error::InvalidPolicy("cutoff must be a finite f64"))?;
+            .map_err(|_| Error::InvalidPolicy(PolicyError::NonFiniteCutoff))?;
         self.cutoff = Some(valid);
         Ok(self)
     }
@@ -134,6 +138,40 @@ impl Tallies {
     }
 }
 
+/// Scoped child execution limits derived exclusively from a parent [`RunControl::child_limits`].
+///
+/// Deadlines are shifted relative to [`WorkMark::ZERO`] after intersecting any active clock-stack
+/// frames, iterations already consumed by the parent are subtracted, and parent/controller cancel
+/// tokens are combined so callers cannot accidentally pass raw parent [`RunLimits`] to a child
+/// clock starting at `0`.
+#[derive(Clone, Debug)]
+pub struct ChildLimits {
+    limits: RunLimits,
+    cancel: Option<CancelToken>,
+}
+
+impl ChildLimits {
+    /// Relative execution limits shifted to start at [`WorkMark::ZERO`].
+    #[must_use]
+    pub const fn limits(&self) -> RunLimits {
+        self.limits
+    }
+
+    /// Combined cooperative cancellation token, if the parent clock or controller carried one.
+    #[must_use]
+    pub const fn cancel(&self) -> Option<&CancelToken> {
+        self.cancel.as_ref()
+    }
+
+    /// Returns a copy without the inherited iteration limit (for single exact certification solves
+    /// triggered after an iteration-limited loop stops).
+    #[must_use]
+    pub fn without_iter_limit(mut self) -> Self {
+        self.limits.iter_limit = None;
+        self
+    }
+}
+
 /// Cooperative deterministic execution controller wrapping a mutable [`DetClock`].
 #[derive(Debug)]
 pub struct RunControl<'a> {
@@ -156,6 +194,61 @@ impl<'a> RunControl<'a> {
             tallies: Tallies::default(),
             stop: None,
         }
+    }
+
+    /// Creates a child controller borrowing a fresh worker `clock` under scoped [`ChildLimits`].
+    pub fn from_child(clock: &'a mut DetClock, child: &'a ChildLimits) -> Self {
+        Self {
+            clock,
+            limits: child.limits,
+            ceiling: None,
+            cancel: child.cancel.as_ref(),
+            tallies: Tallies::default(),
+            stop: None,
+        }
+    }
+
+    /// Derives relative [`ChildLimits`] from remaining limits, clock-stack frames, iteration
+    /// budget, and combined cancellation token.
+    ///
+    /// # Errors
+    /// Propagates [`Error::InvalidPolicy`] if the parent cutoff fails validation.
+    pub fn child_limits(&self) -> Result<ChildLimits, Error> {
+        let now = self.clock.now();
+        let min_w = |a: Option<Work>, b: Option<Work>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        let mut limits = RunLimits::unbounded();
+        if let Some(iter_limit) = self.limits.iter_limit() {
+            limits = limits.with_iter_limit(iter_limit.saturating_sub(self.tallies.iterations));
+        }
+        let stack = self.clock.stack();
+        if let Some(rem) = min_w(
+            self.limits.budget_deadline().remaining(now),
+            stack.current_budget_remaining(),
+        ) {
+            limits = limits.with_budget_deadline(Deadline::at(WorkMark::ZERO.saturating_add(rem)));
+        }
+        let frame_stop = stack
+            .current_stop_deadline()
+            .map(|d| d.saturating_since(now));
+        if let Some(rem) = min_w(self.limits.stop_deadline().remaining(now), frame_stop) {
+            limits = limits.with_stop_deadline(Deadline::at(WorkMark::ZERO.saturating_add(rem)));
+        }
+        if let Some(cutoff) = self.limits.cutoff() {
+            limits = limits.with_cutoff(cutoff.get())?;
+        }
+        let cancel = match (self.clock.cancel_token(), self.cancel) {
+            (Some(a), Some(b)) => {
+                let (a, b) = (a.clone(), b.clone());
+                Some(CancelToken::with_hook(move || {
+                    a.is_cancelled() || b.is_cancelled()
+                }))
+            }
+            (a, b) => a.or(b).cloned(),
+        };
+        Ok(ChildLimits { limits, cancel })
     }
 
     /// Attaches a shared atomic race ceiling compared against `clock.now().get()`.
@@ -259,6 +352,65 @@ impl<'a> RunControl<'a> {
         !self.is_stopped()
     }
 
+    /// Charges `ops` in `family`, returning `Err(Error::LimitReached(stop))` if a limit fired.
+    /// # Errors
+    /// Returns [`Error::LimitReached`] with the exact active [`StopKind`] once stopped.
+    pub fn charge_ops_or_stop(&mut self, family: CounterFamily, ops: Ops) -> Result<(), Error> {
+        let _ = self.record(family, ops);
+        match self.check_stop() {
+            Some(stop) => Err(Error::LimitReached(stop)),
+            None => Ok(()),
+        }
+    }
+
+    /// Charges `work` in `family` by converting via the clock's configured family rate.
+    pub fn charge_work(&mut self, family: CounterFamily, work: Work) -> Work {
+        if work.is_zero() {
+            return Work::ZERO;
+        }
+        let rate = u64::from(self.clock.weights().rate(family));
+        let ops = if rate == 0 {
+            work.get()
+        } else {
+            work.get().div_ceil(rate)
+        };
+        self.record(family, Ops::new(ops))
+    }
+
+    /// Runs an exact-arithmetic closure with a step cap derived from `remaining_ops(family)` and
+    /// unconditionally charges all accumulated operations before propagating any error.
+    /// # Errors
+    /// Returns [`Error::LimitReached`] if stopped before/after `run`, or delegates via `map_err`.
+    pub fn with_exact_ops<T, E>(
+        &mut self,
+        family: CounterFamily,
+        is_limit: impl FnOnce(&E) -> bool,
+        run: impl FnOnce(Option<u64>, &mut dyn FnMut(u64)) -> Result<T, E>,
+        map_err: impl FnOnce(E, StopKind) -> Error,
+    ) -> Result<T, Error> {
+        if let Some(stop) = self.check_stop() {
+            return Err(Error::LimitReached(stop));
+        }
+        let rem_ops = self.remaining_ops(family);
+        let mut ops = 0_u64;
+        let mut counter = |delta: u64| ops = ops.saturating_add(delta);
+        let res = run(rem_ops, &mut counter);
+        let hit_limit = res.as_ref().err().is_some_and(is_limit);
+        let charged = match (hit_limit, rem_ops) {
+            (true, Some(limit)) => ops.max(limit),
+            _ => ops,
+        };
+        let _ = self.record(family, Ops::new(charged));
+        let stop = self.check_stop();
+        match res {
+            Ok(val) => match stop {
+                Some(kind) => Err(Error::LimitReached(kind)),
+                None => Ok(val),
+            },
+            Err(err) => Err(map_err(err, stop.unwrap_or(StopKind::WorkStop))),
+        }
+    }
+
     /// Increments `tallies.iterations` **before** checking `iterations >= iter_limit`.
     ///
     /// Call after completing an iteration (so `with_iter_limit(2)` returns `Ok(())` on call 1
@@ -270,10 +422,9 @@ impl<'a> RunControl<'a> {
     /// Returns [`Error::LimitReached`] if any stop condition is triggered.
     pub fn record_iteration(&mut self) -> Result<(), Error> {
         self.tallies.iterations = self.tallies.iterations.saturating_add(1);
-        if self.is_stopped() {
-            Err(Error::LimitReached)
-        } else {
-            Ok(())
+        match self.check_stop() {
+            Some(kind) => Err(Error::LimitReached(kind)),
+            None => Ok(()),
         }
     }
 
@@ -291,10 +442,9 @@ impl<'a> RunControl<'a> {
         {
             self.stop = Some(StopKind::Cutoff);
         }
-        if self.is_stopped() {
-            Err(Error::LimitReached)
-        } else {
-            Ok(())
+        match self.check_stop() {
+            Some(kind) => Err(Error::LimitReached(kind)),
+            None => Ok(()),
         }
     }
 
@@ -308,30 +458,35 @@ impl<'a> RunControl<'a> {
     /// ceiling, or `None` when unbounded.
     #[must_use]
     pub fn remaining_factor_ops(&self) -> Option<u64> {
-        let rate = u64::from(self.clock.weights().rate(CounterFamily::Factorisation));
+        self.remaining_ops(CounterFamily::Factorisation)
+    }
+
+    /// Remaining operations in `family` before the tightest deadline, frame, or race ceiling.
+    #[must_use]
+    pub fn remaining_ops(&self, family: CounterFamily) -> Option<u64> {
+        let rate = u64::from(self.clock.weights().rate(family));
         if rate == 0 {
             return None;
         }
         let now = self.clock.now();
-        let mut rem = self
-            .limits
-            .budget_deadline
-            .tighten(self.limits.stop_deadline)
-            .remaining(now)
-            .map(Work::get);
-        if let Some(frame_budget) = self.clock.stack().current_budget_remaining() {
-            let b_rem = frame_budget.get();
-            rem = Some(rem.map_or(b_rem, |cur| cur.min(b_rem)));
-        }
-        if let Some(frame_stop) = self.clock.stack().current_stop_deadline() {
-            let s_rem = frame_stop.saturating_since(now).get();
-            rem = Some(rem.map_or(s_rem, |cur| cur.min(s_rem)));
-        }
-        if let Some(cap) = self.ceiling {
-            let c_rem = cap.load(Ordering::Acquire).saturating_sub(now.get());
-            rem = Some(rem.map_or(c_rem, |cur| cur.min(c_rem)));
-        }
-        rem.map(|w| w.div_ceil(rate))
+        let stack = self.clock.stack();
+        [
+            self.limits
+                .budget_deadline
+                .tighten(self.limits.stop_deadline)
+                .remaining(now)
+                .map(Work::get),
+            stack.current_budget_remaining().map(Work::get),
+            stack
+                .current_stop_deadline()
+                .map(|d| d.saturating_since(now).get()),
+            self.ceiling
+                .map(|cap| cap.load(Ordering::Acquire).saturating_sub(now.get())),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|w| w.div_ceil(rate))
     }
 
     /// Consumes the controller and returns accumulated [`Tallies`].

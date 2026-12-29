@@ -192,22 +192,31 @@ pub(super) fn sweep_lower_transpose(
     Ok(())
 }
 
+/// Immutable borrowed inputs for [`extract_tableau_row_impl`].
+#[derive(Clone, Copy)]
+pub(super) struct TableauRowCtx<'a> {
+    pub(super) factor: &'a Factorization,
+    pub(super) lp: &'a ScaledLp,
+    pub(super) partition: &'a Partition,
+    pub(super) precision: FactorPrecision,
+    pub(super) zero_tol: f64,
+}
+
 /// Computes `(B^{-1} A_N)[pos, :]` via unit `e_pos` `BTRAN` and sparse row-transpose pass.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit reusable workspace avoids hidden heap allocation"
-)]
 pub(super) fn extract_tableau_row_impl(
-    factor: &Factorization,
-    lp: &ScaledLp,
-    partition: &Partition,
+    ctx: TableauRowCtx<'_>,
     pos: Position,
-    precision: FactorPrecision,
-    zero_tol: f64,
     out: &mut Scattered<Col, f64>,
     scratch: &mut SolveScratch,
     control: &mut RunControl<'_>,
 ) -> Result<(), Error> {
+    let TableauRowCtx {
+        factor,
+        lp,
+        partition,
+        precision,
+        zero_tol,
+    } = ctx;
     let dim = factor.dim();
     let var_count = lp.var_count();
     let col_count = var_count

@@ -33,7 +33,10 @@ impl PresolvePass for SingletonRow {
             if let Some(stop) = control.check_stop() {
                 return Ok(ControlFlow::Break(PresolveTerminal::Stopped(stop)));
             }
-            let row = LpRow::new(u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?);
+            let row = LpRow::new(crate::types::checked_u32(
+                idx,
+                milp_core::index::TableKind::Rows,
+            )?);
             if !state.is_row_active(row) {
                 continue;
             }

@@ -62,37 +62,17 @@ pub(super) fn certify_phase_outcome(
 
 /// Unscales all structural primal values when every entry is finite.
 pub(super) fn unscale_primal_vec(
-    view: WorkingView<'_>,
     scaling: &Scaling,
     state: &EngineState,
 ) -> Option<IndexVec<LpCol, f64>> {
-    let mut out = IndexVec::with_capacity(view.model().var_count());
-    for lp_col in view.model().all_var_bounds().keys() {
-        let scaled = *state.iterate.primal.get(structural_col(lp_col))?;
-        let val = scaling.unscale_primal(lp_col, scaled)?;
-        if !val.is_finite() {
-            return None;
-        }
-        out.push(val).ok()?;
-    }
-    Some(out)
+    scaling.unscale_primal_vec(&state.iterate.primal)
 }
 
 pub(super) fn unscale_dual_vec(
-    view: WorkingView<'_>,
     scaling: &Scaling,
     state: &EngineState,
 ) -> Option<IndexVec<LpRow, f64>> {
-    let mut out = IndexVec::with_capacity(view.model().row_count());
-    for lp_row in view.model().all_row_bounds().keys() {
-        let scaled = *state.iterate.dual.get(lp_row)?;
-        let val = scaling.unscale_dual(lp_row, scaled)?;
-        if !val.is_finite() {
-            return None;
-        }
-        out.push(val).ok()?;
-    }
-    Some(out)
+    scaling.unscale_dual_vec(&state.iterate.dual)
 }
 
 pub(super) fn reconstruct_vec<K: Key>(
@@ -128,26 +108,8 @@ fn build_stopped(
     control: &mut RunControl<'_>,
 ) -> Result<LpOutcome, Error> {
     let dual_bound = try_exact_dual_bound(view, scaling, state, control)?;
-    let primal = unscale_primal_vec(view, scaling, state);
-    Ok(LpOutcome::Stopped {
-        kind,
-        dual_bound,
-        primal,
-    })
-}
-
-fn stopped_on_limit(
-    view: WorkingView<'_>,
-    scaling: &Scaling,
-    state: &EngineState,
-    control: &mut RunControl<'_>,
-) -> Result<CertResolution, Error> {
-    match control.stop_reason().or_else(|| control.check_stop()) {
-        Some(kind) => Ok(CertResolution::Done(build_stopped(
-            view, scaling, state, kind, control,
-        )?)),
-        None => Err(Error::LimitReached),
-    }
+    let primal = unscale_primal_vec(scaling, state);
+    Ok(LpOutcome::stopped(kind, dual_bound, primal))
 }
 
 fn certify_optimal(
@@ -166,7 +128,11 @@ fn certify_optimal(
         Ok(Some(cert)) => return Ok(CertResolution::Done(LpOutcome::Optimal(cert))),
         Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
         Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
-        Err(Error::LimitReached) => return stopped_on_limit(view, scaling, state, control),
+        Err(Error::LimitReached(kind)) => {
+            return Ok(CertResolution::Done(build_stopped(
+                view, scaling, state, kind, control,
+            )?));
+        }
         Err(err) => return Err(err),
     }
     if let Some(res) = try_recon_optimal(view, scaling, state, ReconMode::Dyadic)? {
@@ -212,8 +178,8 @@ fn try_recon_optimal(
     mode: ReconMode,
 ) -> Result<Option<CertResolution>, Error> {
     let (Some(p_f64), Some(d_f64)) = (
-        unscale_primal_vec(view, scaling, state),
-        unscale_dual_vec(view, scaling, state),
+        unscale_primal_vec(scaling, state),
+        unscale_dual_vec(scaling, state),
     ) else {
         return Ok(None);
     };
@@ -266,7 +232,11 @@ fn certify_infeasible(
             Ok(Some(cert)) => return Ok(CertResolution::Done(LpOutcome::Infeasible(cert))),
             Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
             Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
-            Err(Error::LimitReached) => return stopped_on_limit(view, scaling, state, control),
+            Err(Error::LimitReached(kind)) => {
+                return Ok(CertResolution::Done(build_stopped(
+                    view, scaling, state, kind, control,
+                )?));
+            }
             Err(err) => return Err(err),
         }
     }
@@ -328,7 +298,11 @@ fn certify_unbounded(
             Ok(Some(cert)) => return Ok(CertResolution::Done(LpOutcome::Unbounded(cert))),
             Ok(None) | Err(Error::SingularBasis | Error::NumericalFailure { .. }) => {}
             Err(Error::ExactOverflow) => return Ok(CertResolution::ExactOverflow),
-            Err(Error::LimitReached) => return stopped_on_limit(view, scaling, state, control),
+            Err(Error::LimitReached(kind)) => {
+                return Ok(CertResolution::Done(build_stopped(
+                    view, scaling, state, kind, control,
+                )?));
+            }
             Err(err) => return Err(err),
         }
     }
@@ -347,7 +321,7 @@ fn try_recon_unbounded(
     hint: &[(LpCol, f64)],
     mode: ReconMode,
 ) -> Result<Option<CertResolution>, Error> {
-    let Some(base_f64) = unscale_primal_vec(view, scaling, state) else {
+    let Some(base_f64) = unscale_primal_vec(scaling, state) else {
         return Ok(None);
     };
     let Some(base_point) = reconstruct_vec(&base_f64, mode) else {

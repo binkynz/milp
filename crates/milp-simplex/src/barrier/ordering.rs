@@ -1,6 +1,11 @@
 //! Deterministic approximate minimum-degree (AMD) fill-reducing ordering, shared priority
 //! queue, and dense-column splitting (`DenseSplit`) for the barrier normal equations `A D A^T`.
 
+pub(super) mod amf;
+pub(super) mod cost;
+mod graph;
+pub(super) mod nd;
+
 use core::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -8,7 +13,7 @@ use milp_core::clock::{CounterFamily, Ops};
 use milp_core::index::BitSet;
 use milp_core::util::usize_to_u64;
 
-use super::ordering_graph::{QuotientGraph, QuotientScratch};
+use self::graph::{QuotientGraph, QuotientScratch};
 use super::standard::{StandardForm, StdCol};
 use crate::types::{Error, RunControl};
 
@@ -49,9 +54,7 @@ pub(super) fn charge_if_large(
     if *ops_acc >= threshold {
         let charge = *ops_acc;
         *ops_acc = 0;
-        if !control.charge_ops(family, Ops::new(charge)) {
-            return Err(Error::LimitReached);
-        }
+        control.charge_ops_or_stop(family, Ops::new(charge))?;
     }
     Ok(())
 }
@@ -212,7 +215,8 @@ impl DenseSplit {
         min_col_nnz: usize,
         max_dense_cols: usize,
     ) -> Result<Self, Error> {
-        let col_u32 = u32::try_from(std_lp.col_count()).map_err(|_| Error::DimensionMismatch)?;
+        let col_u32 =
+            crate::types::checked_u32(std_lp.col_count(), milp_core::index::TableKind::Columns)?;
         if std_lp.row_count < min_rows || max_dense_cols == 0 {
             return Ok(Self::empty(col_u32));
         }
@@ -232,7 +236,7 @@ impl DenseSplit {
         cols.sort_unstable();
         let mut mask = BitSet::new(col_u32);
         for &idx in &cols {
-            let raw = u32::try_from(idx).map_err(|_| Error::DimensionMismatch)?;
+            let raw = crate::types::checked_u32(idx, milp_core::index::TableKind::Columns)?;
             let _ = mask.insert(StdCol::new(raw));
         }
         Ok(Self { cols, mask })
@@ -310,8 +314,8 @@ impl ScoreQueue {
             }
             charge_if_large(&mut ops_acc, 4096, CounterFamily::Factorisation, control)?;
         }
-        if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
-            return Err(Error::LimitReached);
+        if ops_acc > 0 {
+            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
         }
         Ok(())
     }
@@ -373,17 +377,15 @@ pub(super) fn run_quotient_ordering(
         if ops_acc >= 512 || step.trailing_zeros() >= 5 {
             let charge = ops_acc.max(1);
             ops_acc = 0;
-            if !control.charge_ops(CounterFamily::Factorisation, Ops::new(charge)) {
-                return Err(Error::LimitReached);
-            }
+            control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(charge))?;
         }
     }
     for &(_, hub) in &postponed {
         *inv_perm.get_mut(hub).ok_or(Error::DimensionMismatch)? = perm.len();
         perm.push(hub);
     }
-    if ops_acc > 0 && !control.charge_ops(CounterFamily::Factorisation, Ops::new(ops_acc)) {
-        return Err(Error::LimitReached);
+    if ops_acc > 0 {
+        control.charge_ops_or_stop(CounterFamily::Factorisation, Ops::new(ops_acc))?;
     }
 
     Ordering::new(perm, inv_perm)

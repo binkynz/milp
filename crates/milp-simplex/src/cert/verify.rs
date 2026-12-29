@@ -1,39 +1,11 @@
 //! Generic exact LP residual, optimality, Farkas, and unbounded-ray verifiers over [`CertScalar`].
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use milp_core::domain::{Endpoint, Interval, ObjSense};
-use milp_core::index::IndexVec;
+use milp_core::index::{BitSet, IndexVec, TableKind};
 
-#[cfg(feature = "bigint")]
-use super::value::{lift_pairs_big, lift_vec_big};
-use super::value::{narrow_pairs, narrow_vec};
 use super::{CertScalar, CertValue, ExactResiduals};
 use crate::lp::WorkingView;
-use crate::types::{Coeff, Error, LpCol, LpRow};
-
-/// Attempts a fast 384-bit [`milp_exact::value::Value`] computation, escalating to
-/// [`milp_exact::Rational`] strictly on `None` input or `Error::ExactOverflow`.
-fn escalate<T>(
-    small_attempt: impl FnOnce() -> Result<Option<Result<T, Error>>, Error>,
-    #[cfg(feature = "bigint")] big_attempt: impl FnOnce() -> Result<T, Error>,
-) -> Result<T, Error> {
-    if let Some(res) = small_attempt()? {
-        match res {
-            Ok(val) => return Ok(val),
-            Err(Error::ExactOverflow) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    #[cfg(feature = "bigint")]
-    {
-        big_attempt()
-    }
-    #[cfg(not(feature = "bigint"))]
-    {
-        Err(Error::ExactOverflow)
-    }
-}
+use crate::types::{CertError, Coeff, Error, LpCol, LpRow, checked_u32};
 
 fn exact_primal_activity<S: CertScalar>(
     view: WorkingView<'_>,
@@ -152,10 +124,10 @@ pub fn exact_objective(
     view: WorkingView<'_>,
     primal: &IndexVec<LpCol, CertValue>,
 ) -> Result<CertValue, Error> {
-    escalate(
-        || Ok(narrow_vec(primal)?.map(|p| exact_objective_with(view, &p))),
+    CertValue::escalate(
+        || Ok(CertValue::narrow_vec(primal)?.map(|p| exact_objective_with(view, &p))),
         #[cfg(feature = "bigint")]
-        || exact_objective_with(view, &lift_vec_big(primal)?),
+        || exact_objective_with(view, &CertValue::lift_vec(primal)?),
     )
 }
 
@@ -242,15 +214,23 @@ pub fn exact_residuals(
     primal: &IndexVec<LpCol, CertValue>,
     dual: &IndexVec<LpRow, CertValue>,
 ) -> Result<ExactResiduals, Error> {
-    escalate(
+    CertValue::escalate(
         || {
-            Ok(match (narrow_vec(primal)?, narrow_vec(dual)?) {
-                (Some(p), Some(d)) => Some(verify_optimality_with(view, &p, &d)),
-                _ => None,
-            })
+            Ok(
+                match (CertValue::narrow_vec(primal)?, CertValue::narrow_vec(dual)?) {
+                    (Some(p), Some(d)) => Some(verify_optimality_with(view, &p, &d)),
+                    _ => None,
+                },
+            )
         },
         #[cfg(feature = "bigint")]
-        || verify_optimality_with(view, &lift_vec_big(primal)?, &lift_vec_big(dual)?),
+        || {
+            verify_optimality_with(
+                view,
+                &CertValue::lift_vec(primal)?,
+                &CertValue::lift_vec(dual)?,
+            )
+        },
     )
 }
 
@@ -259,23 +239,25 @@ fn verify_farkas_with<S: CertScalar>(
     dual_ray: &[(LpRow, S)],
 ) -> Result<CertValue, Error> {
     let model = view.model();
+    let row_u32 = checked_u32(model.row_count(), TableKind::Rows)?;
+    let col_u32 = checked_u32(model.var_count(), TableKind::Columns)?;
     let mut margin = S::zero();
-    let mut seen = BTreeSet::new();
-    let mut neg_aty: BTreeMap<LpCol, S> = BTreeMap::new();
+    let mut seen: BitSet<LpRow> = BitSet::new(row_u32);
+    let mut neg_aty = IndexVec::try_constant(model.var_count(), S::zero())?;
+    let mut touched_seen: BitSet<LpCol> = BitSet::new(col_u32);
+    let mut touched_cols = Vec::new();
     for (row, y) in dual_ray {
         if row.index() >= model.row_count() {
             return Err(Error::DimensionMismatch);
         }
         if !seen.insert(*row) {
-            return Err(Error::InvalidCertificate("duplicate row in farkas ray"));
+            return Err(Error::InvalidCertificate(CertError::DuplicateRow));
         }
         if y.is_zero() {
             continue;
         }
         let term = dual_interval_term(y, &view.row_bounds(*row).ok_or(Error::DimensionMismatch)?)?
-            .ok_or(Error::InvalidCertificate(
-                "farkas ray lacks finite row bound",
-            ))?;
+            .ok_or(Error::InvalidCertificate(CertError::MissingRowBound))?;
         margin = margin.checked_add(&term).ok_or(Error::ExactOverflow)?;
         let (cols, coeffs) = view.row_entries(*row).ok_or(Error::DimensionMismatch)?;
         for (&col, &coeff) in cols.iter().zip(coeffs) {
@@ -285,23 +267,25 @@ fn verify_farkas_with<S: CertScalar>(
             let delta = S::from_i64(coeff.get())
                 .checked_mul(y)
                 .ok_or(Error::ExactOverflow)?;
-            let entry = neg_aty.entry(col).or_insert_with(S::zero);
+            if touched_seen.insert(col) {
+                touched_cols.push(col);
+            }
+            let entry = neg_aty.get_mut(col).ok_or(Error::DimensionMismatch)?;
             *entry = entry.checked_sub(&delta).ok_or(Error::ExactOverflow)?;
         }
     }
-    for (col, r) in &neg_aty {
+    for col in touched_cols {
+        let r = neg_aty.get(col).ok_or(Error::DimensionMismatch)?;
         if r.is_zero() {
             continue;
         }
-        let term = dual_interval_term(r, &view.var_bounds(*col).ok_or(Error::DimensionMismatch)?)?
-            .ok_or(Error::InvalidCertificate(
-                "farkas reduced ray lacks finite column bound",
-            ))?;
+        let term = dual_interval_term(r, &view.var_bounds(col).ok_or(Error::DimensionMismatch)?)?
+            .ok_or(Error::InvalidCertificate(CertError::MissingColBound))?;
         margin = margin.checked_add(&term).ok_or(Error::ExactOverflow)?;
     }
     if !margin.is_positive() {
         return Err(Error::InvalidCertificate(
-            "farkas margin is not strictly positive",
+            CertError::NonPositiveFarkasMargin,
         ));
     }
     Ok(margin.to_cert_value())
@@ -311,10 +295,10 @@ pub(super) fn verify_farkas(
     view: WorkingView<'_>,
     dual_ray: &[(LpRow, CertValue)],
 ) -> Result<CertValue, Error> {
-    escalate(
-        || Ok(narrow_pairs(dual_ray).map(|s| verify_farkas_with(view, &s))),
+    CertValue::escalate(
+        || Ok(CertValue::narrow_pairs(dual_ray).map(|s| verify_farkas_with(view, &s))),
         #[cfg(feature = "bigint")]
-        || verify_farkas_with(view, &lift_pairs_big(dual_ray)),
+        || verify_farkas_with(view, &CertValue::lift_pairs(dual_ray)),
     )
 }
 
@@ -334,9 +318,7 @@ fn verify_unbounded_with<S: CertScalar>(
     for (col, x) in base_point.iter() {
         if !interval_violation(x, &view.var_bounds(col).ok_or(Error::DimensionMismatch)?)?.is_zero()
         {
-            return Err(Error::InvalidCertificate(
-                "base point violates variable bound",
-            ));
+            return Err(Error::InvalidCertificate(CertError::BasePointVarBound));
         }
     }
     for row in model.all_row_bounds().keys() {
@@ -347,11 +329,15 @@ fn verify_unbounded_with<S: CertScalar>(
         )?
         .is_zero()
         {
-            return Err(Error::InvalidCertificate("base point violates row bound"));
+            return Err(Error::InvalidCertificate(CertError::BasePointRowBound));
         }
     }
-    let mut seen = BTreeSet::new();
-    let mut row_dirs: BTreeMap<LpRow, S> = BTreeMap::new();
+    let col_u32 = checked_u32(model.var_count(), TableKind::Columns)?;
+    let row_u32 = checked_u32(model.row_count(), TableKind::Rows)?;
+    let mut seen: BitSet<LpCol> = BitSet::new(col_u32);
+    let mut row_dirs = IndexVec::try_constant(model.row_count(), S::zero())?;
+    let mut touched_seen: BitSet<LpRow> = BitSet::new(row_u32);
+    let mut touched_rows = Vec::new();
     let mut min_rate = S::zero();
     let mut has_nonzero = false;
     for (col, d) in ray {
@@ -359,18 +345,14 @@ fn verify_unbounded_with<S: CertScalar>(
             return Err(Error::DimensionMismatch);
         }
         if !seen.insert(*col) {
-            return Err(Error::InvalidCertificate(
-                "duplicate column in recession ray",
-            ));
+            return Err(Error::InvalidCertificate(CertError::DuplicateCol));
         }
         if d.is_zero() {
             continue;
         }
         has_nonzero = true;
         if violates_ray_bound(d, &view.var_bounds(*col).ok_or(Error::DimensionMismatch)?) {
-            return Err(Error::InvalidCertificate(
-                "ray violates finite column bound",
-            ));
+            return Err(Error::InvalidCertificate(CertError::RayCrossesColBound));
         }
         let c_min = view.min_var_obj(*col).ok_or(Error::DimensionMismatch)?;
         if !c_min.is_zero() {
@@ -387,24 +369,26 @@ fn verify_unbounded_with<S: CertScalar>(
             let delta = S::from_i64(coeff.get())
                 .checked_mul(d)
                 .ok_or(Error::ExactOverflow)?;
-            let entry = row_dirs.entry(row).or_insert_with(S::zero);
+            if touched_seen.insert(row) {
+                touched_rows.push(row);
+            }
+            let entry = row_dirs.get_mut(row).ok_or(Error::DimensionMismatch)?;
             *entry = entry.checked_add(&delta).ok_or(Error::ExactOverflow)?;
         }
     }
     if !has_nonzero {
-        return Err(Error::InvalidCertificate("recession ray is zero"));
+        return Err(Error::InvalidCertificate(CertError::ZeroRay));
     }
-    for (row, dir) in &row_dirs {
+    for row in touched_rows {
+        let dir = row_dirs.get(row).ok_or(Error::DimensionMismatch)?;
         if !dir.is_zero()
-            && violates_ray_bound(dir, &view.row_bounds(*row).ok_or(Error::DimensionMismatch)?)
+            && violates_ray_bound(dir, &view.row_bounds(row).ok_or(Error::DimensionMismatch)?)
         {
-            return Err(Error::InvalidCertificate("ray violates finite row bound"));
+            return Err(Error::InvalidCertificate(CertError::RayCrossesRowBound));
         }
     }
     if !min_rate.is_negative() {
-        return Err(Error::InvalidCertificate(
-            "ray objective rate does not improve",
-        ));
+        return Err(Error::InvalidCertificate(CertError::NonImprovingRay));
     }
     Ok(orient_sense(view.sense(), &min_rate)?.to_cert_value())
 }
@@ -414,14 +398,25 @@ pub(super) fn verify_unbounded(
     base_point: &IndexVec<LpCol, CertValue>,
     ray: &[(LpCol, CertValue)],
 ) -> Result<CertValue, Error> {
-    escalate(
+    CertValue::escalate(
         || {
-            Ok(match (narrow_vec(base_point)?, narrow_pairs(ray)) {
-                (Some(b), Some(r)) => Some(verify_unbounded_with(view, &b, &r)),
-                _ => None,
-            })
+            Ok(
+                match (
+                    CertValue::narrow_vec(base_point)?,
+                    CertValue::narrow_pairs(ray),
+                ) {
+                    (Some(b), Some(r)) => Some(verify_unbounded_with(view, &b, &r)),
+                    _ => None,
+                },
+            )
         },
         #[cfg(feature = "bigint")]
-        || verify_unbounded_with(view, &lift_vec_big(base_point)?, &lift_pairs_big(ray)),
+        || {
+            verify_unbounded_with(
+                view,
+                &CertValue::lift_vec(base_point)?,
+                &CertValue::lift_pairs(ray),
+            )
+        },
     )
 }

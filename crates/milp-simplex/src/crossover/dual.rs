@@ -3,12 +3,12 @@
 
 use milp_core::util::f64_max;
 
-use super::crossover::{BOUND_PUSH_REL, CrossoverOutcome};
-use super::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
-use super::pricing::price_row_transpose;
-use super::{ColumnView, EngineState, SimplexWorkspace, SolveContext};
+use super::{BOUND_PUSH_REL, CrossoverOutcome};
 use crate::basis::{Basis, RepairMode, Status};
 use crate::lp::ScaledRange;
+use crate::simplex::pivot::{PivotOutcome, PivotRequest, apply_pivot_tx};
+use crate::simplex::pricing::price_row_transpose;
+use crate::simplex::{EngineState, SimplexWorkspace, SolveContext};
 use crate::types::{Col, ColumnKind, Error, Position, RunControl, classify_col};
 
 const DUAL_PUSH_REL: f64 = 1e-5;
@@ -72,7 +72,7 @@ pub(super) fn swap_fixed_logicals(
         state
             .basis
             .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
-        price_row_transpose(lp, &ws.rho, &mut ws.work_row, ColumnView::All, control)?;
+        price_row_transpose(lp, &ws.rho, &mut ws.work_row, control)?;
 
         let mut best: Option<(f64, Col)> = None;
         for &col in ws.work_row.touched() {
@@ -271,7 +271,7 @@ pub(super) fn dual_push(
             state
                 .basis
                 .btran_with(&ws.unit, &mut ws.rho, ctx.policy, &mut ws.solve, control)?;
-            price_row_transpose(lp, &ws.rho, &mut ws.work_row, ColumnView::All, control)?;
+            price_row_transpose(lp, &ws.rho, &mut ws.work_row, control)?;
             let expected_pivot = ws.work_row.get(entering).ok_or(Error::DimensionMismatch)?;
             let piv = ws.alpha.get(leave.pos).ok_or(Error::DimensionMismatch)?;
             let dual_step = rc_e / piv;
