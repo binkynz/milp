@@ -294,8 +294,8 @@ pub(super) fn ftran_lower_and_etas(
         return Err(Error::DimensionMismatch);
     }
     let mut reach = Reach::new(marks, work);
-    dfs.load(rhs, &factor.row_perm.inv)?;
-    if dfs.should_skip_dfs() || !reach.search(factor.lower.by_col(), dfs)? {
+    dfs.load(rhs, &factor.core.row_perm.inv)?;
+    if dfs.should_skip_dfs() || !reach.search(factor.core.lower.by_col(), dfs)? {
         reach.densify(&dfs.seeds)?;
         sweep_lower(factor, reach.work)?;
         for eta in factor.etas.iter() {
@@ -303,7 +303,7 @@ pub(super) fn ftran_lower_and_etas(
         }
         return Ok(false);
     }
-    reach.eliminate(&dfs.order, factor.lower.by_col(), None)?;
+    reach.eliminate(&dfs.order, factor.core.lower.by_col(), None)?;
     for eta in factor.etas.iter() {
         reach.eta_forward(eta)?;
     }
@@ -394,8 +394,8 @@ fn ftran_core(
     }
     let res = (|| {
         let mut reach = Reach::new(out, work);
-        dfs.load(rhs, &factor.row_perm.inv)?;
-        if dfs.should_skip_dfs() || !reach.search(factor.lower.by_col(), dfs)? {
+        dfs.load(rhs, &factor.core.row_perm.inv)?;
+        if dfs.should_skip_dfs() || !reach.search(factor.core.lower.by_col(), dfs)? {
             reach.densify(&dfs.seeds)?;
             sweep_lower(factor, reach.work)?;
             for eta in factor.etas.iter() {
@@ -405,9 +405,13 @@ fn ftran_core(
                 spike_cache.capture_from(*col, *factor_gen, false, reach.marks, reach.work)?;
             }
             sweep_upper(factor, reach.work)?;
-            return reach.emit(factor.col_perm.fwd.keys(), &factor.col_perm.fwd, zero_tol);
+            return reach.emit(
+                factor.core.col_perm.fwd.keys(),
+                &factor.core.col_perm.fwd,
+                zero_tol,
+            );
         }
-        reach.eliminate(&dfs.order, factor.lower.by_col(), None)?;
+        reach.eliminate(&dfs.order, factor.core.lower.by_col(), None)?;
         for eta in factor.etas.iter() {
             reach.eta_forward(eta)?;
         }
@@ -419,10 +423,18 @@ fn ftran_core(
         if !reach.search(&u_cols, dfs)? {
             reach.densify(&dfs.seeds)?;
             sweep_upper(factor, reach.work)?;
-            return reach.emit(factor.col_perm.fwd.keys(), &factor.col_perm.fwd, zero_tol);
+            return reach.emit(
+                factor.core.col_perm.fwd.keys(),
+                &factor.core.col_perm.fwd,
+                zero_tol,
+            );
         }
         reach.eliminate(&dfs.order, &u_cols, Some(&factor.upper.diag_inv))?;
-        reach.emit(dfs.order.iter().copied(), &factor.col_perm.fwd, zero_tol)
+        reach.emit(
+            dfs.order.iter().copied(),
+            &factor.core.col_perm.fwd,
+            zero_tol,
+        )
     })();
     if res.is_err() {
         if let Some((spike_cache, _, _)) = cache {
@@ -467,7 +479,7 @@ pub(super) fn btran_core(
     }
     let res = (|| {
         let mut reach = Reach::new(out, work);
-        dfs.load(rhs, &factor.col_perm.inv)?;
+        dfs.load(rhs, &factor.core.col_perm.inv)?;
         let u_rows = UpperRows(&factor.upper.mat);
         if dfs.should_skip_dfs() || !reach.search(&u_rows, dfs)? {
             reach.densify(&dfs.seeds)?;
@@ -476,20 +488,32 @@ pub(super) fn btran_core(
                 eta.apply_transpose(reach.work);
             }
             sweep_lower_transpose(factor, reach.work)?;
-            return reach.emit(factor.row_perm.fwd.keys(), &factor.row_perm.fwd, zero_tol);
+            return reach.emit(
+                factor.core.row_perm.fwd.keys(),
+                &factor.core.row_perm.fwd,
+                zero_tol,
+            );
         }
         reach.eliminate(&dfs.order, &u_rows, Some(&factor.upper.diag_inv))?;
         for eta in factor.etas.iter().rev() {
             reach.eta_transpose(eta)?;
         }
         reach.reseed(dfs)?;
-        if !reach.search(factor.lower.by_row(), dfs)? {
+        if !reach.search(factor.core.lower.by_row(), dfs)? {
             reach.densify(&dfs.seeds)?;
             sweep_lower_transpose(factor, reach.work)?;
-            return reach.emit(factor.row_perm.fwd.keys(), &factor.row_perm.fwd, zero_tol);
+            return reach.emit(
+                factor.core.row_perm.fwd.keys(),
+                &factor.core.row_perm.fwd,
+                zero_tol,
+            );
         }
-        reach.eliminate(&dfs.order, factor.lower.by_row(), None)?;
-        reach.emit(dfs.order.iter().copied(), &factor.row_perm.fwd, zero_tol)
+        reach.eliminate(&dfs.order, factor.core.lower.by_row(), None)?;
+        reach.emit(
+            dfs.order.iter().copied(),
+            &factor.core.row_perm.fwd,
+            zero_tol,
+        )
     })();
     if res.is_err() {
         out.clear();

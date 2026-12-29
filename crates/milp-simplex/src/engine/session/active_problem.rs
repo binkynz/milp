@@ -106,6 +106,40 @@ impl ActiveProblem {
         self.deltas.cuts.active_count()
     }
 
+    pub(super) fn materialized_cuts(&self) -> &[Option<CutId>] {
+        &self.materialized_cuts
+    }
+
+    pub(super) fn active_cuts(&self) -> Vec<(LpRow, CutId)> {
+        let base_rows = self.core.model().row_count();
+        self.materialized_cuts
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, &cut)| {
+                let row_idx = u32::try_from(base_rows.saturating_add(offset)).ok()?;
+                Some((LpRow::new(row_idx), cut?))
+            })
+            .collect()
+    }
+
+    pub(super) fn set_obj_override(&mut self, costs: &[i64]) -> Result<bool, Error> {
+        let changed = self
+            .deltas
+            .set_obj_override_slice(self.core.model(), costs)?;
+        if changed {
+            self.dirty.mark_rescale();
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn clear_obj_override(&mut self) -> bool {
+        let changed = self.deltas.clear_obj_override();
+        if changed {
+            self.dirty.mark_rescale();
+        }
+        changed
+    }
+
     pub(super) fn obj_override(&self) -> Option<&[Coeff]> {
         self.deltas.obj_override.as_ref().map(IndexVec::as_slice)
     }
@@ -182,6 +216,30 @@ impl ActiveProblem {
     /// Compacts inactive cuts without recycling [`CutId`]s (surviving IDs stay invariant).
     pub(super) fn compact_rows(&mut self) -> Vec<(CutId, CutId)> {
         self.deltas.cuts.compact()
+    }
+
+    pub(super) fn add_rows(&mut self, rows: &[super::RowSpec<'_>]) -> Result<Vec<CutId>, Error> {
+        let mut ids = Vec::with_capacity(rows.len());
+        for &(bounds, entries) in rows {
+            ids.push(self.deltas.cuts.add_row(bounds, entries)?);
+        }
+        if !ids.is_empty() {
+            self.dirty.mark_cuts_dirty();
+        }
+        Ok(ids)
+    }
+
+    pub(super) fn deactivate_rows(&mut self, ids: &[CutId]) -> Result<usize, Error> {
+        let mut changed_count = 0_usize;
+        for &id in ids {
+            if self.deltas.cuts.deactivate_row(id)? {
+                changed_count = changed_count.saturating_add(1);
+            }
+        }
+        if changed_count > 0 {
+            self.dirty.mark_cuts_dirty();
+        }
+        Ok(changed_count)
     }
 
     pub(super) fn active_bounds_overlay(&self) -> Result<Option<BoundOverlay>, Error> {
@@ -276,7 +334,7 @@ impl ActiveProblem {
                 next_cuts.push(Some(cut.id()));
             }
             let ext_model = builder.build()?;
-            SharedLpCore::new(ext_model, policy)?
+            self.core.with_extended_model(ext_model, base_rows)?
         };
         let old_cuts = std::mem::replace(&mut self.materialized_cuts, next_cuts);
         self.active_core = next_core;

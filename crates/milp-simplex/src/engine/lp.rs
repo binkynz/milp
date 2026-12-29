@@ -75,6 +75,25 @@ impl SharedLpCore {
         }))
     }
 
+    /// Materializes an extended cut model reusing the base matrix's column/objective scaling
+    /// exponents in `O(cut_nnz)`.
+    /// # Errors
+    /// Returns [`Error`] on dimension mismatch, capacity overflow, or non-finite scaled values.
+    pub(crate) fn with_extended_model(
+        &self,
+        model: Model,
+        base_rows: usize,
+    ) -> Result<Arc<Self>, Error> {
+        let view = WorkingView::from_model(&model);
+        let scaling = self.scaling.extend_with_rows(view, base_rows)?;
+        let scaled = ScaledLp::materialize(view, &scaling)?;
+        Ok(Arc::new(Self {
+            model,
+            scaling,
+            scaled,
+        }))
+    }
+
     /// Immutable exact base model.
     #[must_use]
     pub(crate) const fn model(&self) -> &Model {
@@ -117,6 +136,8 @@ impl LpDeltas {
 
     /// Validates and installs a replacement structural objective vector.
     /// # Errors
+    /// Replaces the objective coefficients in the delta overlay without altering the base model.
+    /// # Errors
     /// Returns [`Error::DimensionMismatch`] on wrong length or [`Error::InvalidModel`] if any
     /// entry is rejected by [`Coeff::new`].
     #[cfg(test)]
@@ -134,6 +155,34 @@ impl LpDeltas {
         }
         self.obj_override = Some(parsed);
         Ok(())
+    }
+
+    /// Replaces the objective coefficients from a slice, returning `Ok(true)` if changed.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`] on wrong length or [`Error::InvalidModel`] if any
+    /// entry is rejected by [`Coeff::new`].
+    pub(crate) fn set_obj_override_slice(
+        &mut self,
+        model: &Model,
+        obj: &[i64],
+    ) -> Result<bool, Error> {
+        if obj.len() != model.var_count() {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut parsed = IndexVec::with_capacity(obj.len());
+        for &coeff in obj {
+            let _ = parsed.push(crate::engine::types::parse_coeff(coeff)?)?;
+        }
+        if self.obj_override.as_ref() == Some(&parsed) {
+            return Ok(false);
+        }
+        self.obj_override = Some(parsed);
+        Ok(true)
+    }
+
+    /// Clears any objective override, reverting to the base model's objective.
+    pub(crate) fn clear_obj_override(&mut self) -> bool {
+        self.obj_override.take().is_some()
     }
 }
 

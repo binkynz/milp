@@ -100,6 +100,11 @@ impl WarmEngine {
         &mut self.engine.iterate
     }
 
+    /// Read-only access to dual weights for reusable [`super::ProbeScratch`].
+    pub(super) const fn dual_weights(&self) -> &EdgeWeightEngine<Position> {
+        &self.dual_weights
+    }
+
     /// Read-only clone of dual weights for [`super::ProbeCheckpoint`].
     pub(super) fn clone_dual_weights(&self) -> EdgeWeightEngine<Position> {
         self.dual_weights.clone()

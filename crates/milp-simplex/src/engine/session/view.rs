@@ -1,19 +1,90 @@
 //! Public session outcome, probe checkpoint, and read-only tableau facade types.
 
+use milp_core::clock::Work;
+use milp_core::domain::ObjSense;
 use milp_core::index::IndexVec;
 use milp_core::sparse::Scattered;
 use milp_core::util::total_eq_slice;
 use milp_exact::dyadic::mul_pow2;
 
-use crate::engine::basis::{BasisSnapshot, SolveScratch, Status};
+use crate::engine::basis::{Basis, BasisSnapshot, SolveScratch, Status};
 use crate::engine::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate,
+    solve_basis_transpose_exact,
 };
-use crate::engine::lp::{ScaledLp, SharedLpCore, TrailMark};
-use crate::engine::simplex::{EdgeWeightEngine, EngineState, Iterate};
+use crate::engine::lp::{ScaledLp, SharedLpCore, TrailMark, WorkingView};
+use crate::engine::simplex::{EdgeWeightEngine, EngineState, Iterate, SimplexWorkspace};
 use crate::engine::types::{
-    Col, Error, LpCol, LpRow, Policy, Position, RunControl, StopKind, structural_col,
+    Col, ColumnKind, CutId, EngineKind, Error, LpCol, LpRow, Policy, Position, RunControl,
+    StopKind, classify_col, structural_col,
 };
+
+/// Provenance of an active LP constraint row inside [`TableauView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LpRowSource {
+    /// Row from the immutable base model.
+    Base(LpRow),
+    /// Dynamically appended cut row identified by its monotonic [`CutId`].
+    Cut(CutId),
+}
+
+/// Deterministic summary statistics from the most recent [`super::Session::solve`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LpStats {
+    /// Engine selected by dispatch, if a solve has executed.
+    pub engine: Option<EngineKind>,
+    /// Simplex/barrier iterations recorded during the solve.
+    pub iterations: u64,
+    /// Deterministic work units consumed during the solve.
+    pub work: Work,
+}
+
+/// Fast single-pass dual probe outcome returned by [`super::Session::probe_dual_bound`].
+#[derive(Clone, Copy, Debug)]
+pub enum ProbeBound {
+    /// Uncertified floating-point dual bound oriented in the model's original sense.
+    DualBound(f64),
+    /// Primal infeasibility detected during probing.
+    Infeasible,
+    /// Dual infeasibility detected during probing.
+    DualInfeasible,
+    /// Probe halted cooperatively before finishing.
+    Stopped(StopKind),
+}
+
+impl PartialEq for ProbeBound {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DualBound(a), Self::DualBound(b)) => a.total_cmp(b).is_eq(),
+            (Self::Infeasible, Self::Infeasible) | (Self::DualInfeasible, Self::DualInfeasible) => {
+                true
+            }
+            (Self::Stopped(a), Self::Stopped(b)) => a == b,
+            (
+                Self::DualBound(_) | Self::Infeasible | Self::DualInfeasible | Self::Stopped(_),
+                _,
+            ) => false,
+        }
+    }
+}
+
+/// Reusable scratch buffers avoiding per-probe heap allocations across
+/// [`super::Session::probe_dual_bound`] and [`super::Session::probe_dual_exact`].
+#[derive(Clone, Debug, Default)]
+pub struct ProbeScratch {
+    pub(super) saved_basis: Option<Basis>,
+    pub(super) saved_iterate: Option<Iterate>,
+    pub(super) saved_dual_weights: Option<EdgeWeightEngine<Position>>,
+    pub(super) ws: SimplexWorkspace,
+}
+
+impl ProbeScratch {
+    /// Creates an empty reusable probe scratch handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// Terminal or cooperatively stopped outcome returned by [`super::Session::solve`] and [`super::solve`].
 #[derive(Clone, Debug)]
@@ -130,8 +201,6 @@ impl PartialEq for LpOutcome {
 #[derive(Clone, Debug)]
 pub struct ProbeCheckpoint {
     pub(super) partition: BasisSnapshot,
-    pub(super) iterate: Iterate,
-    pub(super) dual_weights: EdgeWeightEngine<Position>,
     pub(super) trail: TrailMark,
 }
 
@@ -156,9 +225,26 @@ pub struct TableauView<'a> {
     pub(super) lp: &'a ScaledLp,
     pub(super) state: &'a EngineState,
     pub(super) policy: &'a Policy,
+    pub(super) base_rows: usize,
+    pub(super) active_cuts: &'a [Option<CutId>],
 }
 
 impl TableauView<'_> {
+    /// Provenance of active constraint row `row` (base model row vs dynamic cut).
+    #[must_use]
+    pub fn row_source(&self, row: LpRow) -> Option<LpRowSource> {
+        if row.index() < self.base_rows {
+            Some(LpRowSource::Base(row))
+        } else {
+            let cut = self
+                .active_cuts
+                .get(row.index().saturating_sub(self.base_rows))
+                .copied()
+                .flatten()?;
+            Some(LpRowSource::Cut(cut))
+        }
+    }
+
     /// Mapping from basis row positions to basic extended columns.
     #[must_use]
     pub const fn basis_header(&self) -> &IndexVec<Position, Col> {
@@ -239,5 +325,89 @@ impl TableauView<'_> {
             .scaling()
             .unscale_dual(row, scaled)
             .ok_or(Error::DimensionMismatch)
+    }
+
+    /// Computes the exact nonbasic tableau row `(B^{-1} A_N)[pos, :]` over [`CertValue`]
+    /// (escalating to `Rational` under `feature = "bigint"`).
+    ///
+    /// Convention matches `extract_tableau_row`: structural column `j` has `y^T A[:, j]`,
+    /// logical column `r` has `-y[r]`.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
+    /// [`Error::LimitReached`].
+    pub fn extract_exact_tableau_row(
+        &self,
+        pos: Position,
+        control: &mut RunControl<'_>,
+    ) -> Result<Vec<(Col, CertValue)>, Error> {
+        let model = self.core.model();
+        let dim = model.row_count();
+        let var_count = model.var_count();
+        if pos.index() >= dim {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut rhs = vec![CertValue::from_i64(0); dim];
+        *rhs.get_mut(pos.index()).ok_or(Error::DimensionMismatch)? = CertValue::from_i64(1);
+        let view = WorkingView::from_model(model);
+        let y = solve_basis_transpose_exact(
+            view,
+            self.state.basis.partition().basic_cols().as_slice(),
+            &rhs,
+            control,
+        )?;
+        let mut row_entries = Vec::new();
+        for (col, &status) in self.state.basis.partition().col_status().iter() {
+            if status.is_basic() {
+                continue;
+            }
+            let val = match classify_col(var_count, dim, col).ok_or(Error::DimensionMismatch)? {
+                ColumnKind::Structural(lp_col) => {
+                    let (rows, coeffs) =
+                        view.col_entries(lp_col).ok_or(Error::DimensionMismatch)?;
+                    let mut acc = CertValue::from_i64(0);
+                    for (&lp_row, &coeff) in rows.iter().zip(coeffs) {
+                        if coeff.is_zero() {
+                            continue;
+                        }
+                        let yv = y.get(lp_row.index()).ok_or(Error::DimensionMismatch)?;
+                        if yv.is_zero() {
+                            continue;
+                        }
+                        let term = yv
+                            .checked_mul(&CertValue::from_i64(coeff.get()))
+                            .ok_or(Error::ExactOverflow)?;
+                        acc = acc.checked_add(&term).ok_or(Error::ExactOverflow)?;
+                    }
+                    acc
+                }
+                ColumnKind::Logical(lp_row) => {
+                    let yv = y.get(lp_row.index()).ok_or(Error::DimensionMismatch)?;
+                    yv.checked_neg().ok_or(Error::ExactOverflow)?
+                }
+            };
+            if !val.is_zero() {
+                row_entries.push((col, val));
+            }
+        }
+        Ok(row_entries)
+    }
+}
+
+pub(super) fn sense_oriented_dual_bound(
+    lp: &ScaledLp,
+    state: &EngineState,
+    sense: ObjSense,
+    cost_exp: i8,
+) -> f64 {
+    let mut obj = 0.0_f64;
+    for (col, &x) in state.iterate.primal.iter() {
+        if let Some(c) = lp.min_cost(col) {
+            obj += c * x;
+        }
+    }
+    let unscaled = mul_pow2(obj, -i32::from(cost_exp));
+    match sense {
+        ObjSense::Minimize => unscaled,
+        ObjSense::Maximize => -unscaled,
     }
 }

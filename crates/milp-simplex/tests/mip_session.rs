@@ -10,8 +10,9 @@ use milp_core::domain::{BoundSide, Endpoint, Interval, ObjSense};
 use milp_core::exec::Execution;
 use milp_core::sparse::Scattered;
 use milp_simplex::{
-    BoundError, CertValue, Col, EngineKind, Error, LpCol, LpOutcome, LpRow, Model, Policy,
-    RunControl, RunLimits, ScalingMode, Session, SolveScratch, StopKind, WorkingView,
+    BoundError, CertValue, Col, EngineKind, Error, LpCol, LpOutcome, LpRow, LpRowSource, Model,
+    Policy, ProbeBound, ProbeScratch, RunControl, RunLimits, ScalingMode, Session,
+    SimplexWorkspace, SolveScratch, StopKind, WorkingView,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -250,5 +251,216 @@ fn compact_rows_prevents_duplicate_cut_id_collision() -> TestResult {
     // Surviving c1 (x + y <= 2) and c3 (x <= 10) yield exact optimum -2.
     let out_mid = session.solve(&Execution::Inline, &mut ctrl)?;
     assert_eq!(out_mid.objective(), Some(&CertValue::from_i64(-2)));
+    Ok(())
+}
+
+#[test]
+fn mip_composability_batches_probes_and_overrides() -> TestResult {
+    let (model, x, y) = root_model()?;
+    let policy = Policy::new()
+        .with_scaling(ScalingMode::Equilibrate)
+        .with_engine(EngineKind::Dual);
+    let mut session = Session::new(model, policy)?;
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+    let mut ws = SimplexWorkspace::new();
+
+    // solve_with_workspace + last_stats
+    let out = session.solve_with_workspace(&Execution::Inline, &mut ws, &mut ctrl)?;
+    assert!(matches!(out, LpOutcome::Optimal(_)));
+    let stats = session.last_stats();
+    assert_eq!(stats.engine, Some(EngineKind::Dual));
+    assert!(stats.work.get() > 0);
+
+    // Batched add_rows + active_cuts + TableauView::row_source + O(cut_nnz) scaling
+    let cut_a = [(x, 1_i64), (y, 1_i64)];
+    let cut_b = [(x, 1_i64)];
+    let ids = session.add_rows(&[(iv(None, Some(2))?, &cut_a), (iv(None, Some(10))?, &cut_b)])?;
+    let &[id0, id1] = ids.as_slice() else {
+        panic!("expected 2 cut ids, got {ids:?}");
+    };
+    let out_cut = session.solve_with_workspace(&Execution::Inline, &mut ws, &mut ctrl)?;
+    assert_eq!(out_cut.objective(), Some(&CertValue::from_i64(-2)));
+    assert_eq!(
+        session.active_cuts(),
+        vec![(LpRow::new(2), id0), (LpRow::new(3), id1)]
+    );
+    let tv = session.tableau_view();
+    assert_eq!(
+        tv.row_source(LpRow::new(0)),
+        Some(LpRowSource::Base(LpRow::new(0)))
+    );
+    assert_eq!(tv.row_source(LpRow::new(2)), Some(LpRowSource::Cut(id0)));
+    assert_eq!(tv.row_source(LpRow::new(3)), Some(LpRowSource::Cut(id1)));
+
+    // Exact tableau row extraction matches floating-point extract_tableau_row
+    let x_pos = tv
+        .basis_header()
+        .iter()
+        .find_map(|(pos, &col)| (col == Col::new(x.get())).then_some(pos))
+        .ok_or(Error::DimensionMismatch)?;
+    let exact_row = tv.extract_exact_tableau_row(x_pos, &mut ctrl)?;
+    assert!(!exact_row.is_empty());
+    let mut fp_row = Scattered::new(6);
+    let mut sscratch = SolveScratch::new();
+    tv.extract_tableau_row(x_pos, &mut fp_row, &mut sscratch, &mut ctrl)?;
+    let tol = CertValue::from_i64(1)
+        .checked_div(&CertValue::from_i64(1_000_000))
+        .ok_or(Error::ExactOverflow)?;
+    for (col, exact_val) in &exact_row {
+        let fp_val = fp_row.get(*col).ok_or(Error::DimensionMismatch)?;
+        if let Some(fp_exact) =
+            milp_exact::value::Value::from_f64(fp_val).map(CertValue::from_value)
+        {
+            let diff = exact_val
+                .checked_sub(&fp_exact)
+                .ok_or(Error::ExactOverflow)?;
+            let abs_diff = if diff < CertValue::from_i64(0) {
+                diff.checked_neg().ok_or(Error::ExactOverflow)?
+            } else {
+                diff
+            };
+            assert!(abs_diff < tol, "exact={exact_val:?}, fp={fp_val}");
+        }
+    }
+
+    // Reusable ProbeScratch + probe_dual_bound + probe_dual_exact
+    let snap = session.basis_snapshot();
+    let mark = session.mark();
+    let mut pscratch = ProbeScratch::new();
+    assert!(session.tighten_col(x, BoundSide::Upper, Endpoint::Finite(1))?);
+    let fast_probe = session.probe_dual_bound(&mut pscratch, &mut ctrl)?;
+    match fast_probe {
+        ProbeBound::DualBound(b) => assert!((b - (-2.0)).abs() < 1e-5, "b={b}"),
+        other @ (ProbeBound::Infeasible | ProbeBound::DualInfeasible | ProbeBound::Stopped(_)) => {
+            panic!("expected DualBound, got {other:?}")
+        }
+    }
+    assert_eq!(session.basis_snapshot(), snap);
+    let exact_probe = session.probe_dual_exact(&mut pscratch, &mut ctrl)?;
+    assert_eq!(exact_probe.objective(), Some(&CertValue::from_i64(-2)));
+    assert_eq!(session.basis_snapshot(), snap);
+    session.undo(mark);
+
+    // Batched deactivate_rows
+    assert_eq!(session.deactivate_rows(&ids)?, 2);
+    assert_eq!(session.active_cut_count(), 0);
+    let out_restored = session.solve(&Execution::Inline, &mut ctrl)?;
+    let root_obj = CertValue::from_i64(-8)
+        .checked_div(&CertValue::from_i64(3))
+        .ok_or(Error::ExactOverflow)?;
+    assert_eq!(out_restored.objective(), Some(&root_obj));
+
+    // Objective override and clear
+    session.set_objective_override(&[0, -1])?;
+    let out_ov = session.solve(&Execution::Inline, &mut ctrl)?;
+    assert_eq!(out_ov.objective(), Some(&CertValue::from_i64(-2)));
+    session.clear_objective_override();
+    let out_back = session.solve(&Execution::Inline, &mut ctrl)?;
+    assert_eq!(out_back.objective(), Some(&root_obj));
+    Ok(())
+}
+
+#[cfg(feature = "bigint")]
+#[test]
+fn bigint_proof_bridge_conversions() -> TestResult {
+    use milp_core::coord::{OrigCol, OrigRow};
+    use milp_core::domain::VarKind;
+    use milp_core::problem::{Builder, Column, Constraint, ConstraintKind, Objective};
+    use milp_core::row_origin::RowRef;
+    use milp_exact::Rational;
+
+    let make_prob = |cols: &[Interval<i64>],
+                     rows: &[(ConstraintKind, Vec<(OrigCol, i64)>)],
+                     costs: Vec<(OrigCol, i64)>|
+     -> TestResult<milp_core::problem::Problem> {
+        let mut pb = Builder::new("bridge");
+        for (i, &bounds) in cols.iter().enumerate() {
+            pb.add_col(Column {
+                name: format!("x{i}"),
+                kind: VarKind::Continuous,
+                bounds,
+            })?;
+        }
+        for (i, (kind, terms)) in rows.iter().enumerate() {
+            pb.add_row(Constraint {
+                name: format!("r{i}"),
+                origin: RowRef::Original(OrigRow::new(u32::try_from(i)?)),
+                kind: *kind,
+                terms: terms.clone(),
+            })?;
+        }
+        pb.add_objective(Objective {
+            name: "obj".to_owned(),
+            sense: ObjSense::Minimize,
+            offset: Rational::from(0_i64),
+            terms: costs,
+        })?;
+        Ok(pb.build()?)
+    };
+
+    let policy = Policy::new()
+        .with_scaling(ScalingMode::Equilibrate)
+        .with_engine(EngineKind::Dual);
+    let mut clock = DetClock::new(WorkerId::MAIN, FamilyWeights::default());
+    let mut ctrl = RunControl::new(&mut clock, RunLimits::unbounded());
+
+    let (model, _, _) = root_model()?;
+    let problem = make_prob(
+        &[iv(Some(0), None)?, iv(Some(0), None)?],
+        &[
+            (
+                ConstraintKind::Le(4),
+                vec![(OrigCol::new(0), 2), (OrigCol::new(1), 1)],
+            ),
+            (
+                ConstraintKind::Le(4),
+                vec![(OrigCol::new(0), 1), (OrigCol::new(1), 2)],
+            ),
+        ],
+        vec![(OrigCol::new(0), -1), (OrigCol::new(1), -1)],
+    )?;
+    let opt_out = milp_simplex::solve(&model, &policy, &Execution::Inline, &mut ctrl)?;
+    if let LpOutcome::Optimal(cert) = opt_out {
+        let db = cert.to_core_dual_bound(0, ObjSense::Minimize)?;
+        assert_eq!(db.verify(&problem)?, db.bound().clone());
+    } else {
+        panic!("expected Optimal");
+    }
+
+    let mut inf_b = Model::builder().with_sense(ObjSense::Minimize);
+    let ix = inf_b.add_var(iv(Some(0), Some(1))?, 0)?;
+    let _ = inf_b.add_row_with_entries(iv(Some(5), Some(6))?, &[(ix, 1)])?;
+    let inf_model = inf_b.build()?;
+    let inf_prob = make_prob(
+        &[iv(Some(0), Some(1))?],
+        &[(
+            ConstraintKind::Range { lower: 5, upper: 6 },
+            vec![(OrigCol::new(0), 1)],
+        )],
+        vec![],
+    )?;
+    let inf_out = milp_simplex::solve(&inf_model, &policy, &Execution::Inline, &mut ctrl)?;
+    let LpOutcome::Infeasible(fcert) = inf_out else {
+        panic!("expected Infeasible, got {inf_out:?}");
+    };
+    let core_farkas = fcert.to_core_farkas()?;
+    assert!(core_farkas.verify(&inf_prob)?.is_positive());
+
+    let mut unb_b = Model::builder().with_sense(ObjSense::Minimize);
+    let ux = unb_b.add_var(iv(Some(0), None)?, -1)?;
+    let _ = unb_b.add_row_with_entries(iv(Some(0), None)?, &[(ux, 1)])?;
+    let unb_model = unb_b.build()?;
+    let unb_prob = make_prob(
+        &[iv(Some(0), None)?],
+        &[(ConstraintKind::Ge(0), vec![(OrigCol::new(0), 1)])],
+        vec![(OrigCol::new(0), -1)],
+    )?;
+    let unb_out = milp_simplex::solve(&unb_model, &policy, &Execution::Inline, &mut ctrl)?;
+    let LpOutcome::Unbounded(rcert) = unb_out else {
+        panic!("expected Unbounded, got {unb_out:?}");
+    };
+    let core_ray = rcert.to_core_ray()?;
+    assert!(core_ray.slope(&unb_prob, 0)?.is_negative());
     Ok(())
 }

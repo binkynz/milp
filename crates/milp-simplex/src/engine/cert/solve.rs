@@ -84,6 +84,24 @@ pub(crate) fn solve_basis_exact(
     solve_system(&rows, rhs, control)
 }
 
+/// Solves `B^T y = rhs` exactly against `view` and `basis`.
+/// # Errors
+/// Returns [`Error::DimensionMismatch`], [`Error::SingularBasis`], [`Error::ExactOverflow`], or
+/// [`Error::LimitReached`].
+pub(crate) fn solve_basis_transpose_exact(
+    view: WorkingView<'_>,
+    basis: &[Col],
+    rhs: &[CertValue],
+    control: &mut RunControl<'_>,
+) -> Result<Vec<CertValue>, Error> {
+    let rows = transpose_rows(&extract_basis_rows(view, basis)?)?;
+    if rhs.len() != rows.len() {
+        return Err(Error::DimensionMismatch);
+    }
+    control.tallies_mut().exact_solves = control.tallies().exact_solves.saturating_add(1);
+    solve_system(&rows, rhs, control)
+}
+
 /// Solves both `B x = primal_rhs` and `B^T y = dual_rhs` exactly, sharing one modular
 /// factorization under `feature = "bigint"`.
 /// # Errors

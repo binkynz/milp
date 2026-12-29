@@ -22,7 +22,9 @@ use milp_exact::dyadic::Dyadic;
 use milp_exact::value::Value;
 
 pub(crate) use self::recon::{ReconMode, reconstruct_f64_cert};
-pub(crate) use self::solve::{solve_basis_exact, solve_basis_pair, solve_farkas_basis};
+pub(crate) use self::solve::{
+    solve_basis_exact, solve_basis_pair, solve_basis_transpose_exact, solve_farkas_basis,
+};
 pub use self::value::CertValue;
 pub(crate) use self::verify::{exact_objective, exact_residuals};
 use crate::engine::lp::WorkingView;
@@ -183,6 +185,33 @@ impl OptimalityCertificate {
     pub const fn objective(&self) -> &CertValue {
         &self.objective
     }
+
+    /// Converts this certificate's dual multipliers into a [`milp_core::proof::DualBound`] for
+    /// `objective_index` under `sense` (negating minimization-oriented multipliers when
+    /// `sense == Maximize`).
+    ///
+    /// # Errors
+    /// Returns [`milp_core::proof::Error`] if row ordering or multiplier canonicalization fails.
+    #[cfg(feature = "bigint")]
+    pub fn to_core_dual_bound(
+        &self,
+        objective_index: usize,
+        sense: milp_core::domain::ObjSense,
+    ) -> Result<milp_core::proof::DualBound, milp_core::proof::Error> {
+        let mut multipliers = Vec::new();
+        for (row, val) in self.dual.iter() {
+            if val.is_zero() {
+                continue;
+            }
+            let raw = val.to_rational();
+            let oriented = match sense {
+                milp_core::domain::ObjSense::Minimize => raw,
+                milp_core::domain::ObjSense::Maximize => -&raw,
+            };
+            multipliers.push((milp_core::coord::OrigRow::new(row.get()), oriented));
+        }
+        milp_core::proof::DualBound::new(objective_index, self.objective.to_rational(), multipliers)
+    }
 }
 
 /// Self-verifying exact Farkas proof of primal infeasibility (`0 >= margin > 0`).
@@ -221,6 +250,22 @@ impl FarkasCertificate {
     #[must_use]
     pub const fn margin(&self) -> &CertValue {
         &self.margin
+    }
+
+    /// Converts this sparse Farkas ray into a canonical [`milp_core::proof::Farkas`] certificate.
+    ///
+    /// # Errors
+    /// Returns [`milp_core::proof::Error`] if row ordering or multiplier canonicalization fails.
+    #[cfg(feature = "bigint")]
+    pub fn to_core_farkas(&self) -> Result<milp_core::proof::Farkas, milp_core::proof::Error> {
+        let mut multipliers: Vec<(milp_core::coord::OrigRow, Rational)> = self
+            .dual_ray
+            .iter()
+            .filter(|(_, val)| !val.is_zero())
+            .map(|(row, val)| (milp_core::coord::OrigRow::new(row.get()), val.to_rational()))
+            .collect();
+        multipliers.sort_unstable_by_key(|&(row, _)| row);
+        milp_core::proof::Farkas::new(multipliers)
     }
 }
 
@@ -275,5 +320,21 @@ impl UnboundedRayCertificate {
     #[must_use]
     pub const fn objective_rate(&self) -> &CertValue {
         &self.objective_rate
+    }
+
+    /// Converts this sparse recession direction into a canonical [`milp_core::proof::Ray`].
+    ///
+    /// # Errors
+    /// Returns [`milp_core::proof::Error`] if column ordering or step canonicalization fails.
+    #[cfg(feature = "bigint")]
+    pub fn to_core_ray(&self) -> Result<milp_core::proof::Ray, milp_core::proof::Error> {
+        let mut entries: Vec<(milp_core::coord::OrigCol, Rational)> = self
+            .ray
+            .iter()
+            .filter(|(_, val)| !val.is_zero())
+            .map(|(col, val)| (milp_core::coord::OrigCol::new(col.get()), val.to_rational()))
+            .collect();
+        entries.sort_unstable_by_key(|&(col, _)| col);
+        milp_core::proof::Ray::new(entries)
     }
 }

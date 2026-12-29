@@ -195,6 +195,7 @@ fn apply_transformed_update(
     eta_elim: &mut EtaElimScratch,
 ) -> Result<(), Error> {
     let slot = factor
+        .core
         .col_perm
         .inv
         .get(leaving)

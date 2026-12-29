@@ -99,10 +99,22 @@ fn max_pbq_minus_lu_residual(dim: usize, b: &[Vec<f64>], factor: &Factorization)
     let mut max_err = 0.0_f64;
     for i in 0..dim {
         let step_i = Position::new(u32::try_from(i).expect("i"));
-        let orig_row = factor.row_perm.fwd.get(step_i).expect("row perm").index();
+        let orig_row = factor
+            .core
+            .row_perm
+            .fwd
+            .get(step_i)
+            .expect("row perm")
+            .index();
         for j in 0..dim {
             let step_j = Position::new(u32::try_from(j).expect("j"));
-            let orig_col = factor.col_perm.fwd.get(step_j).expect("col perm").index();
+            let orig_col = factor
+                .core
+                .col_perm
+                .fwd
+                .get(step_j)
+                .expect("col perm")
+                .index();
             let pbq = b
                 .get(orig_row)
                 .and_then(|r| r.get(orig_col))
@@ -115,7 +127,12 @@ fn max_pbq_minus_lu_residual(dim: usize, b: &[Vec<f64>], factor: &Factorization)
                 let l_ik = if i == k {
                     1.0
                 } else {
-                    let (rows, vals) = factor.lower.by_col().line(step_k.get()).expect("l col");
+                    let (rows, vals) = factor
+                        .core
+                        .lower
+                        .by_col()
+                        .line(step_k.get())
+                        .expect("l col");
                     rows.iter()
                         .zip(vals)
                         .find_map(|(&r, &v)| (r.index() == i).then_some(v))

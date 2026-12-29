@@ -100,12 +100,18 @@ impl UpperCore {
     }
 }
 
-/// Complete factored representation `P B Q = L U` plus accumulated Forrest-Tomlin row etas.
+/// Immutable factored core shared via `Arc` so probe clones copy only mutable `U` and `etas`.
 #[derive(Clone, Debug)]
-pub(super) struct Factorization {
+pub(super) struct LuStaticCore {
     pub(super) row_perm: PermPair<LpRow>,
     pub(super) col_perm: PermPair<Position>,
     pub(super) lower: LowerFactor,
+}
+
+/// Complete factored representation `P B Q = L U` plus accumulated Forrest-Tomlin row etas.
+#[derive(Clone, Debug)]
+pub(super) struct Factorization {
+    pub(super) core: std::sync::Arc<LuStaticCore>,
     pub(super) upper: UpperCore,
     pub(super) etas: EtaArena,
     pub(super) initial_nnz: usize,
@@ -129,7 +135,8 @@ impl Factorization {
 
     #[must_use]
     pub(super) fn current_nnz(&self) -> usize {
-        self.lower
+        self.core
+            .lower
             .nnz()
             .saturating_add(self.upper.nnz())
             .saturating_add(self.etas.eta_nnz())
@@ -440,9 +447,11 @@ fn factorize_single_tier(
     )?;
     let initial_nnz = lower.nnz().saturating_add(upper.nnz());
     let factor = Factorization {
-        row_perm: work.pivots.row_perm.clone(),
-        col_perm: work.pivots.col_perm.clone(),
-        lower,
+        core: std::sync::Arc::new(LuStaticCore {
+            row_perm: work.pivots.row_perm.clone(),
+            col_perm: work.pivots.col_perm.clone(),
+            lower,
+        }),
         upper,
         etas: EtaArena::default(),
         initial_nnz,

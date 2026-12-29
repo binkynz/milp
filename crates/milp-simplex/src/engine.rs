@@ -19,7 +19,11 @@ pub use self::cert::{
     CertValue, FarkasCertificate, OptimalityCertificate, UnboundedRayCertificate,
 };
 pub use self::lp::{Model, ModelBuilder, TrailMark, WorkingView};
-pub use self::session::{LpOutcome, ProbeCheckpoint, Session, TableauView, solve};
+pub use self::session::{
+    LpOutcome, LpRowSource, LpStats, ProbeBound, ProbeCheckpoint, ProbeScratch, RowSpec, Session,
+    TableauView, solve,
+};
+pub use self::simplex::SimplexWorkspace;
 pub use self::types::{
     BoundError, CertError, Coeff, Col, CutId, EngineKind, Error, LpCol, LpRow, ModelError, Policy,
     PolicyError, Position, PresolveMode, PricingMode, RunControl, RunLimits, ScalingMode,

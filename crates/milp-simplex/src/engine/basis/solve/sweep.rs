@@ -133,6 +133,7 @@ pub(crate) fn check_probe_residual(
             *slot = -sign;
         }
         let inv_raw = factor
+            .core
             .row_perm
             .inv
             .get(LpRow::new(u32::try_from(r).map_err(|_| {
@@ -152,6 +153,7 @@ pub(crate) fn check_probe_residual(
     for col_u in 0..basis_cols.line_count() {
         let pos = Position::new(col_u);
         let step = factor
+            .core
             .col_perm
             .inv
             .get(pos)
@@ -274,6 +276,7 @@ pub(super) fn sweep_lower(
             continue;
         }
         let (rows, mults) = factor
+            .core
             .lower
             .by_col()
             .line(raw)
@@ -349,6 +352,7 @@ pub(super) fn sweep_lower_transpose(
             continue;
         }
         let (cols, mults) = factor
+            .core
             .lower
             .by_row()
             .line(raw)

@@ -14,6 +14,7 @@ mod tests;
 mod view;
 mod warm;
 
+use milp_core::clock::Work;
 use milp_core::domain::{BoundSide, Endpoint, Interval};
 use milp_core::exec::Execution;
 
@@ -21,14 +22,22 @@ use self::active_problem::ActiveProblem;
 use self::certify::{CertResolution, certify_phase_outcome};
 use self::dispatch::{LpProfile, SimplexEngine, SolvePlan};
 use self::recovery::{ProblemFrame, RecoveryRunner, RecoveryStart, RecoveryTrigger, run_engine};
-pub use self::view::{LpOutcome, ProbeCheckpoint, TableauView};
+use self::view::sense_oriented_dual_bound;
+pub use self::view::{
+    LpOutcome, LpRowSource, LpStats, ProbeBound, ProbeCheckpoint, ProbeScratch, TableauView,
+};
 use self::warm::WarmEngine;
 use crate::engine::barrier::{BarrierOutcome, solve_barrier};
 use crate::engine::basis::BasisSnapshot;
 use crate::engine::crossover::{CrossoverCleanup, CrossoverOutcome, crossover_from_barrier};
 use crate::engine::lp::{Model, TrailMark, WorkingView};
 use crate::engine::simplex::{PhaseOutcome, SimplexWorkspace, SolveContext};
-use crate::engine::types::{CutId, Error, LpCol, LpRow, Policy, PresolveMode, RunControl, Stage};
+use crate::engine::types::{
+    CutId, EngineKind, Error, LpCol, LpRow, Policy, PresolveMode, RunControl, Stage,
+};
+
+/// Input specification for one incrementally appended cut row (`(bounds, entries)`).
+pub type RowSpec<'a> = (Interval<i64>, &'a [(LpCol, i64)]);
 
 /// Persistent warm-start LP solver session owning an `ActiveProblem`, encapsulated
 /// `WarmEngine`, reusable scratch workspace, and immutable [`Policy`].
@@ -38,6 +47,7 @@ pub struct Session {
     warm: WarmEngine,
     ws: SimplexWorkspace,
     policy: Policy,
+    last_stats: LpStats,
 }
 
 impl Session {
@@ -52,6 +62,7 @@ impl Session {
             warm,
             ws: SimplexWorkspace::new(),
             policy,
+            last_stats: LpStats::default(),
         })
     }
 
@@ -68,6 +79,7 @@ impl Session {
             warm,
             ws: SimplexWorkspace::new(),
             policy,
+            last_stats: LpStats::default(),
         })
     }
 
@@ -80,7 +92,39 @@ impl Session {
             warm: self.warm.clone(),
             ws: SimplexWorkspace::new(),
             policy: self.policy,
+            last_stats: LpStats::default(),
         }
+    }
+
+    /// Deterministic statistics recorded by the most recent [`Self::solve`] or
+    /// [`Self::solve_with_workspace`] call.
+    #[must_use]
+    pub const fn last_stats(&self) -> LpStats {
+        self.last_stats
+    }
+
+    /// Replaces the objective coefficients in the session overlay without altering the base model.
+    /// Invalidates cached dual iterates and edge weights when changed.
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`] or [`Error::InvalidModel`].
+    pub fn set_objective_override(&mut self, costs: &[i64]) -> Result<(), Error> {
+        if self.problem.set_obj_override(costs)? {
+            self.warm.invalidate_weights();
+        }
+        Ok(())
+    }
+
+    /// Clears any active objective override, reverting to the base model's objective.
+    pub fn clear_objective_override(&mut self) {
+        if self.problem.clear_obj_override() {
+            self.warm.invalidate_weights();
+        }
+    }
+
+    /// Currently materialized active cut rows mapped to their [`CutId`]s.
+    #[must_use]
+    pub fn active_cuts(&self) -> Vec<(LpRow, CutId)> {
+        self.problem.active_cuts()
     }
 
     /// Immutable base LP model.
@@ -161,6 +205,21 @@ impl Session {
         self.problem.compact_rows()
     }
 
+    /// Appends a batch of validated integer cut rows, deferring materialization until next solve.
+    /// # Errors
+    /// Returns [`Error::InvalidBound`], [`Error::InvalidModel`], [`Error::DimensionMismatch`], or
+    /// [`Error::Capacity`].
+    pub fn add_rows(&mut self, rows: &[RowSpec<'_>]) -> Result<Vec<CutId>, Error> {
+        self.problem.add_rows(rows)
+    }
+
+    /// Deactivates a batch of cut rows, returning the count that transitioned to inactive.
+    /// # Errors
+    /// Returns [`Error::UnknownCut`] if any `id` does not exist.
+    pub fn deactivate_rows(&mut self, ids: &[CutId]) -> Result<usize, Error> {
+        self.problem.deactivate_rows(ids)
+    }
+
     /// Captures a cloneable snapshot of the active basis partition.
     #[must_use]
     pub fn basis_snapshot(&self) -> BasisSnapshot {
@@ -192,6 +251,8 @@ impl Session {
             lp: self.problem.active_lp(),
             state: self.warm.engine(),
             policy: &self.policy,
+            base_rows: self.problem.base_model().row_count(),
+            active_cuts: self.problem.materialized_cuts(),
         }
     }
 
@@ -200,23 +261,101 @@ impl Session {
     /// # Errors
     /// Propagates non-recoverable structural errors.
     pub fn probe_dual(&mut self, control: &mut RunControl<'_>) -> Result<LpOutcome, Error> {
+        let mut scratch = ProbeScratch::new();
+        self.probe_dual_exact(&mut scratch, control)
+    }
+
+    /// Reusable-scratch certified dual simplex probe restoring pre-probe state on return.
+    /// # Errors
+    /// Propagates non-recoverable structural errors.
+    pub fn probe_dual_exact(
+        &mut self,
+        scratch: &mut ProbeScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
         self.problem
             .ensure_materialized(&mut self.warm, &self.policy)?;
-        let saved_basis = self.warm.basis().clone();
-        let checkpoint = ProbeCheckpoint {
-            partition: saved_basis.snapshot(),
-            iterate: self.warm.iterate().clone(),
-            dual_weights: self.warm.clone_dual_weights(),
-            trail: self.problem.mark(),
-        };
-        let outcome = self.run_probe_dual_inner(control);
-        self.warm
-            .restore_probe(saved_basis, checkpoint.iterate, checkpoint.dual_weights);
-        self.problem.undo(checkpoint.trail);
+        let trail = self.save_probe_state(scratch);
+        let outcome = self.run_probe_dual_inner(scratch, control);
+        self.restore_probe_state(scratch, trail);
         outcome
     }
 
-    fn run_probe_dual_inner(&mut self, control: &mut RunControl<'_>) -> Result<LpOutcome, Error> {
+    /// Fast single-pass warm dual simplex probe returning an uncertified dual bound without
+    /// rational certification, restoring pre-probe state via `scratch` on return.
+    /// # Errors
+    /// Propagates non-recoverable structural errors.
+    pub fn probe_dual_bound(
+        &mut self,
+        scratch: &mut ProbeScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<ProbeBound, Error> {
+        self.problem
+            .ensure_materialized(&mut self.warm, &self.policy)?;
+        let trail = self.save_probe_state(scratch);
+        let res = (|| -> Result<ProbeBound, Error> {
+            let ext_bounds = self.problem.active_bounds_overlay()?;
+            let core = self.problem.active_core();
+            let view = WorkingView::from_parts(
+                core.model(),
+                ext_bounds.as_ref(),
+                self.problem.obj_override(),
+            );
+            let ctx = SolveContext::new(self.problem.active_lp(), view, &self.policy)
+                .with_cost_exp(core.scaling().cost_exp());
+            let phase = self.warm.run_dual(ctx, &mut scratch.ws, control)?;
+            let bound = match phase {
+                PhaseOutcome::Solved(()) => ProbeBound::DualBound(sense_oriented_dual_bound(
+                    self.problem.active_lp(),
+                    self.warm.engine(),
+                    view.sense(),
+                    core.scaling().cost_exp(),
+                )),
+                PhaseOutcome::PrimalInfeasible { .. } => ProbeBound::Infeasible,
+                PhaseOutcome::DualInfeasible { .. } => ProbeBound::DualInfeasible,
+                PhaseOutcome::Stopped(kind) => ProbeBound::Stopped(kind),
+                PhaseOutcome::Breakdown(stage) => return Err(Error::NumericalFailure { stage }),
+            };
+            #[cfg(feature = "tracing")]
+            tracing::debug!(?bound, "probe_dual_bound complete");
+            Ok(bound)
+        })();
+        self.restore_probe_state(scratch, trail);
+        res
+    }
+
+    fn save_probe_state(&self, scratch: &mut ProbeScratch) -> TrailMark {
+        match &mut scratch.saved_basis {
+            Some(dst) => dst.clone_from(self.warm.basis()),
+            None => scratch.saved_basis = Some(self.warm.basis().clone()),
+        }
+        match &mut scratch.saved_iterate {
+            Some(dst) => dst.clone_from(self.warm.iterate()),
+            None => scratch.saved_iterate = Some(self.warm.iterate().clone()),
+        }
+        match &mut scratch.saved_dual_weights {
+            Some(dst) => dst.clone_from(self.warm.dual_weights()),
+            None => scratch.saved_dual_weights = Some(self.warm.clone_dual_weights()),
+        }
+        self.problem.mark()
+    }
+
+    fn restore_probe_state(&mut self, scratch: &mut ProbeScratch, trail: TrailMark) {
+        if let (Some(basis), Some(iterate), Some(weights)) = (
+            scratch.saved_basis.take(),
+            scratch.saved_iterate.take(),
+            scratch.saved_dual_weights.take(),
+        ) {
+            self.warm.restore_probe(basis, iterate, weights);
+        }
+        self.problem.undo(trail);
+    }
+
+    fn run_probe_dual_inner(
+        &mut self,
+        scratch: &mut ProbeScratch,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
         let ext_bounds = self.problem.active_bounds_overlay()?;
         let core = self.problem.active_core();
         let view = WorkingView::from_parts(
@@ -226,7 +365,7 @@ impl Session {
         );
         let ctx = SolveContext::new(self.problem.active_lp(), view, &self.policy)
             .with_cost_exp(core.scaling().cost_exp());
-        let phase = self.warm.run_dual(ctx, &mut self.ws, control)?;
+        let phase = self.warm.run_dual(ctx, &mut scratch.ws, control)?;
         match certify_phase_outcome(view, core.scaling(), self.warm.engine(), phase, control)? {
             CertResolution::Done(out) => Ok(out),
             CertResolution::DualInfeasibleUncertified => Ok(LpOutcome::DualInfeasible),
@@ -255,7 +394,38 @@ impl Session {
         exec: &Execution,
         control: &mut RunControl<'_>,
     ) -> Result<LpOutcome, Error> {
-        self.solve_unpresolved(exec, control)
+        let iters_before = control.tallies().iterations;
+        let work_before = control.tallies().work.get();
+        let outcome = self.solve_unpresolved(exec, control)?;
+        self.last_stats = LpStats {
+            engine: self.last_stats.engine,
+            iterations: control.tallies().iterations.saturating_sub(iters_before),
+            work: Work::new(control.tallies().work.get().saturating_sub(work_before)),
+        };
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+            engine = ?self.last_stats.engine,
+            iterations = self.last_stats.iterations,
+            work = self.last_stats.work.get(),
+            "session solve complete"
+        );
+        Ok(outcome)
+    }
+
+    /// Solves the active LP reusing caller-owned workspace `ws` to avoid per-session scratch
+    /// allocations.
+    /// # Errors
+    /// Propagates non-recoverable errors or [`Error::NumericalFailure`] when recovery exhausts.
+    pub fn solve_with_workspace(
+        &mut self,
+        exec: &Execution,
+        ws: &mut SimplexWorkspace,
+        control: &mut RunControl<'_>,
+    ) -> Result<LpOutcome, Error> {
+        std::mem::swap(&mut self.ws, ws);
+        let res = self.solve(exec, control);
+        std::mem::swap(&mut self.ws, ws);
+        res
     }
 
     fn profile(&self) -> LpProfile {
@@ -279,9 +449,21 @@ impl Session {
         self.problem
             .ensure_materialized(&mut self.warm, &self.policy)?;
         match dispatch::plan(self.profile(), &self.policy, exec.workers()) {
-            SolvePlan::Single(engine) => self.solve_single(engine, control),
-            SolvePlan::Barrier => self.solve_with_barrier(control),
-            SolvePlan::Concurrent => concurrent::solve_concurrent(self, exec, control),
+            SolvePlan::Single(engine) => {
+                self.last_stats.engine = Some(match engine {
+                    SimplexEngine::Primal => EngineKind::Primal,
+                    SimplexEngine::Dual => EngineKind::Dual,
+                });
+                self.solve_single(engine, control)
+            }
+            SolvePlan::Barrier => {
+                self.last_stats.engine = None;
+                self.solve_with_barrier(control)
+            }
+            SolvePlan::Concurrent => {
+                self.last_stats.engine = None;
+                concurrent::solve_concurrent(self, exec, control)
+            }
         }
     }
 

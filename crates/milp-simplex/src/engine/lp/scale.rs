@@ -151,6 +151,68 @@ impl Scaling {
         Ok(scaling)
     }
 
+    /// Extends this base scaling to cover appended cut rows `base_rows..view.model().row_count()`
+    /// in `O(cut_nnz)` reusing the base column and objective exponents verbatim.
+    ///
+    /// # Errors
+    /// Returns [`Error::DimensionMismatch`] if `base_rows` mismatches `self` or
+    /// [`Error::Capacity`] if row count overflows `u32`.
+    pub(crate) fn extend_with_rows(
+        &self,
+        view: WorkingView<'_>,
+        base_rows: usize,
+    ) -> Result<Self, Error> {
+        let model = view.model();
+        if base_rows != self.row_exps.len()
+            || model.var_count() != self.col_exps.len()
+            || model.row_count() < base_rows
+        {
+            return Err(Error::DimensionMismatch);
+        }
+        let mut row_exps = IndexVec::with_capacity(model.row_count());
+        for (_, &exp) in self.row_exps.iter() {
+            let _ = row_exps.push(exp)?;
+        }
+        for row in model.all_row_bounds().keys().skip(base_rows) {
+            let exp = if self.limit == 0 {
+                0
+            } else {
+                let mut mat = None;
+                if let Some((cols, coeffs)) = model.row(row) {
+                    for (&col, &coeff) in cols.iter().zip(coeffs) {
+                        if let Some(mag) = floor_log2_i64(coeff.get())
+                            && let Some(&c_exp) = self.col_exps.get(col)
+                        {
+                            ExpRange::widen(&mut mat, mag.saturating_add(i32::from(c_exp)));
+                        }
+                    }
+                }
+                if let Some(mut mat) = mat {
+                    if let Some(rhs) = view.row_bounds(row).and_then(interval_mag_range) {
+                        mat.fold_range(rhs);
+                    }
+                    mat.step_toward(
+                        0,
+                        self.limit,
+                        PassKind {
+                            ruiz_geo: false,
+                            snap: true,
+                        },
+                    )
+                } else {
+                    0
+                }
+            };
+            let _ = row_exps.push(exp)?;
+        }
+        Ok(Self {
+            row_exps,
+            col_exps: self.col_exps.clone(),
+            cost_exp: self.cost_exp,
+            limit: self.limit,
+        })
+    }
+
     /// Row scaling exponent in `[-limit, limit]`.
     #[must_use]
     pub(crate) fn row_exp(&self, row: LpRow) -> Option<i8> {

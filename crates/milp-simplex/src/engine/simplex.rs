@@ -101,35 +101,35 @@ impl EngineState {
 /// Reusable ephemeral scratch buffers shared across simplex iterations with zero hot-loop
 /// allocations once warmed.
 #[derive(Clone, Debug)]
-pub(crate) struct SimplexWorkspace {
+pub struct SimplexWorkspace {
     /// Sparse Markowitz LU refactorization workspace owned for [`Basis`] calls.
-    pub lu: LuWork,
+    pub(crate) lu: LuWork,
     /// Triangular-solve and Forrest-Tomlin scratch owned for [`Basis`] calls.
-    pub solve: SolveScratch,
+    pub(crate) solve: SolveScratch,
     /// Ratio-test candidates, BFRT bound flips, and changed-row list.
-    pub ratio: RatioScratch,
+    pub(crate) ratio: RatioScratch,
     /// Row-indexed column extraction / RHS accumulator.
-    pub work_col: Scattered<LpRow, f64>,
+    pub(crate) work_col: Scattered<LpRow, f64>,
     /// Extended-column-indexed priced pivot row accumulator.
-    pub work_row: Scattered<Col, f64>,
+    pub(crate) work_row: Scattered<Col, f64>,
     /// Row-indexed `BTRAN` multiplier accumulator.
-    pub rho: Scattered<LpRow, f64>,
+    pub(crate) rho: Scattered<LpRow, f64>,
     /// Basis-position-indexed `FTRAN` spike accumulator.
-    pub alpha: Scattered<Position, f64>,
+    pub(crate) alpha: Scattered<Position, f64>,
     /// Basis-position-indexed unit / cost RHS accumulator.
-    pub unit: Scattered<Position, f64>,
+    pub(crate) unit: Scattered<Position, f64>,
     /// Row-indexed aggregated bound-flip RHS accumulator.
-    pub flip_rhs: Scattered<LpRow, f64>,
+    pub(crate) flip_rhs: Scattered<LpRow, f64>,
     /// Basis-position-indexed aggregated bound-flip solution accumulator.
-    pub flip_sol: Scattered<Position, f64>,
+    pub(crate) flip_sol: Scattered<Position, f64>,
     /// Extended-column-indexed steepest-edge dot-product accumulator.
-    pub edge_dots: Scattered<Col, f64>,
+    pub(crate) edge_dots: Scattered<Col, f64>,
     /// Basis-position-indexed dual steepest-edge `FTRAN(rho)` accumulator.
-    pub tau: Scattered<Position, f64>,
+    pub(crate) tau: Scattered<Position, f64>,
     /// Duplicate-free queue of primal-infeasible basis rows for dual pricing.
-    pub row_queue: Worklist<Position>,
+    pub(crate) row_queue: Worklist<Position>,
     /// Allocated row-universe size backing [`Self::row_queue`].
-    pub row_queue_cap: u32,
+    pub(crate) row_queue_cap: u32,
 }
 
 impl Default for SimplexWorkspace {
@@ -141,7 +141,7 @@ impl Default for SimplexWorkspace {
 impl SimplexWorkspace {
     /// Creates an empty workspace sized lazily on first use.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             lu: LuWork::new(),
             solve: SolveScratch::new(),
